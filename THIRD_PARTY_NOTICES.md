@@ -34,3 +34,19 @@ remain under their own licenses, as stated in their package metadata
 and license files inside node_modules when installed. They are not
 relicensed by this repository, and this notice does not replace
 their license texts.
+
+## Upstream reference sync, 2026-12-11
+
+- Hermes Agent (NousResearch/hermes-agent), MIT. Reference re-synced
+  to v1.0.1, tag commit 64b4feacbb6c3f1ac31b9cd271cbb09d2ba46f48,
+  released 2026-12-10. Stage 0 took mechanisms, not code: bounded
+  memory design, skill manager and curator model, reflection-to-inbox
+  pattern, FTS5 session search design, profiles, cron, gateway model,
+  hardline deny floor. All are scheduled in PARITY.md stages 1 to 5;
+  none of the Hermes code was copied into Stage 0. When code is taken
+  in a later stage, the exact upstream commit will be recorded here.
+- OpenCode (anomalyco/opencode), MIT, verified live 2026-12-11. Chosen
+  as the legitimate open codebase for Claude Code-class mechanism
+  research: client/server session split, agent profiles as prompt plus
+  model plus permission rules, deferred tool schemas, compaction,
+  headless runs. Mechanisms only; no code copied into Stage 0.

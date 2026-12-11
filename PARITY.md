@@ -87,3 +87,13 @@ missing), package name styx-harness (free on npm at 2026-12-11 check;
 styx and styx-cli are taken by an unrelated project). Frozen
 per-platform binaries are the later zero-Python option. Publishing
 needs Darren's NPM_TOKEN secret in this repo; nothing is published yet.
+
+## Surface order and runner gate (Darren, 2026-12-11)
+
+Order: CLI on npm first, then live desktop for macOS and Linux.
+Browser surface only after the runner gate passes. Hard gate: GitHub
+Actions on Linux and macOS runners must build and test Styx with the
+parity checks for the delivered stages running there (unit suite,
+clean-machine npx install and demo, headless run against a mock and a
+recorded provider fixture, approval and replay checks, desktop build
+smoke on both OSes) before any browser surface work starts.
