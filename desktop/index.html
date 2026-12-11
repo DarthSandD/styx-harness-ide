@@ -1,0 +1,198 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Styx</title>
+<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="vendor/xterm/xterm.css">
+</head>
+<body>
+<div id="app">
+<header id="titlebar">
+<div class="traffic" id="win-controls" aria-label="Window controls">
+<button class="dot close" id="win-close" aria-label="Close window"></button>
+<button class="dot minimize" id="win-minimize" aria-label="Minimize window"></button>
+<button class="dot maximize" id="win-maximize" aria-label="Maximize window"></button>
+</div>
+<div class="title-cluster" id="title-left">
+<button id="toggle-sidebar" aria-label="Toggle sessions sidebar">Sidebar</button>
+<button id="toggle-rightbar" aria-label="Toggle right panes">Panes</button>
+</div>
+<div class="title-center">
+<span class="brand">Styx</span>
+</div>
+<div class="title-actions">
+<button id="cmd-btn" aria-label="Command center">Search</button>
+<button id="open-settings-top" aria-label="Open settings">Settings</button>
+</div>
+</header>
+<div id="shell">
+<aside id="sidebar" aria-label="Sessions sidebar">
+<nav id="sidebar-nav" aria-label="Main navigation">
+<button id="new-session-btn">New session</button>
+<button data-page="skills">Skills &amp; Tools</button>
+<button data-page="messaging">Messaging</button>
+<button data-page="artifacts">Artifacts</button>
+</nav>
+<div class="search-row"><span aria-hidden="true">&#8983;</span><input id="session-search" placeholder="Search sessions" aria-label="Search sessions"></div>
+<h2 class="section-label">Pinned</h2>
+<p class="muted small">No pinned chats yet.</p>
+<h2 class="section-label">Sessions <span id="session-count"></span></h2>
+<ul id="session-list"></ul>
+<button id="open-workspace" class="plain-link">Open workspace</button>
+<button id="create-workspace" class="plain-link">Create workspace</button>
+<div id="profile-squares">
+<button data-bot="mock" class="profile-square" title="Mock profile">M</button>
+<button data-bot="openai_compatible" class="profile-square" title="9Router profile">9</button>
+<button id="new-profile-btn" class="profile-square" title="Profiles">+</button>
+</div>
+</aside>
+<main id="main">
+<section id="page-chat" class="page active">
+<div id="welcome-intro">
+<h1 class="hero">STYX</h1>
+<p class="hero-sub">Tell me a task, a goal, or a folder. I will work through it step by step, with a clear record of every change.</p>
+<button id="demo-btn" class="plain-link">Run demo task</button>
+</div>
+<div id="events" aria-live="polite"></div>
+<pre id="final-report"></pre>
+<div id="task-progress">Task: idle</div>
+<div id="composer-bar">
+<button id="new-chat" aria-label="New chat">+</button>
+<input id="task-input" placeholder="What is on your mind?" aria-label="Task">
+<button id="start-task" class="send-btn" aria-label="Send">&#8593;</button>
+<button id="stop-task" class="stop-btn">Stop</button>
+</div>
+<div id="chat-statusbar"><span id="status-left">Runtime: checking</span><span class="status-spacer"></span><label>Model <select id="provider-select"><option value="mock">Mock</option><option value="openai_compatible">9Router</option></select></label><span id="status-version">Styx 0.1.0</span></div>
+</section>
+<section id="page-skills" class="page">
+<div class="page-body">
+<h1>Skills</h1>
+<p class="muted">Styx does not connect to the Hermes skills catalog. These are Styx's own tools, with the same policy and approval checks as agent tasks.</p>
+<ul id="skill-list"><li>Terminal tool, workspace scoped, policy checked</li><li>File tools: read, write, list, search, workspace scoped, no shell</li><li>Mock provider, scripted demo actions</li><li>OpenAI-compatible provider, real model calls with a key</li></ul>
+</div>
+</section>
+<section id="page-artifacts" class="page">
+<div class="page-body">
+<h1>Artifacts</h1>
+<p class="muted">Artifacts here are files changed in this workspace.</p>
+<button id="refresh-artifacts">Refresh artifacts</button>
+<ul id="artifact-list"></ul>
+<h2>Changes</h2>
+<button id="refresh-changes">Refresh changes</button>
+<ul id="change-list"></ul>
+</div>
+</section>
+<section id="page-messaging" class="page">
+<div class="page-body">
+<h1>Messaging</h1>
+<p class="muted">Messaging gateway is not in Styx. This page is an honest empty state, not a list of invented messages.</p>
+</div>
+</section>
+</main>
+<aside id="rightbar" class="hidden" aria-label="Right panes">
+<div class="tabstrip" role="tablist" aria-label="Right panes"><button data-right="files" class="active">Files</button><button data-right="preview">Preview</button><button data-right="review">Review</button><button data-right="terminal">Terminal</button></div>
+<div id="right-files" class="pane active">
+<div class="pane-header"><span id="pane-cwd">Workspace</span><button id="refresh-tree">Refresh</button><button id="new-file-btn">New file</button></div>
+<input id="search-input" placeholder="Search files and content" aria-label="Search files">
+<button id="search-btn">Search</button>
+<ul id="search-results"></ul>
+<ul id="file-tree"></ul>
+</div>
+<div id="right-preview" class="pane">
+<div class="pane-header"><span id="editor-title">Preview</span></div>
+<p class="muted" id="editor-status">No file open.</p>
+<div id="monaco-editor"></div>
+<textarea id="editor" rows="24" spellcheck="false"></textarea>
+<div><button id="save-file">Save (Ctrl+S)</button><button id="close-file">Close</button></div>
+<pre id="preview-box"></pre>
+<h3>Detail</h3>
+<pre id="detail-box">No item selected yet.</pre>
+</div>
+<div id="right-review" class="pane">
+<div class="pane-header"><span>Git review</span><button id="refresh-git">Refresh git status</button></div>
+<pre id="git-status"></pre>
+<p class="muted">Scope: Uncommitted only. Branch, Last turn, stage, commit, and push are not in this build, use the terminal for those.</p>
+<pre id="diff-box">Select a changed file in Artifacts to see its diff.</pre>
+<div class="diff-cols">
+<div><h3>Original</h3><pre id="diff-original"></pre></div>
+<div><h3>Current</h3><pre id="diff-current"></pre></div>
+</div>
+</div>
+<div id="right-terminal" class="pane">
+<div class="pane-header"><span>Terminal</span><button id="new-terminal">New terminal</button><button id="stop-terminal">Stop terminal</button></div>
+<p class="muted">User terminal, clearly separate from agent execution. It stays alive while hidden.</p>
+<div id="xterm-right"></div>
+<pre id="terminal-output"></pre>
+<input id="terminal-input" placeholder="Type a command, press Enter">
+</div>
+</aside>
+</div>
+</div>
+<div id="approval-modal" class="modal hidden" role="dialog" aria-label="Approval request">
+<div class="modal-box">
+<h2>Approval required</h2>
+<p id="approval-command"></p>
+<p id="approval-meta"></p>
+<p id="approval-reasons"></p>
+<button id="approve-btn">Approve once</button>
+<button id="reject-btn">Reject</button>
+<button id="cancel-approval-btn">Cancel task</button>
+</div>
+</div>
+<div id="cmd-modal" class="modal hidden" role="dialog" aria-label="Command center">
+<div class="modal-box">
+<h2>Command center</h2>
+<input id="cmd-input" placeholder="Type an action">
+<ul id="cmd-list"></ul>
+<button id="close-cmd">Close (Esc)</button>
+</div>
+</div>
+<div id="settings-modal" class="modal hidden" role="dialog" aria-label="Settings">
+<div class="modal-box">
+<h2>Settings</h2>
+<label>Theme <select id="theme-select"><option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option></select></label>
+<label>Permission mode <select id="mode-select"><option value="observe">Observe</option><option value="ask" selected>Ask</option><option value="trusted">Trusted workspace</option></select></label>
+<button id="save-settings">Save settings</button>
+<p class="muted" id="settings-status"></p>
+<button class="close-overlay">Close (Esc)</button>
+</div>
+</div>
+<div id="cron-modal" class="modal hidden" role="dialog" aria-label="Cron">
+<div class="modal-box">
+<h2>Cron</h2>
+<p class="muted">No scheduled jobs in the Styx runtime. Hermes cron jobs are not imported, and no job is invented here.</p>
+<button class="close-overlay">Close (Esc)</button>
+</div>
+</div>
+<div id="profiles-modal" class="modal hidden" role="dialog" aria-label="Profiles">
+<div class="modal-box">
+<h2>Profiles</h2>
+<button data-profile="mock">Mock profile</button>
+<button data-profile="openai_compatible">9Router profile</button>
+<p class="muted" id="profile-status"></p>
+<button class="close-overlay">Close (Esc)</button>
+</div>
+</div>
+<div id="memory-modal" class="modal hidden" role="dialog" aria-label="Memory">
+<div class="modal-box">
+<h2>Memory</h2>
+<button id="refresh-memory">Refresh memory</button>
+<ul id="memory-list"></ul>
+<button class="close-overlay">Close (Esc)</button>
+</div>
+</div>
+<div id="audit-modal" class="modal hidden" role="dialog" aria-label="Audit">
+<div class="modal-box">
+<h2>Audit</h2>
+<button id="refresh-audit">Refresh audit</button>
+<pre id="audit-box"></pre>
+<button class="close-overlay">Close (Esc)</button>
+</div>
+</div>
+<script src="vendor/monaco/vs/loader.js"></script>
+<script src="app.js"></script>
+<script type="module" src="xterm-init.js"></script>
+</body>
+</html>

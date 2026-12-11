@@ -1,0 +1,6 @@
+#!/bin/sh
+# Styx CLI wrapper for a checkout without installing the package.
+# Usage: ./styx run --task "..." --workspace ./workspace --provider mock
+# For an installed package, the `styx` console script does the same job.
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+PYTHONPATH="$SCRIPT_DIR/src${PYTHONPATH:+:$PYTHONPATH}" exec python3 -m styx_harness.cli "$@"

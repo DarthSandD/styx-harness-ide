@@ -1,0 +1,18 @@
+# Styx example configuration.
+# Copy to config/local.yaml and edit, or use environment variables instead.
+# No secret belongs in this file. See .env.example for keys.
+workspace: ./workspace
+data_dir: ./data
+provider: mock
+model: ""
+base_url: ""
+max_iterations: 20
+max_consecutive_failures: 3
+max_approvals: 10
+max_session_seconds: 600
+command_timeout_seconds: 30
+max_output_chars: 20000
+auto_approve_low: true
+auto_approve_medium: false
+auto_approve_high: false
+allow_network: false

@@ -1,0 +1,60 @@
+{
+  "appId": "com.darrenlabs.styx",
+  "author": "Darren Labs",
+  "build": {
+    "appId": "com.darrenlabs.styx",
+    "asar": false,
+    "directories": {
+      "output": "dist"
+    },
+    "extraResources": [
+      {
+        "filter": [
+          "**/*.py"
+        ],
+        "from": "../src",
+        "to": "src"
+      }
+    ],
+    "files": [
+      "main.js",
+      "preload.js",
+      "index.html",
+      "style.css",
+      "app.js",
+      "xterm-init.js",
+      "vendor/**/*",
+      "package.json",
+      "../src/**/*"
+    ],
+    "linux": {
+      "category": "Development",
+      "target": [
+        "dir"
+      ]
+    },
+    "productName": "Styx",
+    "win": {
+      "target": [
+        "zip"
+      ]
+    }
+  },
+  "description": "Styx AI Harness IDE",
+  "devDependencies": {
+    "@xterm/addon-fit": "^0.11.0",
+    "@xterm/xterm": "^6.0.0",
+    "electron": "45.2.1",
+    "electron-builder": "^26.18.0",
+    "monaco-editor": "^0.57.0"
+  },
+  "main": "main.js",
+  "name": "styx",
+  "scripts": {
+    "pack": "electron-builder --dir",
+    "pack:linux": "electron-builder --linux dir",
+    "pack:win": "electron-builder --win zip",
+    "start": "electron . --no-sandbox"
+  },
+  "version": "0.1.0"
+}
