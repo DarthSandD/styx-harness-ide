@@ -1,51 +1,75 @@
-"""Bounded agent runtime.
+"""Bounded native tool-calling agent runtime.
 
 Loop, in order, every iteration:
-  1. Check time, iteration, failure, and approval limits.
-  2. Ask the provider for one structured action.
-  3. Validate the action schema.
-  4. For a terminal action, run the policy engine, then the terminal tool.
-  5. Record the observation, redacted, in the session and audit log.
-  6. Decide: finish, ask the user, remember, or continue.
+  1. Check cancellation, time, iteration, failure, approval, tool
+     call, token, and cost limits.
+  2. Ask the provider for one assistant turn through complete(), with
+     the native tool schemas. Providers that only implement the legacy
+     next_action() interface are adapted to one turn per action.
+  3. Append the assistant message, record usage, and check budgets
+     before any tool runs.
+  4. Execute tool calls. Read-only calls in one consecutive group may
+     run in parallel; edit, write, bash, and unknown tools run one at
+     a time. Results are recorded in the order the model asked.
+  5. Append tool results as tool messages and continue. Assistant
+     text with no tool calls is the final answer.
 
-The loop never runs forever: max_iterations, max_consecutive_failures,
-max_session_seconds, and max_approvals are all enforced, and a
-provider error counts as a failure. A command is never reported as
-successful unless its exit code is 0 and it did not time out.
+Approvals stay exact. Bash goes through the policy engine with the
+exact command string. Edit and write need a medium-risk approval
+bound to their exact approval key. Read, glob, and grep need no
+approval. A rejected, blocked, or failed tool is an observation for
+the model, never a crash and never reported as success.
+
+Every step is appended to the event store when one is available, and
+the legacy session history is kept for the desktop and existing
+tests. Secrets are redacted in events, history, and tool results.
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import os
+import re
 import time
+from concurrent.futures import ThreadPoolExecutor
 
-from styx_harness.agent.prompts import FINISH_TEMPLATE
+from styx_harness.agent.prompts import FINISH_TEMPLATE, SYSTEM_PROMPT
 from styx_harness.agent.state import AgentState
 from styx_harness.config import StyxConfig
-from styx_harness.logging.audit import AuditLogger, redact_text
+from styx_harness.logging.audit import AuditLogger, redact_text, redact_value
 from styx_harness.memory.json_store import JsonMemoryStore
-from styx_harness.policy.approvals import ApprovalDenied, ApprovalRequired
 from styx_harness.policy.engine import PolicyEngine
 from styx_harness.sessions.manager import SessionManager
-from styx_harness.tools.files import ListFilesTool, ReadFileTool, SearchFilesTool, WriteFileTool
+from styx_harness.tools.registry import build_native_registry
 from styx_harness.tools.terminal import TerminalTool
 from styx_harness.workspace.manager import WorkspaceManager
 
-VALID_ACTIONS = {
-    "terminal": {"command"},
-    "read_file": {"path"},
-    "write_file": {"path"},
-    "list_files": set(),
-    "search_files": {"query"},
-    "finish": {"summary"},
-    "ask_user": {"question"},
-    "remember": {"kind", "text"},
+READ_ONLY_TOOLS = {"read", "glob", "grep"}
+FILE_TOOLS = {"read", "edit", "write", "glob", "grep"}
+KNOWN_TOOLS = FILE_TOOLS | {"bash"}
+
+# Bash commands that are plainly read-only in observe mode. Anything
+# with redirection, chaining, or a mutating verb is blocked there.
+_OBSERVE_READ_ONLY = {
+    "ls", "cat", "pwd", "echo", "head", "tail", "wc", "grep", "rg",
+    "find", "file", "stat", "du", "df", "which", "whoami", "date",
+    "env", "printenv", "tree",
 }
+_OBSERVE_GIT_READ_ONLY = {"status", "diff", "log", "show", "branch", "rev-parse"}
+
+
+def _canonical_json(value) -> str:
+    try:
+        return json.dumps(value, sort_keys=True, default=str)
+    except (TypeError, ValueError):
+        return repr(value)
 
 
 class AgentRuntime:
     def __init__(self, config: StyxConfig, provider, workspace: WorkspaceManager,
                  terminal: TerminalTool, policy: PolicyEngine, sessions: SessionManager,
-                 memory: JsonMemoryStore | None, audit: AuditLogger, session: dict):
+                 memory: JsonMemoryStore | None, audit: AuditLogger, session: dict,
+                 event_store=None, stream_callback=None):
         self.config = config
         self.provider = provider
         self.workspace = workspace
@@ -56,38 +80,854 @@ class AgentRuntime:
         self.audit = audit
         self.session = session
         self.state = AgentState(task=session.get("task", ""))
-        self.file_tools = {
-            "read_file": ReadFileTool(workspace),
-            "write_file": WriteFileTool(workspace),
-            "list_files": ListFilesTool(workspace),
-            "search_files": SearchFilesTool(workspace),
-        }
+        self.registry = build_native_registry(
+            workspace, terminal, max_output_chars=config.max_output_chars)
+        # Kept for callers that inspected the old attribute.
+        self.file_tools = {name: self.registry.get(name) for name in sorted(FILE_TOOLS)}
+        self.event_log_path = os.path.join(config.data_dir, "events.sqlite3")
+        self.event_store = event_store
+        if self.event_store is None:
+            self.event_store = self._default_event_store()
+        if self.event_store is not None:
+            path = getattr(self.event_store, "path", None) or getattr(
+                self.event_store, "db_path", None)
+            if path:
+                self.event_log_path = str(path)
         self.event_callback = None
         self.approval_callback = None
+        self.stream_callback = stream_callback
         self.cancelled = False
+        self._legacy_call_counter = 0
+        self._repeat_signature = ""
+        self._repeat_count = 0
+        self._pending_stop = None  # (summary, status, event_type)
+        self._started = False
+        self._event_count = 0
+        self._event_last_hash = ""
+
+    # -- event store and history ------------------------------------
+
+    def _default_event_store(self):
+        try:
+            from styx_harness.events.store import EventStore
+        except Exception:
+            return None
+        try:
+            os.makedirs(self.config.data_dir, exist_ok=True)
+            return EventStore(self.event_log_path)
+        except Exception:
+            return None
+
+    def _append_event(self, event_type: str, payload: dict) -> None:
+        if self.event_store is None:
+            return
+        try:
+            event = self.event_store.append(
+                self.session["id"], event_type, redact_value(payload))
+        except Exception:
+            return
+        self._event_count += 1
+        if isinstance(event, dict):
+            self._event_last_hash = str(
+                event.get("hash") or event.get("event_hash") or self._event_last_hash)
+        else:
+            self._event_last_hash = str(
+                getattr(event, "hash", None)
+                or getattr(event, "event_hash", None)
+                or self._event_last_hash)
 
     def _record(self, entry: dict) -> None:
+        entry = redact_value(entry)
         self.session.setdefault("history", []).append(entry)
         self.sessions.save(self.session)
         self.audit.log(entry.get("type", "history"), session_id=self.session["id"], **entry)
+        self._emit(entry)
+
+    def _emit(self, entry: dict) -> None:
         if self.event_callback is not None:
             try:
                 self.event_callback(entry)
             except Exception:
                 pass
 
-    def _validate(self, action: dict) -> str:
+    def _on_text_delta(self, delta: str) -> None:
+        if not delta:
+            return
+        if self.stream_callback is not None:
+            try:
+                self.stream_callback(delta)
+            except Exception:
+                pass
+        self._emit({"type": "assistant_delta", "text": redact_text(str(delta))})
+
+    # -- provider turn handling --------------------------------------
+
+    def _tool_schemas(self) -> list[dict]:
+        try:
+            return self.registry.openai_schemas()
+        except Exception:
+            return []
+
+    def _next_turn(self, messages: list[dict], ask_callback):
+        """Return a normalized turn dict: text, calls, usage, model."""
+        complete = getattr(self.provider, "complete", None)
+        if callable(complete):
+            on_delta = self._on_text_delta if getattr(self.config, "stream", True) else None
+            turn = complete(messages, self._tool_schemas(), on_text_delta=on_delta)
+            return self._normalize_turn(turn)
+        next_action = getattr(self.provider, "next_action", None)
+        if callable(next_action):
+            action = next_action({
+                "task": self.state.task,
+                "history": self.session.get("history", [])[-10:],
+                "working_directory": self.terminal.current_dir,
+                "messages": messages,
+                "tools": self._tool_schemas(),
+            })
+            return self._legacy_action_to_turn(action)
+        raise RuntimeError("provider implements neither complete() nor next_action()")
+
+    def _normalize_turn(self, turn) -> dict:
+        if isinstance(turn, dict):
+            text = turn.get("text", turn.get("content", "")) or ""
+            raw_calls = turn.get("tool_calls") or []
+            usage = turn.get("usage")
+            model = turn.get("model", "") or ""
+            finish_reason = turn.get("finish_reason", "") or ""
+        else:
+            text = getattr(turn, "text", "") or ""
+            raw_calls = getattr(turn, "tool_calls", None) or []
+            usage = getattr(turn, "usage", None)
+            model = getattr(turn, "model", "") or ""
+            finish_reason = getattr(turn, "finish_reason", "") or ""
+        calls = []
+        for raw in raw_calls:
+            calls.append(self._normalize_call(raw))
+        return {
+            "text": str(text),
+            "calls": calls,
+            "usage": self._normalize_usage(usage),
+            "model": str(model),
+            "finish_reason": str(finish_reason),
+        }
+
+    def _normalize_call(self, raw) -> dict:
+        if isinstance(raw, dict):
+            function = raw.get("function") if isinstance(raw.get("function"), dict) else {}
+            name = raw.get("name") or function.get("name") or ""
+            arguments = raw.get("arguments", function.get("arguments", {}))
+            call_id = raw.get("id") or ""
+        else:
+            name = getattr(raw, "name", "") or ""
+            arguments = getattr(raw, "arguments", {})
+            if arguments is None:
+                arguments = getattr(raw, "args", {})
+            call_id = getattr(raw, "id", "") or ""
+        if isinstance(arguments, str):
+            try:
+                parsed = json.loads(arguments) if arguments.strip() else {}
+            except ValueError:
+                parsed = None
+            arguments = parsed
+        if not call_id:
+            self._legacy_call_counter += 1
+            call_id = "call_%d" % self._legacy_call_counter
+        return {"id": str(call_id), "name": str(name), "arguments": arguments}
+
+    def _normalize_usage(self, usage) -> dict:
+        if usage is None:
+            data = {}
+        elif isinstance(usage, dict):
+            data = usage
+        elif hasattr(usage, "to_dict"):
+            try:
+                data = usage.to_dict()
+            except Exception:
+                data = {}
+        else:
+            data = {
+                key: getattr(usage, key, None)
+                for key in ("input_tokens", "output_tokens", "total_tokens",
+                            "cached_input_tokens", "reasoning_tokens", "cost_usd")
+            }
+
+        def as_int(*keys):
+            for key in keys:
+                value = data.get(key)
+                if value is not None:
+                    try:
+                        return int(value)
+                    except (TypeError, ValueError):
+                        return 0
+            return 0
+
+        input_tokens = as_int("input_tokens", "prompt_tokens")
+        output_tokens = as_int("output_tokens", "completion_tokens")
+        total = as_int("total_tokens") or (input_tokens + output_tokens)
+        cost = data.get("cost_usd", data.get("cost"))
+        try:
+            cost = float(cost) if cost is not None else None
+        except (TypeError, ValueError):
+            cost = None
+        return {
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "cached_input_tokens": as_int("cached_input_tokens", "cached_tokens"),
+            "reasoning_tokens": as_int("reasoning_tokens"),
+            "total_tokens": total,
+            "cost_usd": cost,
+        }
+
+    def _legacy_action_to_turn(self, action) -> dict:
         if not isinstance(action, dict):
-            return "action must be an object"
-        action_type = action.get("type")
-        if action_type not in VALID_ACTIONS:
-            return "unknown action type: %s" % action_type
-        for field_name in VALID_ACTIONS[action_type]:
-            if field_name not in action or not isinstance(action[field_name], str) or not action[field_name].strip():
-                return "action %s needs a non-empty %s" % (action_type, field_name)
-        if action_type == "write_file" and not isinstance(action.get("content"), str):
-            return "action write_file needs a content string"
+            raise RuntimeError("legacy provider returned a non-object action")
+        kind = str(action.get("type", ""))
+        if kind == "finish":
+            return {"text": str(action.get("summary", "")), "calls": [],
+                    "usage": self._normalize_usage(None), "model": "", "finish_reason": "stop"}
+        mapping = {
+            "terminal": ("bash", {"command": action.get("command", "")}),
+            "read_file": ("read", {"path": action.get("path", "")}),
+            "write_file": ("write", {"path": action.get("path", ""),
+                                     "content": action.get("content", "")}),
+            "list_files": ("glob", {"pattern": "**/*",
+                                    "path": action.get("subdir") or action.get("path") or "."}),
+            "search_files": ("grep", {"pattern": action.get("query", "")}),
+        }
+        if kind in mapping:
+            name, arguments = mapping[kind]
+        else:
+            name = kind
+            arguments = {k: v for k, v in action.items() if k != "type"}
+        self._legacy_call_counter += 1
+        call = {"id": "call_%d" % self._legacy_call_counter, "name": name,
+                "arguments": arguments}
+        return {"text": "", "calls": [call], "usage": self._normalize_usage(None),
+                "model": "", "finish_reason": "tool_calls"}
+
+    def _accumulate_usage(self, usage: dict) -> None:
+        for key in ("input_tokens", "output_tokens", "cached_input_tokens",
+                    "reasoning_tokens", "total_tokens"):
+            self.state.usage[key] = self.state.usage.get(key, 0) + usage.get(key, 0)
+        cost = usage.get("cost_usd")
+        if cost is None:
+            input_rate = float(getattr(self.config, "input_cost_per_million_usd", 0) or 0)
+            output_rate = float(getattr(self.config, "output_cost_per_million_usd", 0) or 0)
+            if input_rate or output_rate:
+                cost = (usage["input_tokens"] * input_rate
+                        + usage["output_tokens"] * output_rate) / 1_000_000
+        if cost is not None:
+            self.state.cost_usd += float(cost)
+            self.state.cost_known = True
+        return cost
+
+    def _budget_exceeded(self) -> str:
+        max_tokens = int(getattr(self.config, "max_total_tokens", 0) or 0)
+        if max_tokens and self.state.usage["total_tokens"] > max_tokens:
+            return "stopped: max_total_tokens budget exceeded (%d > %d)" % (
+                self.state.usage["total_tokens"], max_tokens)
+        max_cost = float(getattr(self.config, "max_cost_usd", 0) or 0)
+        if max_cost and self.state.cost_known and self.state.cost_usd > max_cost:
+            return "stopped: max_cost_usd budget exceeded (%.6f > %.6f)" % (
+                self.state.cost_usd, max_cost)
         return ""
+
+    # -- approvals ----------------------------------------------------
+
+    def _permission_mode(self) -> str:
+        mode = str(getattr(self.config, "permission_mode", "ask") or "ask").lower()
+        return mode if mode in ("observe", "ask", "trusted") else "ask"
+
+    def _ask_approval(self, call: dict, key: str, risk: str, reasons: list[str]):
+        """Return True, False, or the string cancel."""
+        self.state.approval_requests += 1
+        payload = {
+            "tool_call_id": call["id"], "name": call["name"],
+            "command": key, "command_or_key": key,
+            "cwd": self.terminal.current_dir,
+            "risk": risk, "risk_level": risk, "reasons": list(reasons),
+        }
+        self._append_event("approval_requested", payload)
+        self._record({"type": "approval_requested", **payload})
+        if self.approval_callback is None:
+            verdict = False
+        else:
+            try:
+                verdict = self.approval_callback(
+                    key, self.terminal.current_dir, risk, list(reasons))
+            except Exception:
+                verdict = False
+        if verdict == "cancel":
+            resolved = "cancel"
+        elif verdict is True:
+            resolved = "approve"
+        else:
+            resolved = "reject"
+        resolved_payload = {**payload, "verdict": resolved, "approved": resolved == "approve"}
+        self._append_event("approval_resolved", resolved_payload)
+        self._record({"type": "approval_resolved", **resolved_payload})
+        return verdict if verdict == "cancel" else verdict is True
+
+    def _approve_exact(self, call: dict, key: str, risk: str, reasons: list[str]):
+        """Exact-approval gate for edit and write.
+
+        Returns (allowed, outcome) where outcome is one of approved,
+        rejected, blocked, cancel.
+        """
+        try:
+            self.policy.approvals.require(key, self.terminal.current_dir, risk, reasons)
+            return True, "approved"
+        except Exception as exc:
+            message = str(exc)
+        if "declined" in message:
+            return False, "rejected"
+        if "approval required" not in message:
+            return False, "blocked"
+        if self.approval_callback is None:
+            # Still record the request and its resolution so the event
+            # log shows why nothing ran.
+            self._ask_approval(call, key, risk, reasons)
+            return False, "blocked"
+        verdict = self._ask_approval(call, key, risk, reasons)
+        if verdict == "cancel":
+            return False, "cancel"
+        if verdict is True:
+            self.policy.approvals.approve(key, self.terminal.current_dir, risk)
+            return True, "approved"
+        return False, "rejected"
+
+    # -- tool execution ------------------------------------------------
+
+    def _result_content(self, normalized: dict) -> str:
+        payload = {"ok": normalized["ok"], "data": normalized["data"],
+                   "error": normalized["error"]}
+        if normalized.get("metadata"):
+            payload["metadata"] = normalized["metadata"]
+        content = redact_text(_canonical_json(redact_value(payload)))
+        cap = int(getattr(self.config, "max_output_chars", 20000) or 20000)
+        if len(content) > cap:
+            content = content[:cap] + "\n[output truncated]"
+        return content
+
+    def _normalize_result(self, result) -> dict:
+        if isinstance(result, dict):
+            ok = bool(result.get("ok", False))
+            data = result.get("data", {})
+            error = str(result.get("error", "") or "")
+            metadata = result.get("metadata", {}) or {}
+        else:
+            ok = bool(getattr(result, "ok", False))
+            data = getattr(result, "data", {})
+            error = str(getattr(result, "error", "") or "")
+            metadata = getattr(result, "metadata", {}) or {}
+        if not isinstance(data, dict):
+            data = {"output": data}
+        if not isinstance(metadata, dict):
+            metadata = {"value": metadata}
+        # A bash result with a non-zero exit is a failure even if a
+        # wrapper marked it ok.
+        exit_code = data.get("exit_code")
+        if exit_code not in (None, 0) and ok:
+            ok = False
+            error = error or "command exited with code %s" % exit_code
+        if data.get("timed_out") and ok:
+            ok = False
+            error = error or "command timed out"
+        return {"ok": ok, "data": redact_value(data), "error": redact_text(error),
+                "metadata": redact_value(metadata)}
+
+    def _blocked_result(self, error: str) -> dict:
+        return {"ok": False, "data": {}, "error": redact_text(error), "metadata": {}}
+
+    def _observe_blocks_bash(self, command: str) -> bool:
+        text = command.strip()
+        if not text or any(op in text for op in (">", "<", ";", "&&", "||", "|", "`", "$(")):
+            return True
+        parts = text.split()
+        first = os.path.basename(parts[0]) if parts else ""
+        if first == "git":
+            return len(parts) < 2 or parts[1] not in _OBSERVE_GIT_READ_ONLY
+        if first in ("sed", "awk", "tee", "dd", "chmod", "chown", "ln", "cp", "mv",
+                     "rm", "mkdir", "rmdir", "touch", "install", "python", "python3",
+                     "node", "sh", "bash", "perl", "ruby"):
+            return True
+        return first not in _OBSERVE_READ_ONLY
+
+    def _execute_call(self, call: dict, ask_callback) -> tuple[dict, str]:
+        """Execute one call. Returns (normalized result, outcome).
+
+        Outcome is ok, error, rejected, blocked, or cancel. Approval
+        and policy history entries are recorded here; the caller
+        records the tool result itself in model call order.
+        """
+        name = call["name"]
+        args = call["arguments"]
+        if name == "ask_user":
+            question = str(args.get("question", "")) if isinstance(args, dict) else ""
+            if ask_callback is None:
+                self._pending_stop = (
+                    "stopped: provider asked a question and no ask callback was given: %s"
+                    % question, "stopped", "session_stopped")
+                return self._blocked_result("no ask callback available"), "blocked"
+            try:
+                answer = ask_callback(question)
+            except Exception as exc:
+                return self._blocked_result("ask callback failed: %s" % exc), "error"
+            self._record({"type": "ask_user", "question": question,
+                          "answer": redact_text(str(answer))})
+            return {"ok": True, "data": {"answer": redact_text(str(answer))},
+                    "error": "", "metadata": {}}, "ok"
+        if name not in KNOWN_TOOLS:
+            return self._blocked_result("unknown tool: %s" % name), "error"
+        if not isinstance(args, dict):
+            return self._blocked_result(
+                "tool arguments must be an object for %s" % name), "error"
+        try:
+            tool = self.registry.get(name)
+        except Exception:
+            return self._blocked_result("unknown tool: %s" % name), "error"
+        try:
+            tool.validate(args)
+        except Exception as exc:
+            return self._blocked_result("invalid arguments for %s: %s" % (name, exc)), "error"
+
+        if name in ("edit", "write"):
+            if self._permission_mode() == "observe":
+                key = self._file_approval_key(tool, name, args)
+                reasons = ["observe mode blocks file changes"]
+                self._record({"type": "policy_blocked", "command": key,
+                              "risk_level": "medium", "reasons": reasons,
+                              "error": "observe mode: file changes are blocked"})
+                return self._blocked_result(
+                    "observe mode: file changes are blocked"), "blocked"
+            key = self._file_approval_key(tool, name, args)
+            reasons = ["file edit" if name == "edit" else "file write"]
+            allowed, outcome = self._approve_exact(call, key, "medium", reasons)
+            if not allowed:
+                if outcome == "cancel":
+                    return self._blocked_result("cancelled by user"), "cancel"
+                if outcome == "rejected":
+                    self._record({"type": "approval_rejected", "command": key,
+                                  "risk_level": "medium", "reasons": reasons})
+                    return self._blocked_result("approval rejected for %s" % key), "rejected"
+                self._record({"type": "policy_blocked", "command": key,
+                              "risk_level": "medium", "reasons": reasons,
+                              "error": "approval required for %s" % reasons[0]})
+                return self._blocked_result(
+                    "approval required for %s; no approval callback" % reasons[0]), "blocked"
+            return self._run_tool(tool, args), "ok"
+
+        if name == "bash":
+            return self._execute_bash(call, tool, args)
+
+        # read, glob, grep: no approval.
+        return self._run_tool(tool, args), "ok"
+
+    def _file_approval_key(self, tool, name: str, args: dict) -> str:
+        approval_key = getattr(tool, "approval_key", None)
+        try:
+            if name == "edit" and callable(approval_key):
+                return str(approval_key(
+                    str(args.get("path", "")), str(args.get("old_text", "")),
+                    str(args.get("new_text", "")), bool(args.get("replace_all", False))))
+            if name == "write" and callable(approval_key):
+                return str(approval_key(
+                    str(args.get("path", "")), str(args.get("content", ""))))
+        except Exception:
+            pass
+        digest = hashlib.sha256(_canonical_json(args).encode("utf-8")).hexdigest()
+        return "%s %s sha256:%s" % (name, args.get("path", ""), digest)
+
+    def _run_tool(self, tool, args: dict) -> dict:
+        try:
+            return self._normalize_result(tool.execute(args))
+        except Exception as exc:
+            return self._blocked_result("tool failed: %s" % redact_text(str(exc)))
+
+    def _execute_bash(self, call: dict, tool, args: dict) -> tuple[dict, str]:
+        command = str(args.get("command", ""))
+        if self._permission_mode() == "observe" and self._observe_blocks_bash(command):
+            reasons = ["observe mode blocks mutating commands"]
+            self._record({"type": "policy_blocked", "command": command,
+                          "risk_level": "medium", "reasons": reasons,
+                          "error": "observe mode: mutating commands are blocked"})
+            return self._blocked_result(
+                "observe mode: mutating commands are blocked"), "blocked"
+        decision = self.policy.evaluate(command, self.terminal.current_dir)
+        if not decision.allowed:
+            error = decision.error or ""
+            if "declined" in error:
+                self._record({"type": "approval_rejected", "command": command,
+                              "risk_level": decision.risk_level,
+                              "reasons": decision.reasons})
+                return self._blocked_result("approval rejected: %s" % command), "rejected"
+            if "approval required" in error and self.approval_callback is not None:
+                verdict = self._ask_approval(
+                    call, command, decision.risk_level, decision.reasons)
+                if verdict == "cancel":
+                    return self._blocked_result("cancelled by user"), "cancel"
+                if verdict is True:
+                    self.policy.approvals.approve(
+                        command, self.terminal.current_dir, decision.risk_level)
+                    decision = self.policy.evaluate(command, self.terminal.current_dir)
+                else:
+                    self._record({"type": "approval_rejected", "command": command,
+                                  "risk_level": decision.risk_level,
+                                  "reasons": decision.reasons})
+                    return self._blocked_result(
+                        "approval rejected: %s" % command), "rejected"
+            if not decision.allowed:
+                if "approval required" in error and self.approval_callback is None:
+                    self._ask_approval(call, command, decision.risk_level, decision.reasons)
+                self._record({"type": "policy_blocked", "command": command,
+                              "risk_level": decision.risk_level,
+                              "reasons": decision.reasons, "error": decision.error})
+                return self._blocked_result(decision.error or "policy blocked"), "blocked"
+        result = self._run_tool(tool, args)
+        # The bash wrapper cannot know the policy decision; stamp the
+        # real risk level and approval state onto the result.
+        result["data"] = dict(result["data"])
+        result["data"].setdefault("command", command)
+        result["data"]["risk_level"] = decision.risk_level
+        result["data"]["approved"] = True
+        self.state.commands_run.append(redact_text(command))
+        self.session.setdefault("commands_run", []).append(redact_text(command))
+        return result, "ok"
+
+    def _record_tool_outcome(self, call: dict, normalized: dict, messages: list[dict]) -> None:
+        name = call["name"]
+        args = call["arguments"] if isinstance(call["arguments"], dict) else {}
+        content = self._result_content(normalized)
+        self._append_event("tool_result", {
+            "tool_call_id": call["id"], "name": name, "content": content,
+            "ok": normalized["ok"], "error": normalized["error"],
+        })
+        messages.append({"role": "tool", "tool_call_id": call["id"],
+                         "name": name, "content": content})
+        if name == "bash" and normalized["data"].get("command") is not None \
+                and "exit_code" in normalized["data"]:
+            self._record({"type": "terminal",
+                          "command": normalized["data"].get("command", args.get("command", "")),
+                          "risk_level": normalized["data"].get("risk_level", "low"),
+                          "result": normalized["data"]})
+        elif name in FILE_TOOLS:
+            safe_args = {k: v for k, v in args.items()
+                         if k not in ("content", "old_text", "new_text")}
+            self._record({"type": "file_tool", "tool": name, "args": safe_args,
+                          "result": {"ok": normalized["ok"], "data": normalized["data"],
+                                     "error": normalized["error"],
+                                     "metadata": normalized["metadata"]}})
+        else:
+            self._record({"type": "tool_result", "tool": name,
+                          "tool_call_id": call["id"],
+                          "result": {"ok": normalized["ok"], "data": normalized["data"],
+                                     "error": normalized["error"]}})
+        # Failure and stuck accounting.
+        if normalized["ok"]:
+            self.state.consecutive_failures = 0
+        else:
+            self.state.consecutive_failures += 1
+            detail = normalized["error"] or "tool failed"
+            self.state.failures.append("%s failed: %s" % (name, detail))
+        signature = hashlib.sha256(_canonical_json({
+            "name": name, "arguments": args, "content": content,
+        }).encode("utf-8")).hexdigest()
+        if signature == self._repeat_signature:
+            self._repeat_count += 1
+        else:
+            self._repeat_signature = signature
+            self._repeat_count = 1
+        limit = int(getattr(self.config, "stuck_repeat_limit", 3) or 0)
+        if limit and self._repeat_count >= limit and self._pending_stop is None:
+            self._pending_stop = (
+                "stopped: stuck, same %s call and result repeated %d times"
+                % (name, self._repeat_count), "stopped", "session_stopped")
+
+    def _execute_batch(self, calls: list[dict], messages: list[dict],
+                       ask_callback, budget_reason: str = "") -> None:
+        max_tool_calls = int(getattr(self.config, "max_tool_calls", 0) or 0)
+        index = 0
+        while index < len(calls):
+            if self.cancelled and self._pending_stop is None:
+                self._pending_stop = ("cancelled by user", "stopped", "session_stopped")
+            # Consecutive read-only calls run in parallel as one group.
+            group = []
+            while index < len(calls) and calls[index]["name"] in READ_ONLY_TOOLS \
+                    and isinstance(calls[index]["arguments"], dict) \
+                    and not budget_reason and not self.cancelled:
+                if max_tool_calls and self.state.tool_calls + len(group) >= max_tool_calls:
+                    break
+                group.append(calls[index])
+                index += 1
+            if group:
+                for call in group:
+                    self._append_tool_call_event(call)
+                self.state.tool_calls += len(group)
+                if len(group) == 1:
+                    outcomes = [self._execute_call(group[0], ask_callback)]
+                else:
+                    with ThreadPoolExecutor(max_workers=min(len(group), 8)) as pool:
+                        futures = [pool.submit(self._execute_call, call, ask_callback)
+                                   for call in group]
+                        outcomes = []
+                        for future in futures:
+                            try:
+                                outcomes.append(future.result())
+                            except Exception as exc:
+                                outcomes.append((self._blocked_result(
+                                    "tool failed: %s" % redact_text(str(exc))), "error"))
+                for call, (normalized, outcome) in zip(group, outcomes):
+                    if outcome == "cancel" and self._pending_stop is None:
+                        self._pending_stop = ("cancelled by user", "stopped", "session_stopped")
+                    self._record_tool_outcome(call, normalized, messages)
+                continue
+            call = calls[index]
+            index += 1
+            self._append_tool_call_event(call)
+            self.state.tool_calls += 1
+            if budget_reason:
+                normalized = self._blocked_result(
+                    "not executed: %s" % budget_reason)
+                self._record_tool_outcome(call, normalized, messages)
+                continue
+            if max_tool_calls and self.state.tool_calls > max_tool_calls:
+                normalized = self._blocked_result(
+                    "not executed: max_tool_calls budget exceeded (%d)" % max_tool_calls)
+                self._record_tool_outcome(call, normalized, messages)
+                if self._pending_stop is None:
+                    self._pending_stop = (
+                        "stopped: max_tool_calls budget exceeded (%d)" % max_tool_calls,
+                        "stopped", "session_stopped")
+                continue
+            normalized, outcome = self._execute_call(call, ask_callback)
+            if outcome == "cancel" and self._pending_stop is None:
+                self._pending_stop = ("cancelled by user", "stopped", "session_stopped")
+            self._record_tool_outcome(call, normalized, messages)
+
+    def _append_tool_call_event(self, call: dict) -> None:
+        args = call["arguments"] if isinstance(call["arguments"], dict) else {}
+        self._append_event("tool_call", {
+            "tool_call_id": call["id"], "id": call["id"], "name": call["name"],
+            "arguments": args, "args": args,
+        })
+        self._emit({"type": "tool_call", "tool_call_id": call["id"],
+                    "name": call["name"], "args": redact_value(args)})
+
+    # -- main loop ------------------------------------------------------
+
+    def run(self, ask_callback=None) -> dict:
+        start = time.monotonic()
+        self._initial_files = self._snapshot()
+        task = self.state.task
+        messages: list[dict] = [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": task},
+        ]
+        self.state.messages = messages
+        if not self._started:
+            self._started = True
+            self._append_event("session_started", {
+                "task": task, "system_prompt": SYSTEM_PROMPT,
+                "provider": getattr(self.provider, "name", "") or self.config.provider,
+                "model": self.config.model,
+                "workspace": self.workspace.root,
+            })
+            # session_started carries the task; replay projects it as
+            # the first user message, so no duplicate user_message here.
+            self._record({"type": "session_started", "task": task})
+        while True:
+            if self.cancelled:
+                return self._finish("cancelled by user", "stopped", "session_stopped", messages)
+            if self.state.iterations >= self.config.max_iterations:
+                return self._finish(
+                    "stopped: max_iterations reached (%d)" % self.config.max_iterations,
+                    "stopped", "session_stopped", messages)
+            if self.state.consecutive_failures >= self.config.max_consecutive_failures:
+                return self._finish(
+                    "stopped: max_consecutive_failures reached (%d)"
+                    % self.config.max_consecutive_failures,
+                    "stopped", "session_stopped", messages)
+            if time.monotonic() - start > self.config.max_session_seconds:
+                return self._finish("stopped: max_session_seconds reached",
+                                    "stopped", "session_stopped", messages)
+            if self.policy.approvals.request_count > self.config.max_approvals:
+                return self._finish(
+                    "stopped: max_approvals reached (%d)" % self.config.max_approvals,
+                    "stopped", "session_stopped", messages)
+            max_tool_calls = int(getattr(self.config, "max_tool_calls", 0) or 0)
+            if max_tool_calls and self.state.tool_calls >= max_tool_calls \
+                    and self._pending_stop is not None:
+                summary, status, event_type = self._pending_stop
+                return self._finish(summary, status, event_type, messages)
+            if self._pending_stop is not None:
+                summary, status, event_type = self._pending_stop
+                return self._finish(summary, status, event_type, messages)
+            budget = self._budget_exceeded()
+            if budget:
+                return self._finish(budget, "stopped", "session_stopped", messages)
+
+            self.state.iterations += 1
+            try:
+                turn = self._next_turn(messages, ask_callback)
+            except Exception as exc:
+                self.state.consecutive_failures += 1
+                error = redact_text(str(exc))
+                self.state.failures.append("provider error: %s" % error)
+                self._append_event("provider_error", {"error": error})
+                self._record({"type": "provider_error", "error": error})
+                continue
+
+            turn_cost = self._accumulate_usage(turn["usage"])
+            usage_payload = {
+                **turn["usage"],
+                "usage": dict(turn["usage"]),
+                "cumulative_usage": dict(self.state.usage),
+                "cost_usd": turn_cost,
+                "cumulative_cost_usd": self.state.cost_usd if self.state.cost_known else None,
+                "cost_known": self.state.cost_known,
+                "model": turn["model"],
+            }
+            self._append_event("usage", usage_payload)
+            self._emit({"type": "usage", **usage_payload})
+
+            assistant_message = {"role": "assistant", "content": turn["text"]}
+            if turn["calls"]:
+                assistant_message["tool_calls"] = [{
+                    "id": call["id"], "type": "function",
+                    "function": {"name": call["name"],
+                                 "arguments": _canonical_json(
+                                     call["arguments"]
+                                     if isinstance(call["arguments"], dict) else {})},
+                } for call in turn["calls"]]
+            messages.append(assistant_message)
+            self._append_event("assistant_message", {
+                "text": turn["text"], "content": turn["text"],
+                "tool_calls": assistant_message.get("tool_calls", []),
+                "finish_reason": turn["finish_reason"], "model": turn["model"],
+            })
+            if turn["text"]:
+                self._record({"type": "assistant_message", "text": turn["text"]})
+            else:
+                self._emit({"type": "assistant_message", "text": "",
+                            "tool_calls": assistant_message.get("tool_calls", [])})
+
+            if not turn["calls"]:
+                if turn["text"].strip():
+                    budget = self._budget_exceeded()
+                    if budget:
+                        return self._finish(budget, "stopped", "session_stopped", messages)
+                    return self._finish(turn["text"], "finished", "session_finished", messages)
+                self.state.consecutive_failures += 1
+                self.state.failures.append("provider returned empty text with no tool calls")
+                self._append_event("provider_error", {
+                    "error": "provider returned empty text with no tool calls"})
+                self._record({"type": "provider_error",
+                              "error": "provider returned empty text with no tool calls"})
+                feedback = ("Your previous response was empty. Reply with a tool "
+                            "call or a plain final summary.")
+                messages.append({"role": "user", "content": feedback})
+                self._append_event("user_message", {"content": feedback, "text": feedback})
+                continue
+
+            budget = self._budget_exceeded()
+            self._execute_batch(turn["calls"], messages, ask_callback,
+                                budget_reason=budget)
+            if budget and self._pending_stop is None:
+                self._pending_stop = (budget, "stopped", "session_stopped")
+            self._sync_session(messages)
+
+    def _sync_session(self, messages: list[dict]) -> None:
+        self.session["usage"] = dict(self.state.usage)
+        self.session["cost_usd"] = self.state.cost_usd
+        self.session["cost_known"] = self.state.cost_known
+        self.session["tool_calls"] = self.state.tool_calls
+        self.session["event_log_path"] = self.event_log_path
+        self.session["messages"] = redact_value(messages)
+        self.sessions.save(self.session)
+
+    def _finish(self, summary: str, status: str, event_type: str,
+                messages: list[dict]) -> dict:
+        summary = redact_text(summary)
+        self.state.status = status
+        self.state.summary = summary
+        self._append_event(event_type, {
+            "summary": summary, "text": summary, "final": summary, "final_text": summary,
+            "status": status,
+            "cumulative_usage": dict(self.state.usage),
+            "cost_usd": self.state.cost_usd if self.state.cost_known else None,
+            "cost_known": self.state.cost_known,
+            "tool_calls": self.state.tool_calls,
+            "iterations": self.state.iterations,
+        })
+        event_count, last_hash = self._event_stats()
+        self.session["status"] = status
+        self.session["summary"] = summary
+        self.session["approved_hashes"] = sorted(self.policy.approvals.approved)
+        self.session["usage"] = dict(self.state.usage)
+        self.session["cost_usd"] = self.state.cost_usd
+        self.session["cost_known"] = self.state.cost_known
+        self.session["tool_calls"] = self.state.tool_calls
+        self.session["event_log_path"] = self.event_log_path
+        self.session["event_count"] = event_count
+        self.session["event_last_hash"] = last_hash
+        self.session["messages"] = redact_value(messages)
+        self.sessions.save(self.session)
+        usage_text = "%d input, %d output, %d total tokens" % (
+            self.state.usage["input_tokens"], self.state.usage["output_tokens"],
+            self.state.usage["total_tokens"])
+        cost_text = ("USD %.6f" % self.state.cost_usd) if self.state.cost_known else "unknown"
+        report = FINISH_TEMPLATE.format(
+            completed=summary,
+            files=self._files_changed(),
+            commands=", ".join(self.state.commands_run) if self.state.commands_run else "none",
+            tool_calls=self.state.tool_calls,
+            usage=usage_text,
+            cost=cost_text,
+            event_log=self.event_log_path,
+            tests="unit and integration tests are run separately, see README",
+            failures="; ".join(self.state.failures) if self.state.failures else "none",
+            unresolved="none" if not self.state.failures else "; ".join(self.state.failures),
+        )
+        self.audit.log("finish", session_id=self.session["id"], summary=summary,
+                       iterations=self.state.iterations, commands_run=self.state.commands_run)
+        self._emit({"type": event_type, "summary": summary, "status": status})
+        return {
+            "status": status,
+            "summary": summary,
+            "iterations": self.state.iterations,
+            "commands_run": self.state.commands_run,
+            "failures": self.state.failures,
+            "report": report,
+            "session_id": self.session["id"],
+            "usage": dict(self.state.usage),
+            "cost_usd": self.state.cost_usd,
+            "cost_known": self.state.cost_known,
+            "event_log_path": self.event_log_path,
+            "tool_calls": self.state.tool_calls,
+            "event_count": event_count,
+            "event_last_hash": last_hash,
+            "messages": redact_value(messages),
+        }
+
+    def _event_stats(self) -> tuple[int, str]:
+        if self.event_store is not None:
+            try:
+                events = self.event_store.list_events(self.session["id"])
+                count = len(events)
+                last_hash = self._event_last_hash
+                if events:
+                    last = events[-1]
+                    if isinstance(last, dict):
+                        last_hash = str(last.get("hash") or last.get("event_hash")
+                                        or last_hash)
+                    else:
+                        last_hash = str(getattr(last, "hash", None)
+                                        or getattr(last, "event_hash", None)
+                                        or last_hash)
+                return count, last_hash
+            except Exception:
+                pass
+        return self._event_count, self._event_last_hash
 
     def _snapshot(self) -> dict:
         snap = {}
@@ -101,162 +941,6 @@ class AgentRuntime:
                 except OSError:
                     pass
         return snap
-
-    def run(self, ask_callback=None) -> dict:
-        start = time.monotonic()
-        self._initial_files = self._snapshot()
-        while True:
-            if self.cancelled:
-                return self._finish("cancelled by user")
-            if self.state.iterations >= self.config.max_iterations:
-                return self._finish("stopped: max_iterations reached (%d)" % self.config.max_iterations)
-            if self.state.consecutive_failures >= self.config.max_consecutive_failures:
-                return self._finish("stopped: max_consecutive_failures reached (%d)" % self.config.max_consecutive_failures)
-            if time.monotonic() - start > self.config.max_session_seconds:
-                return self._finish("stopped: max_session_seconds reached")
-            if self.policy.approvals.request_count > self.config.max_approvals:
-                return self._finish("stopped: max_approvals reached (%d)" % self.config.max_approvals)
-            self.state.iterations += 1
-            try:
-                action = self.provider.next_action({
-                    "task": self.state.task,
-                    "history": self.session.get("history", [])[-10:],
-                    "working_directory": self.terminal.current_dir,
-                })
-            except Exception as exc:
-                self.state.consecutive_failures += 1
-                self.state.failures.append("provider error: %s" % redact_text(str(exc)))
-                self._record({"type": "provider_error", "error": redact_text(str(exc))})
-                continue
-            error = self._validate(action)
-            if error:
-                self.state.consecutive_failures += 1
-                self.state.failures.append(error)
-                self._record({"type": "invalid_action", "action": action, "error": error})
-                continue
-            action_type = action["type"]
-            if action_type == "finish":
-                return self._finish(action["summary"])
-            if action_type == "ask_user":
-                if ask_callback is not None:
-                    answer = ask_callback(action["question"])
-                    self._record({"type": "ask_user", "question": action["question"], "answer": redact_text(str(answer))})
-                    continue
-                return self._finish("stopped: provider asked a question and no ask callback was given: %s" % action["question"])
-            if action_type == "remember":
-                if self.memory is not None:
-                    try:
-                        entry = self.memory.add(action["kind"], action["text"], source="session:%s" % self.session["id"])
-                        self._record({"type": "remember", "entry_id": entry.id, "kind": entry.kind})
-                    except ValueError as exc:
-                        self._record({"type": "remember_rejected", "error": str(exc)})
-                else:
-                    self._record({"type": "remember_skipped", "reason": "memory disabled"})
-                continue
-            if action_type in self.file_tools:
-                tool = self.file_tools[action_type]
-                try:
-                    tool.validate(action)
-                except ValueError as exc:
-                    self.state.consecutive_failures += 1
-                    self._record({"type": "invalid_action", "action": action, "error": str(exc)})
-                    continue
-                if action_type == "write_file":
-                    key = WriteFileTool.approval_key(action["path"], action["content"])
-                    try:
-                        self.policy.approvals.require(key, self.terminal.current_dir, "medium", ["file write"])
-                        allowed_write = True
-                    except Exception:
-                        allowed_write = False
-                    if not allowed_write and self.approval_callback is not None:
-                        verdict = self.approval_callback(key, self.terminal.current_dir, "medium", ["file write"])
-                        if verdict == "cancel":
-                            return self._finish("cancelled by user")
-                        if verdict is True:
-                            self.policy.approvals.approve(key, self.terminal.current_dir, "medium")
-                            allowed_write = True
-                        else:
-                            self.state.consecutive_failures += 1
-                            self._record({"type": "approval_rejected", "command": key, "risk_level": "medium", "reasons": ["file write"]})
-                            continue
-                    if not allowed_write:
-                        self.state.consecutive_failures += 1
-                        self._record({"type": "policy_blocked", "command": key, "risk_level": "medium", "reasons": ["file write"], "error": "approval required for file write"})
-                        continue
-                result = tool.execute(action)
-                if result.ok:
-                    self.state.consecutive_failures = 0
-                else:
-                    self.state.consecutive_failures += 1
-                    self.state.failures.append("file tool failed: %s" % result.error)
-                self._record({"type": "file_tool", "tool": action_type, "args": {k: v for k, v in action.items() if k != "content"}, "result": result.to_dict()})
-                continue
-            # Terminal action.
-            command = action["command"]
-            decision = self.policy.evaluate(command, self.terminal.current_dir)
-            if not decision.allowed:
-                if (self.approval_callback is not None and isinstance(decision.error, str)
-                        and "approval required" in decision.error):
-                    self.state.approval_requests += 1
-                    verdict = self.approval_callback(command, self.terminal.current_dir,
-                                                     decision.risk_level, decision.reasons)
-                    if verdict == "cancel":
-                        return self._finish("cancelled by user")
-                    if verdict is True:
-                        self.policy.approvals.approve(command, self.terminal.current_dir, decision.risk_level)
-                        decision = self.policy.evaluate(command, self.terminal.current_dir)
-                    else:
-                        self.state.consecutive_failures += 1
-                        self.state.failures.append("approval rejected: %s" % command)
-                        self._record({"type": "approval_rejected", "command": command,
-                                      "risk_level": decision.risk_level, "reasons": decision.reasons})
-                        continue
-                if not decision.allowed:
-                    self.state.consecutive_failures += 1
-                    self.state.failures.append("policy blocked: %s" % decision.error)
-                    self._record({"type": "policy_blocked", "command": command, "risk_level": decision.risk_level,
-                                  "reasons": decision.reasons, "error": decision.error})
-                    if isinstance(decision.error, str) and "approval required" in decision.error:
-                        self.state.approval_requests += 1
-                    continue
-            result = self.terminal.execute(command, approved=True, risk_level=decision.risk_level)
-            self.state.commands_run.append(command)
-            self.session.setdefault("commands_run", []).append(command)
-            success = result.exit_code == 0 and not result.timed_out
-            if success:
-                self.state.consecutive_failures = 0
-            else:
-                self.state.consecutive_failures += 1
-                self.state.failures.append("command failed: %s (exit %s)" % (command, result.exit_code))
-            self._record({"type": "terminal", "command": command, "risk_level": decision.risk_level,
-                          "result": result.to_dict()})
-
-    def _finish(self, summary: str) -> dict:
-        self.state.status = "finished"
-        self.state.summary = summary
-        self.session["status"] = "finished"
-        self.session["summary"] = summary
-        self.session["approved_hashes"] = sorted(self.policy.approvals.approved)
-        self.sessions.save(self.session)
-        report = FINISH_TEMPLATE.format(
-            completed=summary,
-            files=self._files_changed(),
-            commands=", ".join(self.state.commands_run) if self.state.commands_run else "none",
-            tests="unit and integration tests are run separately, see README",
-            failures="; ".join(self.state.failures) if self.state.failures else "none",
-            unresolved="none" if not self.state.failures else "; ".join(self.state.failures),
-        )
-        self.audit.log("finish", session_id=self.session["id"], summary=summary,
-                       iterations=self.state.iterations, commands_run=self.state.commands_run)
-        return {
-            "status": "finished",
-            "summary": summary,
-            "iterations": self.state.iterations,
-            "commands_run": self.state.commands_run,
-            "failures": self.state.failures,
-            "report": report,
-            "session_id": self.session["id"],
-        }
 
     def _files_changed(self) -> str:
         # Actual filesystem diff between run start and finish, not a guess

@@ -30,7 +30,7 @@ from urllib.parse import parse_qs, urlparse
 
 from styx_harness import __version__
 from styx_harness.agent.runtime import AgentRuntime
-from styx_harness.config import StyxConfig
+from styx_harness.config import DEFAULT_BASE_URL, StyxConfig
 from styx_harness.desktop.state import AppState
 from styx_harness.logging.audit import AuditLogger, redact_text
 from styx_harness.memory.json_store import JsonMemoryStore
@@ -77,18 +77,35 @@ class Handler(BaseHTTPRequestHandler):
 
     def _task_runner(self, task: str, provider_name: str, permission_mode: str, mock_script=None):
         state = self._state()
+        # Settings supply the desktop choices; environment config
+        # supplies budgets, cost rates, and provider defaults. The
+        # default route is the local Styx Router, with native
+        # Anthropic and OpenAI-compatible routes also available.
+        env_config = StyxConfig.from_env()
         config = StyxConfig(
             workspace=state.workspace.root,
             data_dir=state.data_dir,
             provider=provider_name,
-            model=state.settings.get("model", ""),
-            base_url=state.settings.get("base_url", ""),
+            model=state.settings.get("model", "") or env_config.model,
+            base_url=state.settings.get("base_url", "") or env_config.base_url or DEFAULT_BASE_URL,
+            anthropic_base_url=env_config.anthropic_base_url,
+            max_tokens=env_config.max_tokens,
+            stream=env_config.stream,
             max_iterations=int(state.settings.get("max_iterations", 20)),
             command_timeout_seconds=float(state.settings.get("command_timeout", 30)),
             max_output_chars=int(state.settings.get("max_output_chars", 20000)),
+            max_tool_calls=env_config.max_tool_calls,
+            max_total_tokens=env_config.max_total_tokens,
+            max_cost_usd=env_config.max_cost_usd,
+            stuck_repeat_limit=env_config.stuck_repeat_limit,
+            input_cost_per_million_usd=env_config.input_cost_per_million_usd,
+            output_cost_per_million_usd=env_config.output_cost_per_million_usd,
             auto_approve_low=True,
+            # Trusted auto-approves medium risk only. High risk still
+            # asks, and observe blocks mutations in the runtime.
             auto_approve_medium=(permission_mode == "trusted"),
             auto_approve_high=False,
+            permission_mode=permission_mode,
         )
         workspace = WorkspaceManager(config.workspace)
         terminal = TerminalTool(workspace, timeout_seconds=config.command_timeout_seconds,
@@ -101,17 +118,48 @@ class Handler(BaseHTTPRequestHandler):
         session = sessions.new_session(task)
         memory = JsonMemoryStore(os.path.join(config.data_dir, "memory.json"))
         audit = AuditLogger(os.path.join(config.data_dir, "audit.jsonl"))
-        if provider_name == "mock":
-            if mock_script:
-                provider = MockProvider(mock_script)
-            elif task.strip().lower().startswith("create hello"):
-                provider = MockProvider(list(DEMO_SCRIPT))
+        try:
+            if provider_name == "mock":
+                if mock_script:
+                    provider = MockProvider(mock_script)
+                elif task.strip().lower().startswith("create hello"):
+                    provider = MockProvider(list(DEMO_SCRIPT))
+                else:
+                    provider = MockProvider([{"type": "finish", "summary": "Mock provider: no scripted actions for this task in demo mode."}])
+            elif provider_name == "anthropic":
+                from styx_harness.models.anthropic import AnthropicProvider
+
+                provider = AnthropicProvider(
+                    model=config.model,
+                    api_key=config.anthropic_api_key(),
+                    base_url=config.anthropic_base_url,
+                    stream=config.stream,
+                    max_tokens=config.max_tokens,
+                    input_cost_per_million=config.input_cost_per_million_usd,
+                    output_cost_per_million=config.output_cost_per_million_usd,
+                )
             else:
-                provider = MockProvider([{"type": "finish", "summary": "Mock provider: no scripted actions for this task in demo mode."}])
-        else:
-            provider = OpenAICompatibleProvider(base_url=config.base_url, model=config.model,
-                                                api_key=os.environ.get("STYX_API_KEY", ""))
-        runtime = AgentRuntime(config, provider, workspace, terminal, policy, sessions, memory, audit, session)
+                # styx_router and openai_compatible share the native
+                # OpenAI-compatible tool-calling provider.
+                provider = OpenAICompatibleProvider(
+                    base_url=config.base_url or DEFAULT_BASE_URL,
+                    model=config.effective_model(),
+                    api_key=config.api_key(),
+                    stream=config.stream,
+                    input_cost_per_million=config.input_cost_per_million_usd,
+                    output_cost_per_million=config.output_cost_per_million_usd,
+                )
+            from styx_harness.events.store import EventStore
+
+            event_store = EventStore(os.path.join(config.data_dir, "events.sqlite3"))
+        except Exception as exc:
+            state.current_task = {"status": "failed", "session_id": session["id"],
+                                  "task": task, "summary": redact_text(str(exc))}
+            state.bus.emit("task.failed", session_id=session["id"],
+                           payload={"error": redact_text(str(exc))})
+            return
+        runtime = AgentRuntime(config, provider, workspace, terminal, policy, sessions,
+                               memory, audit, session, event_store=event_store)
         state.task_runtime = runtime
         state.current_task = {"status": "running", "session_id": session["id"], "task": task}
         state.bus.emit("task.started", session_id=session["id"], payload={"task": task})
@@ -119,16 +167,38 @@ class Handler(BaseHTTPRequestHandler):
 
         def on_event(entry: dict):
             etype = entry.get("type", "history")
-            mapping = {
-                "terminal": "command.completed" if entry.get("result", {}).get("exit_code") == 0 else "command.failed",
-                "policy_blocked": "agent.error",
-                "approval_rejected": "approval.resolved",
-                "provider_error": "agent.error",
-            }
-            state.bus.emit(mapping.get(etype, "agent.message"), session_id=session["id"], payload=entry)
+            # Approval cards are emitted by on_approval below with the
+            # approval id the renderer resolves; the runtime history
+            # copies would duplicate them without that id.
+            if etype in ("approval_requested", "approval_resolved", "session_started"):
+                return
+            result = entry.get("result", {}) if isinstance(entry.get("result"), dict) else {}
+            if etype == "terminal":
+                bus_type = "command.completed" if result.get("exit_code") == 0 else "command.failed"
+            elif etype == "tool_call":
+                bus_type = "tool.proposed"
+            elif etype in ("file_tool", "tool_result"):
+                bus_type = "tool.completed" if result.get("ok") else "tool.failed"
+            elif etype in ("assistant_delta", "assistant_message", "usage"):
+                bus_type = "agent.message"
+            elif etype in ("policy_blocked", "provider_error"):
+                bus_type = "agent.error"
+            elif etype == "approval_rejected":
+                bus_type = "approval.resolved"
+            elif etype in ("session_finished",):
+                bus_type = "session.completed"
+            elif etype in ("session_stopped", "session_failed"):
+                bus_type = "session.failed"
+            else:
+                bus_type = "agent.message"
+            state.bus.emit(bus_type, session_id=session["id"], payload=entry)
             if etype == "terminal":
                 state.bus.emit("agent.action_summary", session_id=session["id"],
-                               payload={"command": entry.get("command"), "exit_code": entry.get("result", {}).get("exit_code")})
+                               payload={"command": entry.get("command"), "exit_code": result.get("exit_code")})
+            if etype == "file_tool" and entry.get("tool") in ("edit", "write") and result.get("ok"):
+                path = result.get("data", {}).get("path") if isinstance(result.get("data"), dict) else None
+                if path:
+                    state.bus.emit("file.updated", session_id=session["id"], payload={"path": path})
 
         def on_approval(command: str, cwd: str, risk: str, reasons: list[str]):
             state._approval_counter += 1
@@ -156,7 +226,11 @@ class Handler(BaseHTTPRequestHandler):
             result = {"status": "failed", "summary": str(exc), "session_id": session["id"]}
             state.bus.emit("task.failed", session_id=session["id"], payload={"error": redact_text(str(exc))})
         state.current_task = {"status": result.get("status", "finished"), "session_id": session["id"], "task": task,
-                              "report": result.get("report", ""), "summary": result.get("summary", "")}
+                              "report": result.get("report", ""), "summary": result.get("summary", ""),
+                              "usage": result.get("usage", {}), "cost_usd": result.get("cost_usd", 0.0),
+                              "cost_known": result.get("cost_known", False),
+                              "tool_calls": result.get("tool_calls", 0),
+                              "event_log_path": result.get("event_log_path", "")}
         state.bus.emit("task.completed" if result.get("status") == "finished" else "task.failed",
                        session_id=session["id"], payload={"summary": result.get("summary", "")})
         state.bus.emit("session.completed", session_id=session["id"], payload={"summary": result.get("summary", "")})
@@ -361,9 +435,9 @@ class Handler(BaseHTTPRequestHandler):
                 term.stop()
                 return _send(self, {"stopped": data.get("id")})
             if path == "/api/providers/test":
-                base_url = data.get("base_url", "").rstrip("/")
-                if not base_url:
-                    return _send(self, {"error": "base_url is required"}, 400)
+                base_url = (data.get("base_url", "")
+                            or state.settings.get("base_url", "")
+                            or DEFAULT_BASE_URL).rstrip("/")
                 try:
                     with urllib.request.urlopen(base_url + "/models", timeout=10) as resp:
                         body = json.loads(resp.read().decode("utf-8"))

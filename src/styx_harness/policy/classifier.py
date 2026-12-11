@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 from dataclasses import dataclass, field
 
 # Always blocked, even with approval. These have no legitimate use
@@ -55,7 +56,7 @@ MEDIUM_PATTERNS = [
     (re.compile(r"\bpython\d*\s+-m\s+http\.server\b"), "starting a local service"),
     (re.compile(r"\bnode\b[^;|&]*server"), "starting a local service"),
     (re.compile(r"\bnohup\b|\b&\s*$"), "background service or process"),
-    (re.compile(r"\bgit\s+(push|commit|checkout|reset|clean)\b"), "repository state change"),
+    (re.compile(r"\bgit\s+(commit|checkout|reset|clean)\b"), "repository state change"),
     (re.compile(r"\bmv\b|\bcp\s+-[^\s]*r\b"), "moving or copying many files"),
     (re.compile(r"\bfind\b[^;|&]*-exec\b"), "bulk file operation"),
     (re.compile(r"\bchmod\b"), "permission change"),
@@ -76,13 +77,136 @@ class Classification:
 
 def _split_segments(command: str) -> list[str]:
     # Split on chain and pipe operators for inspection only.
-    return re.split(r"&&|\|\||;|\||\n", command)
+    return re.split(r"&&|\|\||;|\||\n|&", command)
+
+
+# Git global options that take a separate value before the subcommand,
+# for example: git -C <path> push, git --git-dir <path> push.
+_GIT_VALUE_OPTIONS = {
+    "-C", "-c", "--git-dir", "--work-tree", "--namespace",
+    "--super-prefix", "--config-env", "--exec-path", "--attr-source",
+}
+_GIT_WRAPPERS = {"env", "sudo", "command", "builtin", "nohup", "nice", "xargs"}
+_SHELL_KEYWORDS = {"then", "do", "else", "elif", "{", "}", "!", "time"}
+_ASSIGNMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+
+
+def _clean_token(token: str) -> str:
+    cleaned = token.strip()
+    while cleaned.startswith("$(") or cleaned.startswith("(") \
+            or cleaned.startswith("`"):
+        cleaned = cleaned[2:] if cleaned.startswith("$(") else cleaned[1:]
+    return cleaned.rstrip(")`;,").strip("\"'")
+
+
+def _tokenize(segment: str) -> list[str]:
+    try:
+        return shlex.split(segment, posix=True)
+    except ValueError:
+        return segment.split()
+
+
+def _git_subcommand(tokens: list[str], start: int) -> str | None:
+    """Return the git subcommand after global options, or None."""
+    i = start
+    while i < len(tokens):
+        token = _clean_token(tokens[i])
+        if not token:
+            i += 1
+            continue
+        if token == "--":
+            return None
+        if token in _GIT_VALUE_OPTIONS:
+            i += 2
+            continue
+        if any(token.startswith(opt + "=") for opt in _GIT_VALUE_OPTIONS
+               if opt.startswith("--")):
+            i += 1
+            continue
+        if (token.startswith("-C") or token.startswith("-c")) and len(token) > 2:
+            i += 1
+            continue
+        if token.startswith("-") and token != "-":
+            # Other global flags (--paginate, --no-pager, --bare, ...).
+            i += 1
+            continue
+        return token
+    return None
+
+
+def _git_subcommands(command: str) -> list[str]:
+    """Collect git subcommands in command position, per segment.
+
+    Handles chains and pipes, env/sudo-style wrappers, variable
+    assignments, command substitution, and sh -c quoted commands.
+    A plain mention such as echo "git push" is one quoted token and
+    is not a git invocation.
+    """
+    found: list[str] = []
+    for segment in _split_segments(command):
+        tokens = _tokenize(segment)
+        if not tokens:
+            continue
+        # Quoted shell payload: bash -c "git push", eval "git push".
+        first = os.path.basename(_clean_token(tokens[0]))
+        if first in ("sh", "bash", "zsh", "dash") and "-c" in tokens:
+            idx = tokens.index("-c")
+            if idx + 1 < len(tokens):
+                found.extend(_git_subcommands(tokens[idx + 1]))
+        if first == "eval" and len(tokens) > 1:
+            found.extend(_git_subcommands(" ".join(tokens[1:])))
+        # Command substitution anywhere: echo $(git push), `git push`.
+        for pos, raw in enumerate(tokens):
+            if raw.startswith("$(") or raw.startswith("`") \
+                    or raw.startswith("("):
+                if os.path.basename(_clean_token(raw)) == "git":
+                    sub = _git_subcommand(tokens, pos + 1)
+                    if sub:
+                        found.append(sub)
+        # Command position, skipping keywords, assignments, wrappers.
+        i = 0
+        while i < len(tokens):
+            token = _clean_token(tokens[i])
+            base = os.path.basename(token)
+            if token in _SHELL_KEYWORDS or _ASSIGNMENT_RE.match(token):
+                i += 1
+                continue
+            if base in _GIT_WRAPPERS:
+                i += 1
+                while i < len(tokens):
+                    inner = _clean_token(tokens[i])
+                    if _ASSIGNMENT_RE.match(inner):
+                        i += 1
+                        continue
+                    if inner.startswith("-") and inner != "-":
+                        i += 2 if inner in ("-u", "-g", "-n", "-p") else 1
+                        continue
+                    break
+                continue
+            break
+        if i < len(tokens) and os.path.basename(_clean_token(tokens[i])) == "git":
+            sub = _git_subcommand(tokens, i + 1)
+            if sub:
+                found.append(sub)
+    return found
+
+
+def _is_git_push(command: str) -> bool:
+    return "push" in _git_subcommands(command)
 
 
 def classify(command: str, workspace_root: str = "", allow_network: bool = False) -> Classification:
     text = command.strip()
     if not text:
         return Classification("low", ["empty command"])
+    # Git push is hard-blocked, even with approval, in any segment of
+    # a chain and behind git global options. Git commit is not.
+    if _is_git_push(text):
+        return Classification(
+            "high",
+            ["git push is prohibited (hard-blocked, even with approval)"],
+            prohibited=True,
+        )
     for pattern, reason in PROHIBITED_PATTERNS:
         if pattern.search(text):
             return Classification("high", [reason], prohibited=True)
@@ -114,6 +238,12 @@ def classify(command: str, workspace_root: str = "", allow_network: bool = False
     for pattern, reason in MEDIUM_PATTERNS:
         if pattern.search(text):
             reasons.append(reason)
+    # Repository state changes behind git global options, for example
+    # git -C <path> commit, are medium like the plain form.
+    if any(sub in ("commit", "checkout", "reset", "clean")
+           for sub in _git_subcommands(text)):
+        if "repository state change" not in reasons:
+            reasons.append("repository state change")
     if reasons:
         return Classification("medium", reasons)
     # A command that writes outside via redirection was already caught

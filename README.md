@@ -1,15 +1,17 @@
 # Styx
 
-Styx is a local-first desktop AI Harness IDE for supervising AI coding
-agents. It is a real Electron desktop application, not a CLI-only
-harness and not a browser dashboard. The desktop window talks to a
-real Python runtime on localhost, which runs a bounded agent loop,
-classifies commands, asks for exact approval, and keeps a complete
-audit trail.
+Styx is a local-first AI coding harness with two surfaces on one
+runtime: a CLI (`./styx run`) and an Electron desktop app. Both drive
+the same bounded native tool-calling loop, the same policy engine
+with exact approvals, and the same append-only event log. The
+desktop window talks to the Python runtime on localhost; the CLI
+runs it directly in your terminal.
 
-The desktop interface is the primary product. The CLI remains for
-automation and testing, but it is not presented as the finished Styx
-product.
+Stage 0 is the current foundation: a native tool-calling loop on an
+event-sourced core, described below. The packaged builds under
+desktop/dist predate Stage 0 and are stale. Do not use them as
+evidence of current source behavior; they need a rebuild before any
+release claim.
 
 ## What Styx does
 
@@ -19,9 +21,102 @@ product.
 - Edit and save real files, with a Changes view and a real diff
 - Run a separate user terminal, clearly labelled as user-controlled
 - Review sessions, memory, audit logs, and settings in the app
-- Configure mock or OpenAI-compatible providers, and test a provider
-  endpoint, without storing a key in a normal config file
+- Configure the Styx Router route (the default), native Anthropic,
+  another OpenAI-compatible endpoint, or the offline mock, and test
+  a provider endpoint, without storing a key in a config file
 - Run in demo mode with no key and no network
+
+
+## Stage 0: native tool loop and event log
+
+The runtime asks the provider for one assistant turn at a time using
+native tool calling. The model may return text, tool calls, or both.
+Assistant text with no tool calls is the final answer. Tool results
+go back as tool messages, in the order the model asked for them.
+There is no one-JSON-action protocol anymore; legacy mock scripts are
+converted to native turns by the mock provider.
+
+Tools, all workspace scoped:
+
+- `read`: read a file with line numbers; records a snapshot so edits
+  can verify the file has not changed since it was read.
+- `edit`: replace exact text in a file that was read first. Fails on
+  zero or multiple matches unless replace_all is set.
+- `write`: write exact text, creating parent folders. Overwriting an
+  existing file requires a prior read.
+- `glob`: find files by pattern, including `**` recursion.
+- `grep`: search file contents by regular expression.
+- `bash`: run one shell command, only after policy classification
+  and any required exact approval.
+
+Independent `read`, `glob`, and `grep` calls in one batch may run in
+parallel. `edit`, `write`, `bash`, and unknown tools run one at a
+time. An unknown tool, bad arguments, a blocked action, or a failed
+command is returned to the model as an error observation and counted
+as a failure. It never crashes the loop and is never reported as
+success.
+
+Approvals are exact. A bash approval covers the exact command string
+in the exact working directory at the classified risk level. An edit
+or write approval covers a key built from the path and hashes of the
+exact old and new content, so approving one change does not approve
+a different change to the same file. Read-only tools need no
+approval. `git push` is hard-blocked by policy, even with approval.
+With no approval callback, a gated action is blocked, not executed.
+
+Every run appends to an append-only SQLite event log at
+`<data-dir>/events.sqlite3`: session start, assistant messages, tool
+calls, approval requests and resolutions, tool results, usage,
+provider errors, and how the session ended. Each event hashes the
+previous one for its session, and secrets are redacted before
+storage. Replay is a pure projection of that log:
+
+```
+./styx sessions replay <session-id> --data-dir ./data
+```
+
+Replay reconstructs the canonical messages, final text, usage, cost,
+status, event count, and last hash, and the hash chain can be
+verified against the stored rows.
+
+Budgets bound every run: iterations, consecutive failures, approvals,
+session seconds, tool calls, total tokens, and cost. A budget of 0
+for tool calls, tokens, or cost means unlimited. Usage is
+accumulated every turn and reported at the end with the session id
+and event log path. Cost is reported in USD only when the provider
+reports a cost or when you configure local input and output rates
+per million tokens. Otherwise cost is reported as unknown; Styx does
+not invent a price. A stuck detector stops the run when the same
+tool call with the same arguments produces the same result
+`stuck_repeat_limit` times in a row.
+
+Run a real model through the default Styx Router route:
+
+```
+export STYX_API_KEY=...        # only if your router needs a key
+./styx run --interactive \
+  --workspace ./workspace \
+  --task "Read the README, fix the typo in the title, and verify"
+```
+
+`--interactive` shows each exact command or edit key with its risk
+reasons before anything gated runs, and streams assistant text as it
+arrives. The default base URL is http://127.0.0.1:20127/v1 and the
+default router model is `darren1`; override it with `--model` or
+`STYX_MODEL`. For native Anthropic use `--provider anthropic` with
+`ANTHROPIC_API_KEY` set and an explicit `--model`. For any other
+OpenAI-compatible endpoint use
+`--provider openai_compatible --base-url <url> --model <model>`.
+
+The demo stays offline and deterministic:
+
+```
+./styx demo --workspace ./workspace --data-dir ./data
+```
+
+See .env.example and config/example.yaml for every setting, and
+THIRD_PARTY_NOTICES.md for what was studied versus what is original
+Styx code.
 
 ## Architecture
 
@@ -46,10 +141,11 @@ has no Node access and no shell access. Every path, command, and file
 operation is re-validated by the runtime server, so a compromised
 renderer cannot bypass policy.
 
-The runtime itself is the renamed and extended agent harness:
-bounded loop, tool registry, terminal tool, workspace manager, risk
-classifier, policy engine, approval manager, session store, memory
-store, audit logger, mock provider, and OpenAI-compatible provider.
+The runtime itself is the Stage 0 harness: native tool-calling loop,
+tool registry with read/edit/write/glob/grep/bash, terminal tool,
+workspace manager, risk classifier, policy engine, approval manager,
+session store, append-only event store, memory store, audit logger,
+and mock, Styx Router / OpenAI-compatible, and Anthropic providers.
 
 ## Installation
 
@@ -103,24 +199,35 @@ work, through the real runtime, policy, session store, and audit log.
 
 ## Provider setup
 
-Settings, in the app or via /api/settings, include provider, model,
-base URL, and permission mode. A key is never written to settings.json
-or to a session file. For a real model, set STYX_API_KEY in the
-environment that launches the runtime, and use provider
-openai_compatible with a base URL such as
-http://127.0.0.1:20128/v1 and a model such as darren1 or Claude111 on
-that local router. Use /api/providers/test to check a base URL and
-list models, without sending a key in that request.
+The default provider route is the local Styx Router at
+http://127.0.0.1:20127/v1, using native tool calling. The default
+model is empty; set `--model`, `STYX_MODEL`, or the desktop model
+setting to a model your router serves. A key is never written to
+settings.json, a config file, or a session file. Set `STYX_API_KEY`
+in the environment that launches Styx if your router needs one.
+
+Native Anthropic is available with provider `anthropic`, base URL
+https://api.anthropic.com, and `ANTHROPIC_API_KEY` in the
+environment. Any other OpenAI-compatible endpoint works with
+provider `openai_compatible` and its base URL. The `mock` provider
+needs no key and no network and powers the demo and the tests.
+
+In the desktop app, Settings include provider, model, base URL, and
+permission mode, and /api/providers/test lists the models a base URL
+serves, without sending a key in that request.
 
 ## Permission modes
 
-- Observe: read-only low-risk work only, no automatic file changes.
-- Ask: safe reads run automatically, file changes and risky commands
-  need approval, outside the workspace is always denied.
-- Trusted workspace: low-risk and ordinary workspace file changes run
-  automatically, medium and high still need approval, outside the
-  workspace is always denied, always-prohibited operations stay
-  prohibited in every mode.
+- Observe: read, glob, and grep run; edit, write, and mutating bash
+  commands are blocked outright. Plainly read-only bash commands may
+  still run after policy classification.
+- Ask: read-only tools run automatically; edit, write, and medium or
+  high risk bash commands need exact approval; outside the workspace
+  is always denied.
+- Trusted workspace: medium risk actions are auto-approved, including
+  ordinary workspace file changes. High risk still asks, outside the
+  workspace is always denied, and hard-blocked operations such as
+  `git push` stay blocked in every mode.
 
 There is no unrestricted mode and no disable-all-security mode.
 
@@ -133,9 +240,10 @@ node --check desktop/main.js
 node --check desktop/app.js
 ```
 
-Backend tests at v2: 30 tests, all passing, including 3 new desktop
-tests for events, changes and diff, user terminal, server demo, and
-server approval. GUI click-through test: STYX_GUI_TEST=1 launches the
+Backend tests cover the native loop, tools, providers, event store
+and replay, policy, approvals, desktop server, and the CLI demo end
+to end. Stage 0 runtime tests live in
+tests/unit/test_stage0_runtime.py. GUI click-through test: STYX_GUI_TEST=1 launches the
 real Electron window under Xvfb, clicks Welcome then Run demo, opens
 hello.txt in Monaco, creates an xterm terminal, sends echo xterm-works,
 and checks hello.txt, Monaco value, and terminal output. That test
@@ -147,9 +255,9 @@ end-to-end coverage for the main flows.
 ## Project structure
 
 - desktop/: Electron main, HTML, CSS, JS, package.json
-- src/styx_harness/: runtime, policy, workspace, sessions, memory, audit
+- src/styx_harness/: runtime, tools, models, events, policy, workspace, sessions, memory, audit
 - src/styx_harness/desktop/: event protocol, app state, HTTP server
-- tests/unit/: terminal, policy, redaction, runtime, desktop
+- tests/unit/: terminal, policy, redaction, runtime, Stage 0 loop, tools, providers, event store, desktop
 - tests/integration/: CLI demo end to end
 - config/example.yaml, examples/demo-task.md
 - evidence/welcome.png: genuine screenshot from the Electron launch
@@ -378,9 +486,9 @@ in the GUI is inspection only.
 
 1. Windows launch verification on a real Windows machine, then an
    NSIS installer if Wine or a Windows builder becomes available.
-2. Native tool calling for OpenAI-compatible providers.
-3. Session resume in the GUI, not just session inspection.
-4. File patch tool behind the same policy engine.
+2. Session resume in the GUI, not just session inspection.
+3. Rebuild the desktop packages from current source; the dist builds
+   predate Stage 0 and are stale.
 
 ## Migration note
 

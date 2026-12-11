@@ -1,18 +1,39 @@
 # Styx example configuration.
 # Copy to config/local.yaml and edit, or use environment variables instead.
-# No secret belongs in this file. See .env.example for keys.
+# No secret belongs in this file. Keys come from the environment only:
+# STYX_API_KEY for the router route, ANTHROPIC_API_KEY for Anthropic.
 workspace: ./workspace
 data_dir: ./data
-provider: mock
+# Default route is the local Styx Router. Other values:
+# openai_compatible, anthropic, mock.
+provider: styx_router
+# Empty means the router default combo, darren1. Set to override.
+# Anthropic and other endpoints need an explicit model.
 model: ""
-base_url: ""
+base_url: http://127.0.0.1:20127/v1
+api_key_env: STYX_API_KEY
+anthropic_base_url: https://api.anthropic.com
+anthropic_api_key_env: ANTHROPIC_API_KEY
+max_tokens: 4096
+stream: true
 max_iterations: 20
 max_consecutive_failures: 3
 max_approvals: 10
 max_session_seconds: 600
 command_timeout_seconds: 30
 max_output_chars: 20000
+budgets:
+  # 0 means unlimited for tool calls, tokens, and cost.
+  max_tool_calls: 0
+  max_total_tokens: 0
+  max_cost_usd: 0
+  stuck_repeat_limit: 3
+  # Optional local price table, USD per million tokens. Leave at 0
+  # and cost is reported as unknown unless the provider reports one.
+  input_cost_per_million_usd: 0
+  output_cost_per_million_usd: 0
 auto_approve_low: true
 auto_approve_medium: false
 auto_approve_high: false
 allow_network: false
+permission_mode: ask

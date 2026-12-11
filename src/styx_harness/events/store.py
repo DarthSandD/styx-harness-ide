@@ -1,0 +1,281 @@
+"""SQLite append-only event store with a per-session hash chain.
+
+Every session fact (start, messages, tool calls and results,
+approvals, usage, finish) is one immutable row. UPDATE and DELETE
+are blocked by triggers, payloads are secret-redacted before they
+are stored, and each event hashes the previous event hash for its
+session plus its own session, type, timestamp, and canonical JSON
+payload. Replay is a pure projection of the stored rows: it
+generates no timestamps and reads nothing outside the log, so the
+same log always replays to the same dict.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import sqlite3
+import threading
+import uuid
+from datetime import datetime, timezone
+
+from styx_harness.logging.audit import redact_value
+
+GENESIS_HASH = "0" * 64
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS events (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT,
+    event_id TEXT UNIQUE,
+    type TEXT,
+    created_at TEXT,
+    payload_json TEXT,
+    prev_hash TEXT,
+    event_hash TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_events_session_seq
+    ON events (session_id, seq);
+CREATE INDEX IF NOT EXISTS idx_events_session_type
+    ON events (session_id, type);
+CREATE TRIGGER IF NOT EXISTS events_no_update
+BEFORE UPDATE ON events
+BEGIN
+    SELECT RAISE(ABORT, 'events are append-only');
+END;
+CREATE TRIGGER IF NOT EXISTS events_no_delete
+BEFORE DELETE ON events
+BEGIN
+    SELECT RAISE(ABORT, 'events are append-only');
+END;
+"""
+
+
+def _canonical_json(value) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"),
+                      ensure_ascii=False)
+
+
+def _event_hash(prev_hash: str, session_id: str, event_type: str,
+                created_at: str, payload_json: str) -> str:
+    material = "\n".join([prev_hash, session_id, event_type, created_at,
+                          payload_json])
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()
+
+
+def _row_to_dict(row) -> dict:
+    payload = json.loads(row["payload_json"]) if row["payload_json"] else {}
+    return {
+        "seq": row["seq"],
+        "session_id": row["session_id"],
+        "event_id": row["event_id"],
+        "type": row["type"],
+        "event_type": row["type"],
+        "created_at": row["created_at"],
+        "payload": payload,
+        "payload_json": row["payload_json"],
+        "prev_hash": row["prev_hash"],
+        "event_hash": row["event_hash"],
+    }
+
+
+class EventStore:
+    def __init__(self, path):
+        self.path = str(path)
+        directory = os.path.dirname(os.path.abspath(self.path))
+        if directory:
+            os.makedirs(directory, exist_ok=True)
+        self._lock = threading.Lock()
+        self._conn = sqlite3.connect(self.path, check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        with self._lock:
+            self._conn.execute("PRAGMA journal_mode=WAL")
+            self._conn.execute("PRAGMA synchronous=NORMAL")
+            self._conn.executescript(_SCHEMA)
+            self._conn.commit()
+
+    def append(self, session_id: str, event_type: str, payload: dict,
+               created_at: str | None = None,
+               event_id: str | None = None) -> dict:
+        if not isinstance(session_id, str) or not session_id:
+            raise ValueError("session_id must be a non-empty string")
+        if not isinstance(event_type, str) or not event_type:
+            raise ValueError("event_type must be a non-empty string")
+        if payload is None:
+            payload = {}
+        if not isinstance(payload, dict):
+            raise ValueError("payload must be an object")
+        clean_payload = redact_value(payload)
+        payload_json = _canonical_json(clean_payload)
+        stamp = created_at or datetime.now(timezone.utc).isoformat()
+        eid = event_id or uuid.uuid4().hex
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT event_hash FROM events WHERE session_id = ? "
+                "ORDER BY seq DESC LIMIT 1",
+                (session_id,),
+            ).fetchone()
+            prev_hash = row["event_hash"] if row else GENESIS_HASH
+            digest = _event_hash(prev_hash, session_id, event_type, stamp,
+                                 payload_json)
+            cursor = self._conn.execute(
+                "INSERT INTO events (session_id, event_id, type, created_at, "
+                "payload_json, prev_hash, event_hash) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (session_id, eid, event_type, stamp, payload_json,
+                 prev_hash, digest),
+            )
+            self._conn.commit()
+            seq = cursor.lastrowid
+        return {
+            "seq": seq,
+            "session_id": session_id,
+            "event_id": eid,
+            "type": event_type,
+            "event_type": event_type,
+            "created_at": stamp,
+            "payload": clean_payload,
+            "payload_json": payload_json,
+            "prev_hash": prev_hash,
+            "event_hash": digest,
+        }
+
+    def list_events(self, session_id: str, after_seq: int = 0) -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT seq, session_id, event_id, type, created_at, "
+                "payload_json, prev_hash, event_hash FROM events "
+                "WHERE session_id = ? AND seq > ? ORDER BY seq ASC",
+                (session_id, int(after_seq)),
+            ).fetchall()
+        return [_row_to_dict(row) for row in rows]
+
+    def verify_chain(self, session_id: str) -> bool:
+        prev_hash = GENESIS_HASH
+        for event in self.list_events(session_id):
+            if event["prev_hash"] != prev_hash:
+                return False
+            expected = _event_hash(
+                event["prev_hash"], event["session_id"], event["type"],
+                event["created_at"], event["payload_json"],
+            )
+            if expected != event["event_hash"]:
+                return False
+            # Stored payload must be the canonical form that was hashed.
+            if _canonical_json(event["payload"]) != event["payload_json"]:
+                return False
+            prev_hash = event["event_hash"]
+        return True
+
+    def replay(self, session_id: str) -> dict:
+        events = self.list_events(session_id)
+        messages: list[dict] = []
+        tool_calls: list = []
+        tool_results: list = []
+        approvals: list = []
+        usage: dict = {}
+        cost_usd = None
+        final_text = ""
+        status = "running" if events else "unknown"
+
+        def add_usage(source: dict) -> None:
+            nonlocal cost_usd
+            nested = source.get("usage")
+            fields = nested if isinstance(nested, dict) else source
+            for key, value in fields.items():
+                if key == "cost_usd":
+                    continue
+                if isinstance(value, bool):
+                    continue
+                if isinstance(value, (int, float)):
+                    usage[key] = usage.get(key, 0) + value
+            cost = source.get("cost_usd")
+            if cost is None and isinstance(nested, dict):
+                cost = nested.get("cost_usd")
+            if isinstance(cost, (int, float)) and not isinstance(cost, bool):
+                cost_usd = (cost_usd or 0.0) + float(cost)
+
+        for event in events:
+            kind = event["type"]
+            payload = event["payload"] if isinstance(event["payload"], dict) else {}
+            if kind == "session_started":
+                system_prompt = payload.get("system_prompt")
+                if system_prompt:
+                    messages.append({"role": "system", "content": system_prompt})
+                task = payload.get("task")
+                if task:
+                    messages.append({"role": "user", "content": task})
+                status = "running"
+            elif kind == "user_message":
+                content = payload.get("content", payload.get("text", ""))
+                messages.append({"role": "user", "content": content})
+            elif kind == "assistant_message":
+                text = payload.get("text", payload.get("content", ""))
+                message = {"role": "assistant", "content": text}
+                calls = payload.get("tool_calls") or []
+                if calls:
+                    message["tool_calls"] = calls
+                    tool_calls.extend(calls)
+                messages.append(message)
+                if isinstance(payload.get("usage"), dict) \
+                        or payload.get("cost_usd") is not None:
+                    add_usage(payload)
+            elif kind == "tool_result":
+                content = payload.get("content", "")
+                if not isinstance(content, str):
+                    content = _canonical_json(content)
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": payload.get("tool_call_id", ""),
+                    "name": payload.get("name", ""),
+                    "content": content,
+                })
+                tool_results.append(dict(payload))
+            elif kind in ("approval_requested", "approval_resolved",
+                          "approval_denied", "approval_approved"):
+                entry = {"type": kind}
+                entry.update(payload)
+                approvals.append(entry)
+            elif kind == "usage":
+                add_usage(payload)
+            elif kind in ("session_finished", "session_stopped",
+                          "session_failed"):
+                status = {
+                    "session_finished": "finished",
+                    "session_stopped": "stopped",
+                    "session_failed": "failed",
+                }[kind]
+                final_text = (
+                    payload.get("final_text")
+                    or payload.get("text")
+                    or payload.get("result")
+                    or payload.get("error")
+                    or final_text
+                )
+            # Any other event type is preserved in the log and ignored
+            # by this projection, which keeps replay forward compatible.
+
+        return {
+            "session_id": session_id,
+            "event_count": len(events),
+            "last_hash": events[-1]["event_hash"] if events else GENESIS_HASH,
+            "messages": messages,
+            "tool_calls": tool_calls,
+            "tool_results": tool_results,
+            "approvals": approvals,
+            "usage": usage,
+            "cost_usd": cost_usd,
+            "final_text": final_text,
+            "status": status,
+        }
+
+    def close(self) -> None:
+        with self._lock:
+            if self._conn is not None:
+                self._conn.close()
+                self._conn = None
+
+    def __enter__(self) -> "EventStore":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()

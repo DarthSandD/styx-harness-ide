@@ -1,19 +1,19 @@
-"""OpenAI-compatible provider adapter, including 9Router-style routers.
+"""OpenAI-compatible provider adapter, including router endpoints.
 
-This adapter calls an HTTP chat completions endpoint directly. It
-does not invoke any Hermes or Claude binary, shell wrapper, or other
-agent CLI. That is the point of the own-agent-loop direction: Styx
-owns the loop, the router only supplies model text.
+This adapter calls an HTTP chat completions endpoint directly with
+native tool calling. It does not invoke any other agent CLI. That is
+the point of the own-agent-loop direction: Styx owns the loop, the
+endpoint only supplies model turns.
 
 Configuration, all from the environment or CLI flags, never hard-coded:
-  STYX_BASE_URL  e.g. http://127.0.0.1:20128/v1 for a local 9Router
-  STYX_MODEL     e.g. darren1 or Claude111 on that router
-  STYX_API_KEY   the key for that router; empty means the request will
-                  fail at the server, and the error is reported, not hidden.
+  STYX_BASE_URL  e.g. http://127.0.0.1:20128/v1 for a local router
+  STYX_MODEL     the model name on that endpoint
+  STYX_API_KEY   the key for that endpoint; empty means no auth header
+                 is sent and a server rejection is reported, not hidden.
 
-The model is asked to return one JSON action only, matching the
-schema in models/base.py. Invalid JSON is a provider failure, counted
-by the runtime, never silently treated as a command.
+complete() streams by default and falls back once to a non-streaming
+request when the endpoint rejects streaming before producing output.
+next_action() keeps the legacy one-JSON-action behaviour.
 """
 from __future__ import annotations
 
@@ -21,31 +21,46 @@ import json
 import urllib.error
 import urllib.request
 
-from styx_harness.models.base import ModelProvider
-
-SYSTEM_PROMPT = (
-    "You are Styx, a careful coding agent. "
-    "Work like this, in order: list_files to see the workspace, "
-    "read_file to read anything before you change it, make the smallest "
-    "safe change with write_file or terminal, then verify with a read, "
-    "a list, or a test command, then finish with a plain summary. "
-    "Return exactly one JSON object, no other text. "
-    "Tools: list_files {subdir}, read_file {path}, write_file {path, content}, "
-    "search_files {query}, terminal {command}, finish {summary}, "
-    "ask_user {question}, remember {kind, text}. "
-    "Prefer file tools over shell redirection for reading and writing. "
-    "Never claim success without a tool result that shows it. "
-    "Example list action: {\"type\": \"list_files\"}. "
-    "Example read action: {\"type\": \"read_file\", \"path\": \"hello.txt\"}. "
-    "Example write action: {\"type\": \"write_file\", \"path\": \"hello.txt\", \"content\": \"Hello from Styx\\n\"}. "
-    "Example finish action: {\"type\": \"finish\", \"summary\": \"Done.\"}."
+from styx_harness.models.base import (
+    LEGACY_SYSTEM_PROMPT,
+    AssistantTurn,
+    ModelProvider,
+    ToolCall,
+    content_text,
+    http_error_message,
+    iter_lines,
+    open_request,
+    parse_arguments,
+    read_body,
+    redact,
+    usage_from_mapping,
 )
+
+SYSTEM_PROMPT = LEGACY_SYSTEM_PROMPT
+
+# Statuses that plausibly mean "streaming or stream_options unsupported"
+# rather than an auth, quota or server failure worth surfacing as-is.
+_STREAM_REJECT_STATUSES = {400, 404, 405, 406, 415, 422, 501}
+
+
+class _StreamRejected(Exception):
+    """Streaming was rejected before any output was produced."""
 
 
 class OpenAICompatibleProvider(ModelProvider):
     name = "openai_compatible"
 
-    def __init__(self, base_url: str, model: str, api_key: str = "", timeout_seconds: float = 60.0):
+    def __init__(
+        self,
+        base_url: str,
+        model: str,
+        api_key: str = "",
+        timeout_seconds: float = 60,
+        stream: bool = True,
+        opener=None,
+        input_cost_per_million: float = 0,
+        output_cost_per_million: float = 0,
+    ):
         if not base_url:
             raise ValueError("base_url is required for the OpenAI-compatible provider")
         if not model:
@@ -54,35 +69,279 @@ class OpenAICompatibleProvider(ModelProvider):
         self.model = model
         self.api_key = api_key
         self.timeout_seconds = timeout_seconds
+        self.stream = stream
+        self.opener = opener
+        self.input_cost_per_million = input_cost_per_million
+        self.output_cost_per_million = output_cost_per_million
 
-    def next_action(self, context: dict) -> dict:
-        task = context.get("task", "")
-        history = context.get("history", [])[-10:]
-        messages = [{"role": "system", "content": SYSTEM_PROMPT}]
-        messages.append({"role": "user", "content": "Task: %s\nHistory (most recent first is last): %s" % (task, json.dumps(history))})
-        payload = json.dumps({
-            "model": self.model,
-            "messages": messages,
-            "temperature": 0.2,
-        }).encode("utf-8")
-        request = urllib.request.Request(
-            self.base_url + "/chat/completions",
-            data=payload,
-            headers={"Content-Type": "application/json", "Authorization": "Bearer %s" % self.api_key},
+    @property
+    def _url(self) -> str:
+        if self.base_url.endswith("/chat/completions"):
+            return self.base_url
+        return self.base_url + "/chat/completions"
+
+    def _request(self, payload: dict, streaming: bool) -> urllib.request.Request:
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "text/event-stream" if streaming else "application/json",
+        }
+        if self.api_key:
+            headers["Authorization"] = "Bearer %s" % self.api_key
+        return urllib.request.Request(
+            self._url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers=headers,
             method="POST",
         )
+
+    def _payload(self, messages, tools, streaming: bool) -> dict:
+        payload: dict = {
+            "model": self.model,
+            "messages": list(messages),
+            "stream": streaming,
+        }
+        if tools:
+            payload["tools"] = list(tools)
+            payload["tool_choice"] = "auto"
+            payload["parallel_tool_calls"] = True
+        if streaming:
+            payload["stream_options"] = {"include_usage": True}
+        return payload
+
+    def complete(self, messages, tools=None, on_text_delta=None) -> AssistantTurn:
+        if self.stream:
+            try:
+                return self._complete_streaming(messages, tools, on_text_delta)
+            except _StreamRejected as rejected:
+                turn = self._complete_non_streaming(messages, tools, on_text_delta)
+                turn.raw["stream_fallback"] = True
+                turn.raw["stream_fallback_reason"] = redact(str(rejected), self.api_key)
+                return turn
+        return self._complete_non_streaming(messages, tools, on_text_delta)
+
+    def _open(self, payload: dict, streaming: bool):
+        request = self._request(payload, streaming)
         try:
-            with urllib.request.urlopen(request, timeout=self.timeout_seconds) as response:
-                body = json.loads(response.read().decode("utf-8"))
+            return open_request(self.opener, request, self.timeout_seconds)
         except urllib.error.HTTPError as exc:
-            raise RuntimeError("model request failed with HTTP %s" % exc.code) from exc
+            if streaming and exc.code in _STREAM_REJECT_STATUSES:
+                raise _StreamRejected(http_error_message(exc, self.api_key)) from exc
+            raise RuntimeError(http_error_message(exc, self.api_key)) from exc
         except Exception as exc:
-            raise RuntimeError("model request failed: %s" % exc) from exc
+            raise RuntimeError(
+                "model request failed: %s" % redact(str(exc), self.api_key)
+            ) from exc
+
+    def _complete_non_streaming(self, messages, tools, on_text_delta) -> AssistantTurn:
+        payload = self._payload(messages, tools, streaming=False)
+        response = self._open(payload, streaming=False)
         try:
-            content = body["choices"][0]["message"]["content"]
-            action = json.loads(content)
-        except (KeyError, IndexError, ValueError) as exc:
-            raise RuntimeError("model did not return a valid JSON action") from exc
-        if not isinstance(action, dict) or "type" not in action:
-            raise RuntimeError("model action missing type")
-        return action
+            body = json.loads(read_body(response).decode("utf-8", "replace"))
+        except ValueError as exc:
+            raise RuntimeError("model did not return valid JSON") from exc
+        finally:
+            _close(response)
+        turn = self._turn_from_body(body)
+        if on_text_delta is not None and turn.text:
+            on_text_delta(turn.text)
+        return turn
+
+    def _turn_from_body(self, body: dict) -> AssistantTurn:
+        if not isinstance(body, dict):
+            raise RuntimeError("model did not return a valid response object")
+        if body.get("error"):
+            raise RuntimeError(
+                "model request failed: %s"
+                % redact(json.dumps(body["error"])[:500], self.api_key)
+            )
+        choices = body.get("choices") or []
+        choice = choices[0] if choices and isinstance(choices[0], dict) else {}
+        message = choice.get("message") or choice.get("delta") or {}
+        calls = []
+        for index, item in enumerate(message.get("tool_calls") or []):
+            if not isinstance(item, dict):
+                continue
+            function = item.get("function") if isinstance(item.get("function"), dict) else {}
+            arguments, raw_arguments = parse_arguments(
+                function.get("arguments", item.get("arguments", ""))
+            )
+            calls.append(
+                ToolCall(
+                    id=str(item.get("id") or "call_%d" % (index + 1)),
+                    name=str(function.get("name") or item.get("name") or ""),
+                    arguments=arguments,
+                    raw_arguments=raw_arguments,
+                )
+            )
+        if not calls and isinstance(message.get("function_call"), dict):
+            legacy = message["function_call"]
+            arguments, raw_arguments = parse_arguments(legacy.get("arguments", ""))
+            calls.append(
+                ToolCall(
+                    id="call_1",
+                    name=str(legacy.get("name") or ""),
+                    arguments=arguments,
+                    raw_arguments=raw_arguments,
+                )
+            )
+        return AssistantTurn(
+            text=content_text(message.get("content")),
+            tool_calls=calls,
+            usage=usage_from_mapping(
+                body.get("usage"),
+                self.input_cost_per_million,
+                self.output_cost_per_million,
+            ),
+            finish_reason=str(choice.get("finish_reason") or ""),
+            model=str(body.get("model") or self.model),
+            raw=dict(body),
+        )
+
+    def _complete_streaming(self, messages, tools, on_text_delta) -> AssistantTurn:
+        payload = self._payload(messages, tools, streaming=True)
+        response = self._open(payload, streaming=True)
+        text_parts: list[str] = []
+        # index -> {"id": str, "name": str, "arguments": str}
+        pending: dict[int, dict] = {}
+        finish_reason = ""
+        model = self.model
+        usage_data = None
+        chunk_count = 0
+        emitted = False
+        buffered_plain: list[str] = []
+        try:
+            for line in iter_lines(response):
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                if buffered_plain:
+                    buffered_plain.append(line)
+                    continue
+                if stripped.startswith(":"):
+                    continue
+                if not stripped.startswith("data:"):
+                    # A plain JSON body despite stream=true. Buffer it
+                    # and parse it as a non-streaming response below.
+                    buffered_plain.append(line)
+                    continue
+                data = stripped[len("data:"):].strip()
+                if data == "[DONE]":
+                    break
+                try:
+                    chunk = json.loads(data)
+                except ValueError:
+                    if not emitted:
+                        raise _StreamRejected("streaming response was not valid SSE JSON")
+                    raise RuntimeError("model stream contained invalid JSON")
+                if not isinstance(chunk, dict):
+                    continue
+                if chunk.get("error"):
+                    detail = redact(json.dumps(chunk["error"])[:500], self.api_key)
+                    if not emitted:
+                        raise _StreamRejected("model stream error: " + detail)
+                    raise RuntimeError("model stream error: " + detail)
+                chunk_count += 1
+                if chunk.get("model"):
+                    model = str(chunk["model"])
+                if isinstance(chunk.get("usage"), dict):
+                    usage_data = chunk["usage"]
+                for choice in chunk.get("choices") or []:
+                    if not isinstance(choice, dict):
+                        continue
+                    if choice.get("finish_reason"):
+                        finish_reason = str(choice["finish_reason"])
+                    delta = choice.get("delta") or choice.get("message") or {}
+                    fragment = content_text(delta.get("content"))
+                    if fragment:
+                        emitted = True
+                        text_parts.append(fragment)
+                        if on_text_delta is not None:
+                            on_text_delta(fragment)
+                    for position, item in enumerate(delta.get("tool_calls") or []):
+                        if not isinstance(item, dict):
+                            continue
+                        emitted = True
+                        index = item.get("index")
+                        if not isinstance(index, int):
+                            index = position
+                            # A new id at an occupied slot means the
+                            # endpoint omitted index; use a fresh slot.
+                            existing = pending.get(index)
+                            if existing and item.get("id") and existing["id"] not in ("", item["id"]):
+                                index = max(pending) + 1
+                        slot = pending.setdefault(
+                            index, {"id": "", "name": "", "arguments": ""}
+                        )
+                        if item.get("id"):
+                            slot["id"] = str(item["id"])
+                        function = item.get("function")
+                        if isinstance(function, dict):
+                            if function.get("name"):
+                                slot["name"] += str(function["name"])
+                            if function.get("arguments"):
+                                slot["arguments"] += str(function["arguments"])
+                        if item.get("name"):
+                            slot["name"] += str(item["name"])
+                        if item.get("arguments"):
+                            slot["arguments"] += str(item["arguments"])
+                    legacy = delta.get("function_call")
+                    if isinstance(legacy, dict):
+                        emitted = True
+                        slot = pending.setdefault(
+                            0, {"id": "", "name": "", "arguments": ""}
+                        )
+                        if legacy.get("name"):
+                            slot["name"] += str(legacy["name"])
+                        if legacy.get("arguments"):
+                            slot["arguments"] += str(legacy["arguments"])
+        except urllib.error.HTTPError as exc:
+            if not emitted and exc.code in _STREAM_REJECT_STATUSES:
+                raise _StreamRejected(http_error_message(exc, self.api_key)) from exc
+            raise RuntimeError(http_error_message(exc, self.api_key)) from exc
+        finally:
+            _close(response)
+        if buffered_plain:
+            try:
+                body = json.loads("\n".join(buffered_plain))
+            except ValueError as exc:
+                if not emitted:
+                    raise _StreamRejected("streaming response was not SSE or JSON") from exc
+                raise RuntimeError("model stream contained invalid data") from exc
+            turn = self._turn_from_body(body)
+            turn.raw["stream_returned_json"] = True
+            if on_text_delta is not None and turn.text:
+                on_text_delta(turn.text)
+            return turn
+        calls = []
+        for index in sorted(pending):
+            slot = pending[index]
+            arguments, raw_arguments = parse_arguments(slot["arguments"])
+            calls.append(
+                ToolCall(
+                    id=slot["id"] or "call_%d" % (index + 1),
+                    name=slot["name"],
+                    arguments=arguments,
+                    raw_arguments=raw_arguments,
+                )
+            )
+        return AssistantTurn(
+            text="".join(text_parts),
+            tool_calls=calls,
+            usage=usage_from_mapping(
+                usage_data,
+                self.input_cost_per_million,
+                self.output_cost_per_million,
+            ),
+            finish_reason=finish_reason,
+            model=model,
+            raw={"streamed": True, "chunks": chunk_count},
+        )
+
+
+def _close(response) -> None:
+    close = getattr(response, "close", None)
+    if callable(close):
+        try:
+            close()
+        except Exception:
+            pass

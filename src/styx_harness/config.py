@@ -3,6 +3,10 @@
 Sources, in increasing priority: defaults, config file, environment
 variables, CLI arguments (applied by the CLI after loading).
 
+The default provider route is the local Styx Router. Native
+Anthropic and other OpenAI-compatible endpoints are also available,
+and the mock provider keeps the demo fully offline.
+
 No secret is ever given a default value. API keys come only from the
 environment, never from a checked-in file. See .env.example.
 """
@@ -10,7 +14,14 @@ from __future__ import annotations
 
 import json
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass, fields
+
+DEFAULT_BASE_URL = "http://127.0.0.1:20127/v1"
+# Default combo served by the local Styx Router. Only the router
+# route gets this default; Anthropic and other OpenAI-compatible
+# endpoints need an explicit model.
+DEFAULT_ROUTER_MODEL = "darren1"
+DEFAULT_ANTHROPIC_BASE_URL = "https://api.anthropic.com"
 
 
 def _env_int(name: str, default: int) -> int:
@@ -35,51 +46,114 @@ def _env_float(name: str, default: float) -> float:
 
 def _env_bool(name: str, default: bool) -> bool:
     raw = os.environ.get(name)
-    if raw is None:
+    if raw is None or raw == "":
         return default
     return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
+def _env_float_any(names: tuple[str, ...], default: float) -> float:
+    for name in names:
+        raw = os.environ.get(name)
+        if raw:
+            try:
+                return float(raw)
+            except ValueError:
+                return default
+    return default
 
 
 @dataclass
 class StyxConfig:
     workspace: str = "./workspace"
-    provider: str = "mock"
+    provider: str = "styx_router"
     model: str = ""
-    base_url: str = ""
+    base_url: str = DEFAULT_BASE_URL
     api_key_env: str = "STYX_API_KEY"
+    anthropic_api_key_env: str = "ANTHROPIC_API_KEY"
+    anthropic_base_url: str = DEFAULT_ANTHROPIC_BASE_URL
+    max_tokens: int = 4096
+    stream: bool = True
     max_iterations: int = 20
     max_consecutive_failures: int = 3
     max_approvals: int = 10
     max_session_seconds: float = 600.0
     command_timeout_seconds: float = 30.0
     max_output_chars: int = 20000
+    # A budget of 0 means unlimited for tool calls, tokens, and cost.
+    max_tool_calls: int = 0
+    max_total_tokens: int = 0
+    max_cost_usd: float = 0.0
+    stuck_repeat_limit: int = 3
+    # Optional local price table. Both stay 0 unless the user sets
+    # them, in which case cost is reported as unknown, never invented.
+    input_cost_per_million_usd: float = 0.0
+    output_cost_per_million_usd: float = 0.0
     auto_approve_low: bool = True
     auto_approve_medium: bool = False
     auto_approve_high: bool = False
     allow_network: bool = False
+    permission_mode: str = "ask"
     data_dir: str = "./data"
     session_id: str = ""
 
     @classmethod
     def from_env(cls) -> "StyxConfig":
+        defaults = cls()
         return cls(
-            provider=os.environ.get("STYX_PROVIDER", "mock"),
-            model=os.environ.get("STYX_MODEL", ""),
-            base_url=os.environ.get("STYX_BASE_URL", ""),
-            max_iterations=_env_int("STYX_MAX_ITERATIONS", 20),
-            max_consecutive_failures=_env_int("STYX_MAX_CONSECUTIVE_FAILURES", 3),
-            max_approvals=_env_int("STYX_MAX_APPROVALS", 10),
-            max_session_seconds=_env_float("STYX_MAX_SESSION_SECONDS", 600.0),
-            command_timeout_seconds=_env_float("STYX_COMMAND_TIMEOUT", 30.0),
-            max_output_chars=_env_int("STYX_MAX_OUTPUT_CHARS", 20000),
-            auto_approve_low=_env_bool("STYX_AUTO_APPROVE_LOW", True),
-            auto_approve_medium=_env_bool("STYX_AUTO_APPROVE_MEDIUM", False),
-            auto_approve_high=_env_bool("STYX_AUTO_APPROVE_HIGH", False),
-            allow_network=_env_bool("STYX_ALLOW_NETWORK", False),
+            workspace=os.environ.get("STYX_WORKSPACE", defaults.workspace),
+            provider=os.environ.get("STYX_PROVIDER", defaults.provider),
+            model=os.environ.get("STYX_MODEL", defaults.model),
+            base_url=os.environ.get("STYX_BASE_URL", defaults.base_url),
+            api_key_env=os.environ.get("STYX_API_KEY_ENV", defaults.api_key_env),
+            anthropic_api_key_env=os.environ.get(
+                "STYX_ANTHROPIC_API_KEY_ENV", defaults.anthropic_api_key_env),
+            anthropic_base_url=os.environ.get(
+                "STYX_ANTHROPIC_BASE_URL", defaults.anthropic_base_url),
+            max_tokens=_env_int("STYX_MAX_TOKENS", defaults.max_tokens),
+            stream=_env_bool("STYX_STREAM", defaults.stream),
+            max_iterations=_env_int("STYX_MAX_ITERATIONS", defaults.max_iterations),
+            max_consecutive_failures=_env_int(
+                "STYX_MAX_CONSECUTIVE_FAILURES", defaults.max_consecutive_failures),
+            max_approvals=_env_int("STYX_MAX_APPROVALS", defaults.max_approvals),
+            max_session_seconds=_env_float(
+                "STYX_MAX_SESSION_SECONDS", defaults.max_session_seconds),
+            command_timeout_seconds=_env_float(
+                "STYX_COMMAND_TIMEOUT", defaults.command_timeout_seconds),
+            max_output_chars=_env_int("STYX_MAX_OUTPUT_CHARS", defaults.max_output_chars),
+            max_tool_calls=_env_int("STYX_MAX_TOOL_CALLS", defaults.max_tool_calls),
+            max_total_tokens=_env_int("STYX_MAX_TOTAL_TOKENS", defaults.max_total_tokens),
+            max_cost_usd=_env_float("STYX_MAX_COST_USD", defaults.max_cost_usd),
+            stuck_repeat_limit=_env_int(
+                "STYX_STUCK_REPEAT_LIMIT", defaults.stuck_repeat_limit),
+            input_cost_per_million_usd=_env_float_any(
+                ("STYX_INPUT_COST_PER_MILLION_USD", "STYX_INPUT_COST_PER_MILLION"),
+                defaults.input_cost_per_million_usd),
+            output_cost_per_million_usd=_env_float_any(
+                ("STYX_OUTPUT_COST_PER_MILLION_USD", "STYX_OUTPUT_COST_PER_MILLION"),
+                defaults.output_cost_per_million_usd),
+            auto_approve_low=_env_bool("STYX_AUTO_APPROVE_LOW", defaults.auto_approve_low),
+            auto_approve_medium=_env_bool(
+                "STYX_AUTO_APPROVE_MEDIUM", defaults.auto_approve_medium),
+            auto_approve_high=_env_bool(
+                "STYX_AUTO_APPROVE_HIGH", defaults.auto_approve_high),
+            allow_network=_env_bool("STYX_ALLOW_NETWORK", defaults.allow_network),
+            permission_mode=os.environ.get("STYX_PERMISSION_MODE", defaults.permission_mode),
+            data_dir=os.environ.get("STYX_DATA_DIR", defaults.data_dir),
+            session_id=os.environ.get("STYX_SESSION_ID", defaults.session_id),
         )
+
+    def effective_model(self) -> str:
+        if self.model:
+            return self.model
+        if (self.provider or "").strip().lower() == "styx_router":
+            return DEFAULT_ROUTER_MODEL
+        return ""
 
     def api_key(self) -> str:
         return os.environ.get(self.api_key_env, "")
+
+    def anthropic_api_key(self) -> str:
+        return os.environ.get(self.anthropic_api_key_env, "")
 
 
 def _minimal_yaml_load(text: str) -> dict:
@@ -111,11 +185,6 @@ def _minimal_yaml_load(text: str) -> dict:
         key = key.strip().strip('"').strip("'")
         rest = rest.strip()
         if rest == "":
-            # Look ahead is not needed: create a dict, replaced by a list
-            # if the next non-empty line starts with a dash. We handle
-            # that by keeping the dict and converting on first dash use
-            # in the caller path below; simpler: use a list placeholder
-            # object that the dash branch can fill.
             container: dict = {}
             if isinstance(parent, dict):
                 parent[key] = container
@@ -164,22 +233,55 @@ def load_config_file(path: str) -> dict:
     raise ValueError("config file must end in .json, .yaml, or .yml")
 
 
-def apply_config_dict(config: StyxConfig, data: dict) -> StyxConfig:
+# Shorter aliases accepted in config files for the cost rate fields.
+_FIELD_ALIASES = {
+    "input_cost_per_million": "input_cost_per_million_usd",
+    "output_cost_per_million": "output_cost_per_million_usd",
+    "command_timeout": "command_timeout_seconds",
+}
+
+_FIELD_TYPES = {f.name: f.type for f in fields(StyxConfig)}
+
+
+def _coerce(key: str, value):
+    kind = _FIELD_TYPES.get(key, "")
+    if value is None:
+        return value
+    try:
+        if kind == "int" and not isinstance(value, bool):
+            return int(value)
+        if kind == "float" and not isinstance(value, bool):
+            return float(value)
+        if kind == "bool" and isinstance(value, str):
+            return value.strip().lower() in ("1", "true", "yes", "on")
+        if kind == "str" and not isinstance(value, str):
+            return str(value)
+    except (TypeError, ValueError):
+        return value
+    return value
+
+
+def _apply_mapping(config: StyxConfig, data: dict) -> None:
     for key, value in data.items():
-        if hasattr(config, key):
-            setattr(config, key, value)
-    # Nested sections in the example file, e.g. limits: {max_iterations: 10}
-    limits = data.get("limits") if isinstance(data, dict) else None
-    if isinstance(limits, dict):
-        for key, value in limits.items():
-            if hasattr(config, key):
-                setattr(config, key, value)
-    provider = data.get("provider") if isinstance(data, dict) else None
+        key = _FIELD_ALIASES.get(key, key)
+        if key in _FIELD_TYPES and value is not None and not isinstance(value, dict):
+            setattr(config, key, _coerce(key, value))
+
+
+def apply_config_dict(config: StyxConfig, data: dict) -> StyxConfig:
+    if not isinstance(data, dict):
+        return config
+    _apply_mapping(config, data)
+    # Nested sections in the example file, for example
+    # limits: {max_iterations: 10} or budgets: {max_cost_usd: 1.0}.
+    for section in ("limits", "budgets", "cost", "pricing"):
+        nested = data.get(section)
+        if isinstance(nested, dict):
+            _apply_mapping(config, nested)
+    provider = data.get("provider")
     if isinstance(provider, dict):
         if "name" in provider:
             config.provider = str(provider["name"])
-        if "model" in provider:
-            config.model = str(provider["model"])
-        if "base_url" in provider:
-            config.base_url = str(provider["base_url"])
+        rest = {k: v for k, v in provider.items() if k != "name"}
+        _apply_mapping(config, rest)
     return config
