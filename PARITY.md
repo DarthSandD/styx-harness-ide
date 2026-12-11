@@ -9,6 +9,13 @@ Stage key: 0 foundation loop, 1 control plane, 2 context engine,
 3 delegation, 4 learning plane, 5 persistence surfaces, 6 product
 surfaces. See STUDY-2026-12-11.md for stage acceptance criteria.
 
+Stage 0 independently verified 2026-12-11: full suite green, a real
+model run through Styx Router completed a multi-file edit with
+parallel reads and exact approvals, and session replay from the
+SQLite event log was deterministic with a valid hash chain (tamper
+test on a copy correctly failed verification). One defect found and
+fixed in verification: a stopped session exited 0; it now exits 1.
+
 ## Claude Code CLI capabilities
 
 | Capability | Styx stage | Status |

@@ -32,6 +32,24 @@ class TestCliE2E(unittest.TestCase):
             self.assertEqual(session["status"], "finished")
             self.assertTrue(os.path.exists(os.path.join(data, "audit.jsonl")))
 
+    def test_failed_run_exits_nonzero(self):
+        # A stopped session (here: unreachable provider) must not exit 0,
+        # or headless callers and CI cannot tell failure from success.
+        with tempfile.TemporaryDirectory() as tmp:
+            result = subprocess.run(
+                [os.path.join(ROOT, "styx"), "run",
+                 "--workspace", os.path.join(tmp, "ws"),
+                 "--data-dir", os.path.join(tmp, "data"),
+                 "--provider", "openai_compatible",
+                 "--base-url", "http://127.0.0.1:9/v1",
+                 "--model", "unreachable",
+                 "--task", "Say hello."],
+                capture_output=True, text=True, timeout=120, cwd=ROOT,
+            )
+            self.assertNotEqual(result.returncode, 0,
+                                msg=result.stdout + result.stderr)
+            self.assertIn("stopped", result.stdout)
+
     def test_cli_version(self):
         result = subprocess.run(
             [os.path.join(ROOT, "styx"), "--version"],

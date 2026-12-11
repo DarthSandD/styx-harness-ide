@@ -247,7 +247,10 @@ def cmd_run(args) -> int:
         print("Cost: unknown")
     print("Session: %s" % result["session_id"])
     print("Event log: %s" % result.get("event_log_path", ""))
-    return 0
+    # Scriptable contract: only a finished session exits 0. A stopped
+    # session (provider error, budget, stuck, cancelled) exits 1 so
+    # headless callers and CI can tell failure from success.
+    return 0 if result.get("status") == "finished" else 1
 
 
 def cmd_demo(args) -> int:
