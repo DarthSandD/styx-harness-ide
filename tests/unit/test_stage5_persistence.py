@@ -42,7 +42,7 @@ FAKE_TOKEN = "123456789:AAFakeTestTokenValue0123456789abcd"
 
 def write(path, text):
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w", encoding="utf-8") as handle:
+    with open(path, "w", encoding="utf-8", newline="\n") as handle:
         handle.write(text)
 
 

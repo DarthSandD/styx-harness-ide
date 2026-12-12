@@ -242,7 +242,7 @@ class TestSandboxPlans(unittest.TestCase):
 
             read_only = Sandbox(mode="read-only",
                                 workspace=ws).macos_profile()
-            self.assertIn(escaped, read_only)
+            self.assertIn(ws, read_only)
             self.assertIn("(deny network*)", read_only)
             self.assertNotIn(
                 f'(allow file-write* (subpath "{escaped}")',
