@@ -3,4 +3,17 @@
 # Usage: ./styx run --task "..." --workspace ./workspace --provider mock
 # For an installed package, the `styx` console script does the same job.
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
-PYTHONPATH="$SCRIPT_DIR/src${PYTHONPATH:+:$PYTHONPATH}" exec python3 -m styx_harness.cli "$@"
+# Git Bash / MSYS paths (/d/a/...) and ':' separators do not work in
+# a native Windows Python. Convert when cygpath is available.
+if command -v cygpath >/dev/null 2>&1; then
+  SRC_DIR="$(cygpath -w "$SCRIPT_DIR/src")"
+  PYTHONPATH="$SRC_DIR${PYTHONPATH:+;$PYTHONPATH}"
+else
+  PYTHONPATH="$SCRIPT_DIR/src${PYTHONPATH:+:$PYTHONPATH}"
+fi
+export PYTHONPATH
+if command -v python3 >/dev/null 2>&1; then
+  exec python3 -m styx_harness.cli "$@"
+else
+  exec python -m styx_harness.cli "$@"
+fi
