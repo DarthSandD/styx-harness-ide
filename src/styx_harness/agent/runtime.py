@@ -20,6 +20,16 @@ bound to their exact approval key. Read, glob, and grep need no
 approval. A rejected, blocked, or failed tool is an observation for
 the model, never a crash and never reported as success.
 
+Stage 1 control plane: permission rules (deny over ask over allow)
+are checked before approvals and never override the hard floor
+(prohibited commands, outside-workspace paths). Deterministic hooks
+run at PreToolUse, PostToolUse, UserPromptSubmit, SessionStart,
+SessionEnd, and Stop; a PreToolUse denial reaches the model as a
+tool error with the hook reason. Plan mode is a permission state:
+read-only tools only, edits and mutating commands blocked, and the
+final plan is written to a plan file. Checkpoints snapshot the
+workspace before mutating tool batches so files can be rewound.
+
 Every step is appended to the event store when one is available, and
 the legacy session history is kept for the desktop and existing
 tests. Secrets are redacted in events, history, and tool results.
@@ -69,7 +79,8 @@ class AgentRuntime:
     def __init__(self, config: StyxConfig, provider, workspace: WorkspaceManager,
                  terminal: TerminalTool, policy: PolicyEngine, sessions: SessionManager,
                  memory: JsonMemoryStore | None, audit: AuditLogger, session: dict,
-                 event_store=None, stream_callback=None):
+                 event_store=None, stream_callback=None, rules=None, hooks=None,
+                 checkpoints=None, settings=None):
         self.config = config
         self.provider = provider
         self.workspace = workspace
@@ -104,6 +115,14 @@ class AgentRuntime:
         self._started = False
         self._event_count = 0
         self._event_last_hash = ""
+        # Stage 1 control plane, all optional so Stage 0 callers and
+        # tests keep working unchanged.
+        self.rules = rules
+        self.hooks = hooks
+        self.checkpoints = checkpoints
+        self.settings = settings
+        self.checkpoint_ids: list[str] = []
+        self.plan_path = ""
 
     # -- event store and history ------------------------------------
 
@@ -336,7 +355,7 @@ class AgentRuntime:
 
     def _permission_mode(self) -> str:
         mode = str(getattr(self.config, "permission_mode", "ask") or "ask").lower()
-        return mode if mode in ("observe", "ask", "trusted") else "ask"
+        return mode if mode in ("observe", "ask", "trusted", "plan") else "ask"
 
     def _ask_approval(self, call: dict, key: str, risk: str, reasons: list[str]):
         """Return True, False, or the string cancel."""
@@ -368,17 +387,22 @@ class AgentRuntime:
         self._record({"type": "approval_resolved", **resolved_payload})
         return verdict if verdict == "cancel" else verdict is True
 
-    def _approve_exact(self, call: dict, key: str, risk: str, reasons: list[str]):
+    def _approve_exact(self, call: dict, key: str, risk: str, reasons: list[str],
+                       force: bool = False):
         """Exact-approval gate for edit and write.
 
         Returns (allowed, outcome) where outcome is one of approved,
-        rejected, blocked, cancel.
+        rejected, blocked, cancel. force=True is a permission rule
+        ask: approval is required even when auto-approve would pass.
         """
-        try:
-            self.policy.approvals.require(key, self.terminal.current_dir, risk, reasons)
-            return True, "approved"
-        except Exception as exc:
-            message = str(exc)
+        if not force:
+            try:
+                self.policy.approvals.require(key, self.terminal.current_dir, risk, reasons)
+                return True, "approved"
+            except Exception as exc:
+                message = str(exc)
+        else:
+            message = "approval required (permission rule ask)"
         if "declined" in message:
             return False, "rejected"
         if "approval required" not in message:
@@ -453,6 +477,78 @@ class AgentRuntime:
             return True
         return first not in _OBSERVE_READ_ONLY
 
+
+    # -- Stage 1 control plane helpers --------------------------------
+
+    def _run_hooks(self, event: str, payload: dict):
+        """Run hooks for one event. Returns HookResult or None.
+
+        Hook outcomes are recorded in the event log and history.
+        A hook runner failure never crashes the session; it is
+        recorded and treated as no decision, except that a
+        PreToolUse hook that cannot run does not silently allow:
+        the normal permission flow still applies after it.
+        """
+        if self.hooks is None:
+            return None
+        try:
+            if not self.hooks.has_hooks(event):
+                return None
+        except Exception:
+            return None
+        full = {"event": event, "session_id": self.session.get("id", ""),
+                "cwd": self.terminal.current_dir,
+                "workspace": self.workspace.root,
+                "permission_mode": self._permission_mode()}
+        full.update(payload)
+        try:
+            result = self.hooks.run(event, redact_value(full))
+        except Exception as exc:
+            self._record({"type": "hook_error", "event": event,
+                          "error": redact_text(str(exc))})
+            return None
+        entry = {"type": "hook", "event": event,
+                 "tool": full.get("tool_name", ""),
+                 "decision": result.decision,
+                 "reason": redact_text(result.reason or "")}
+        self._append_event("hook", entry)
+        self._record(entry)
+        return result
+
+    def _rule_decision(self, tool_name: str, subject: str):
+        if self.rules is None:
+            return None, None
+        try:
+            if tool_name == "bash":
+                decision = self.rules.evaluate_bash(subject)
+            else:
+                decision = self.rules.evaluate(tool_name, subject)
+            info = self.rules.explain(tool_name, subject)
+            return decision, info.get("rule")
+        except Exception:
+            return None, None
+
+    def _snapshot_checkpoint(self, label: str) -> None:
+        if self.checkpoints is None:
+            return
+        try:
+            checkpoint = self.checkpoints.snapshot(label)
+        except Exception as exc:
+            self._record({"type": "checkpoint_error",
+                          "error": redact_text(str(exc))})
+            return
+        if checkpoint is None:
+            error = getattr(self.checkpoints, "last_error", "") or "unavailable"
+            self._record({"type": "checkpoint_unavailable",
+                          "error": redact_text(str(error))})
+            return
+        self.checkpoint_ids.append(checkpoint.id)
+        entry = {"type": "checkpoint_created", "checkpoint_id": checkpoint.id,
+                 "label": label, "files": checkpoint.files}
+        self._append_event("checkpoint_created", entry)
+        self._record(entry)
+        self.session["checkpoints"] = list(self.checkpoint_ids)
+
     def _execute_call(self, call: dict, ask_callback) -> tuple[dict, str]:
         """Execute one call. Returns (normalized result, outcome).
 
@@ -491,18 +587,44 @@ class AgentRuntime:
         except Exception as exc:
             return self._blocked_result("invalid arguments for %s: %s" % (name, exc)), "error"
 
+        # Deterministic hooks run before permissions. A denial is a
+        # tool error the model sees, with the hook reason verbatim.
+        hook = self._run_hooks("PreToolUse", {
+            "tool_name": name, "tool_input": args,
+            "tool_call_id": call["id"]})
+        if hook is not None and hook.decision == "deny":
+            reason = hook.reason or "denied by hook"
+            self._record({"type": "hook_denied", "tool": name,
+                          "error": redact_text(reason)})
+            return self._blocked_result("hook denied: %s" % reason), "blocked"
+
         if name in ("edit", "write"):
-            if self._permission_mode() == "observe":
+            mode = self._permission_mode()
+            if mode in ("observe", "plan"):
                 key = self._file_approval_key(tool, name, args)
-                reasons = ["observe mode blocks file changes"]
+                reasons = ["%s mode blocks file changes" % mode]
+                error = ("%s mode: file changes are blocked" % mode
+                         if mode == "observe" else
+                         "plan mode: file changes are blocked; "
+                         "produce a plan instead of editing")
                 self._record({"type": "policy_blocked", "command": key,
                               "risk_level": "medium", "reasons": reasons,
-                              "error": "observe mode: file changes are blocked"})
-                return self._blocked_result(
-                    "observe mode: file changes are blocked"), "blocked"
+                              "error": error})
+                return self._blocked_result(error), "blocked"
             key = self._file_approval_key(tool, name, args)
             reasons = ["file edit" if name == "edit" else "file write"]
-            allowed, outcome = self._approve_exact(call, key, "medium", reasons)
+            decision, rule = self._rule_decision(name, str(args.get("path", "")))
+            if decision == "deny":
+                self._record({"type": "policy_blocked", "command": key,
+                              "risk_level": "medium",
+                              "reasons": reasons + ["permission rule deny"],
+                              "error": "permission rule denied: %s" % rule})
+                return self._blocked_result(
+                    "permission rule denied: %s" % rule), "blocked"
+            if decision == "allow":
+                return self._run_tool(tool, args), "ok"
+            allowed, outcome = self._approve_exact(
+                call, key, "medium", reasons, force=(decision == "ask"))
             if not allowed:
                 if outcome == "cancel":
                     return self._blocked_result("cancelled by user"), "cancel"
@@ -520,7 +642,25 @@ class AgentRuntime:
         if name == "bash":
             return self._execute_bash(call, tool, args)
 
-        # read, glob, grep: no approval.
+        # read, glob, grep: no approval unless a rule says otherwise.
+        subject = str(args.get("path") or args.get("pattern") or "")
+        decision, rule = self._rule_decision(name, subject)
+        if decision == "deny":
+            self._record({"type": "policy_blocked", "command": subject,
+                          "risk_level": "low",
+                          "reasons": ["permission rule deny"],
+                          "error": "permission rule denied: %s" % rule})
+            return self._blocked_result(
+                "permission rule denied: %s" % rule), "blocked"
+        if decision == "ask":
+            key = "%s %s" % (name, subject)
+            allowed, outcome = self._approve_exact(
+                call, key, "low", ["permission rule ask"], force=True)
+            if not allowed:
+                if outcome == "cancel":
+                    return self._blocked_result("cancelled by user"), "cancel"
+                return self._blocked_result(
+                    "approval rejected for %s" % key), "rejected"
         return self._run_tool(tool, args), "ok"
 
     def _file_approval_key(self, tool, name: str, args: dict) -> str:
@@ -546,14 +686,27 @@ class AgentRuntime:
 
     def _execute_bash(self, call: dict, tool, args: dict) -> tuple[dict, str]:
         command = str(args.get("command", ""))
-        if self._permission_mode() == "observe" and self._observe_blocks_bash(command):
-            reasons = ["observe mode blocks mutating commands"]
+        mode = self._permission_mode()
+        if mode in ("observe", "plan") and self._observe_blocks_bash(command):
+            reasons = ["%s mode blocks mutating commands" % mode]
+            error = ("%s mode: mutating commands are blocked" % mode
+                     if mode == "observe" else
+                     "plan mode: mutating commands are blocked; "
+                     "produce a plan instead of running them")
             self._record({"type": "policy_blocked", "command": command,
                           "risk_level": "medium", "reasons": reasons,
-                          "error": "observe mode: mutating commands are blocked"})
+                          "error": error})
+            return self._blocked_result(error), "blocked"
+        rule_decision, rule = self._rule_decision("bash", command)
+        if rule_decision == "deny":
+            self._record({"type": "policy_blocked", "command": command,
+                          "risk_level": "medium",
+                          "reasons": ["permission rule deny"],
+                          "error": "permission rule denied: %s" % rule})
             return self._blocked_result(
-                "observe mode: mutating commands are blocked"), "blocked"
-        decision = self.policy.evaluate(command, self.terminal.current_dir)
+                "permission rule denied: %s" % rule), "blocked"
+        decision = self.policy.evaluate(
+            command, self.terminal.current_dir, rule_decision=rule_decision)
         if not decision.allowed:
             error = decision.error or ""
             if "declined" in error:
@@ -569,7 +722,9 @@ class AgentRuntime:
                 if verdict is True:
                     self.policy.approvals.approve(
                         command, self.terminal.current_dir, decision.risk_level)
-                    decision = self.policy.evaluate(command, self.terminal.current_dir)
+                    decision = self.policy.evaluate(
+                        command, self.terminal.current_dir,
+                        rule_decision=rule_decision)
                 else:
                     self._record({"type": "approval_rejected", "command": command,
                                   "risk_level": decision.risk_level,
@@ -597,6 +752,21 @@ class AgentRuntime:
     def _record_tool_outcome(self, call: dict, normalized: dict, messages: list[dict]) -> None:
         name = call["name"]
         args = call["arguments"] if isinstance(call["arguments"], dict) else {}
+        # PostToolUse hooks observe the result. They cannot undo it;
+        # a denial is attached as a note the model sees.
+        hook = self._run_hooks("PostToolUse", {
+            "tool_name": name, "tool_input": args,
+            "tool_call_id": call["id"],
+            "tool_result": {"ok": normalized["ok"],
+                            "error": normalized["error"]}})
+        if hook is not None and hook.decision == "deny":
+            note = "PostToolUse hook: %s" % (hook.reason or "denied")
+            normalized = dict(normalized)
+            normalized["error"] = (
+                (normalized["error"] + "; " if normalized["error"] else "")
+                + note)
+            normalized["metadata"] = dict(normalized.get("metadata") or {})
+            normalized["metadata"]["post_tool_hook"] = note
         content = self._result_content(normalized)
         self._append_event("tool_result", {
             "tool_call_id": call["id"], "name": name, "content": content,
@@ -645,6 +815,13 @@ class AgentRuntime:
 
     def _execute_batch(self, calls: list[dict], messages: list[dict],
                        ask_callback, budget_reason: str = "") -> None:
+        # Checkpoint before any batch that can mutate files, so the
+        # user can rewind to exactly this point. Read-only batches
+        # do not create checkpoints.
+        if self.checkpoints is not None and not budget_reason and any(
+                call["name"] in ("edit", "write", "bash") for call in calls):
+            self._snapshot_checkpoint(
+                "before iteration %d" % self.state.iterations)
         max_tool_calls = int(getattr(self.config, "max_tool_calls", 0) or 0)
         index = 0
         while index < len(calls):
@@ -715,14 +892,36 @@ class AgentRuntime:
 
     # -- main loop ------------------------------------------------------
 
-    def run(self, ask_callback=None) -> dict:
+    def run(self, ask_callback=None, task: str | None = None,
+            messages: list[dict] | None = None) -> dict:
+        """Run one task. With messages given, continue that
+        conversation with task as the next user turn (REPL, resume).
+        """
         start = time.monotonic()
         self._initial_files = self._snapshot()
+        self.state.consecutive_failures = 0
+        self._pending_stop = None
+        if task is not None:
+            self.state.task = task
         task = self.state.task
-        messages: list[dict] = [
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": task},
-        ]
+        if messages is None:
+            system = SYSTEM_PROMPT
+            if self._permission_mode() == "plan":
+                system += (
+                    " You are in plan mode: you may read, search, and "
+                    "inspect, but file changes and mutating commands "
+                    "are blocked by the permission system. Finish with "
+                    "a concrete step-by-step plan instead of making "
+                    "changes.")
+            messages = [
+                {"role": "system", "content": system},
+                {"role": "user", "content": task},
+            ]
+        else:
+            messages = list(messages)
+            messages.append({"role": "user", "content": task})
+            self._append_event("user_message",
+                               {"content": task, "text": task})
         self.state.messages = messages
         if not self._started:
             self._started = True
@@ -731,10 +930,20 @@ class AgentRuntime:
                 "provider": getattr(self.provider, "name", "") or self.config.provider,
                 "model": self.config.model,
                 "workspace": self.workspace.root,
+                "permission_mode": self._permission_mode(),
             })
             # session_started carries the task; replay projects it as
             # the first user message, so no duplicate user_message here.
             self._record({"type": "session_started", "task": task})
+            self._run_hooks("SessionStart", {"task": task})
+            if self.checkpoints is not None:
+                self._snapshot_checkpoint("session start")
+        prompt_hook = self._run_hooks("UserPromptSubmit", {"prompt": task})
+        if prompt_hook is not None and prompt_hook.decision == "deny":
+            return self._finish(
+                "stopped: prompt blocked by hook: %s"
+                % (prompt_hook.reason or "denied"),
+                "stopped", "session_stopped", messages)
         while True:
             if self.cancelled:
                 return self._finish("cancelled by user", "stopped", "session_stopped", messages)
@@ -848,6 +1057,31 @@ class AgentRuntime:
     def _finish(self, summary: str, status: str, event_type: str,
                 messages: list[dict]) -> dict:
         summary = redact_text(summary)
+        # Plan mode writes the plan to a file the user can review
+        # and approve before a later run executes it.
+        if self._permission_mode() == "plan" and status == "finished":
+            try:
+                plans_dir = os.path.join(self.config.data_dir, "plans")
+                os.makedirs(plans_dir, exist_ok=True)
+                self.plan_path = os.path.join(
+                    plans_dir, "%s.md" % self.session["id"])
+                with open(self.plan_path, "w", encoding="utf-8") as handle:
+                    handle.write("# Plan\n\nTask: %s\n\n%s\n"
+                                 % (self.state.task, summary))
+                self.session["plan_path"] = self.plan_path
+                self._append_event("plan_written",
+                                   {"plan_path": self.plan_path})
+            except OSError as exc:
+                self._record({"type": "plan_write_error",
+                              "error": redact_text(str(exc))})
+        # Final snapshot so a later rewind to an earlier checkpoint
+        # can also remove files created during this session: restore
+        # deletes files present in the latest snapshot tree but
+        # absent in the target tree.
+        if self.checkpoints is not None and self.checkpoint_ids:
+            self._snapshot_checkpoint("session end")
+        self._run_hooks("Stop", {"status": status, "summary": summary})
+        self._run_hooks("SessionEnd", {"status": status})
         self.state.status = status
         self.state.summary = summary
         self._append_event(event_type, {
@@ -907,6 +1141,9 @@ class AgentRuntime:
             "event_count": event_count,
             "event_last_hash": last_hash,
             "messages": redact_value(messages),
+            "checkpoints": list(self.checkpoint_ids),
+            "plan_path": self.plan_path,
+            "permission_mode": self._permission_mode(),
         }
 
     def _event_stats(self) -> tuple[int, str]:

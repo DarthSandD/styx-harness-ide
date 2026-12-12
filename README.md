@@ -216,6 +216,43 @@ In the desktop app, Settings include provider, model, base URL, and
 permission mode, and /api/providers/test lists the models a base URL
 serves, without sending a key in that request.
 
+## Stage 1: control plane
+
+- Permission rules in settings, deny over ask over allow, with
+  specifiers: `Bash(git status:*)`, `Edit(src/**)`, `Read(*.md)`.
+  Compound shell commands are decomposed segment by segment, so an
+  allow rule for one segment never authorizes a chained command.
+  Rules never override the hard floor: prohibited commands such as
+  `git push` and outside-workspace paths stay blocked.
+- Settings scopes: user `~/.styx/settings.json`, project
+  `<workspace>/.styx/settings.json`, local
+  `<workspace>/.styx/settings.local.json`. `styx config explain`
+  shows provenance. An untrusted workspace cannot load project
+  hooks, grant itself allow rules, or load skills or MCP config;
+  deny and ask rules still apply. Trust a workspace once with
+  `styx trust --workspace <path>`.
+- Deterministic hooks: PreToolUse, PostToolUse, UserPromptSubmit,
+  SessionStart, SessionEnd, Stop. A PreToolUse hook can deny a tool
+  call, and the model sees the hook reason as the tool error.
+- Plan mode (`--permission-mode plan`) is a permission state, not a
+  prompt trick: edits and mutating commands are blocked by the
+  permission system, and the final plan is written to
+  `<data-dir>/plans/<session>.md` for review.
+- Checkpoints: shadow-git snapshots at session start, before
+  mutating tool batches, and at session end. `styx checkpoints list`
+  and `styx checkpoints restore <id>` rewind files only; restore
+  deletes files present in the latest snapshot but absent in the
+  target. Nested git repos are recorded as gitlinks only.
+- Sandbox dial, separate from approvals: `--sandbox off`,
+  `workspace-write`, or `read-only`, via bubblewrap on Linux and
+  sandbox-exec on macOS. When no backend exists the label says so
+  plainly and commands run unsandboxed unless `--sandbox-required`
+  makes it fail closed.
+- Interactive REPL with slash commands: `styx repl`, then `/help`,
+  `/plan`, `/permissions`, `/config`, `/checkpoints`, `/rewind`,
+  `/model`, `/exit`. Sessions continue with
+  `styx sessions resume <id> --task "..."`.
+
 ## Permission modes
 
 - Observe: read, glob, and grep run; edit, write, and mutating bash
@@ -228,6 +265,8 @@ serves, without sending a key in that request.
   ordinary workspace file changes. High risk still asks, outside the
   workspace is always denied, and hard-blocked operations such as
   `git push` stay blocked in every mode.
+- Plan: read, glob, and grep run; edit, write, and mutating bash are
+  blocked; the run ends with a plan file instead of changes.
 
 There is no unrestricted mode and no disable-all-security mode.
 

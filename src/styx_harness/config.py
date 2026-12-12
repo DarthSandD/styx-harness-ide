@@ -92,7 +92,19 @@ class StyxConfig:
     auto_approve_medium: bool = False
     auto_approve_high: bool = False
     allow_network: bool = False
+    # observe, ask, trusted, or plan. Plan is a permission state:
+    # read-only tools only, edits and mutating commands blocked.
     permission_mode: str = "ask"
+    # Sandbox dial, separate from approvals: off, workspace-write,
+    # or read-only. required makes a missing backend fail closed
+    # instead of running unsandboxed with a warning label.
+    sandbox: str = "off"
+    sandbox_required: bool = False
+    # Treat the workspace as trusted for this run (project hooks and
+    # allow rules load). Persisted trust lives in ~/.styx/trusted.json.
+    trust_workspace: bool = False
+    # Shadow-git checkpoints before mutating tool batches.
+    checkpoints: bool = True
     data_dir: str = "./data"
     session_id: str = ""
 
@@ -138,6 +150,10 @@ class StyxConfig:
                 "STYX_AUTO_APPROVE_HIGH", defaults.auto_approve_high),
             allow_network=_env_bool("STYX_ALLOW_NETWORK", defaults.allow_network),
             permission_mode=os.environ.get("STYX_PERMISSION_MODE", defaults.permission_mode),
+            sandbox=os.environ.get("STYX_SANDBOX", defaults.sandbox),
+            sandbox_required=_env_bool("STYX_SANDBOX_REQUIRED", defaults.sandbox_required),
+            trust_workspace=_env_bool("STYX_TRUST_WORKSPACE", defaults.trust_workspace),
+            checkpoints=_env_bool("STYX_CHECKPOINTS", defaults.checkpoints),
             data_dir=os.environ.get("STYX_DATA_DIR", defaults.data_dir),
             session_id=os.environ.get("STYX_SESSION_ID", defaults.session_id),
         )
@@ -235,6 +251,8 @@ def load_config_file(path: str) -> dict:
 
 # Shorter aliases accepted in config files for the cost rate fields.
 _FIELD_ALIASES = {
+    "permissionMode": "permission_mode",
+    "sandboxRequired": "sandbox_required",
     "input_cost_per_million": "input_cost_per_million_usd",
     "output_cost_per_million": "output_cost_per_million_usd",
     "command_timeout": "command_timeout_seconds",

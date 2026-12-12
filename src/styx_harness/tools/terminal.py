@@ -37,6 +37,7 @@ class CommandResult:
     approved: bool
     risk_level: str
     truncated: bool = False
+    sandbox: str = ""
 
     def to_dict(self) -> dict:
         return {
@@ -50,15 +51,20 @@ class CommandResult:
             "approved": self.approved,
             "risk_level": self.risk_level,
             "truncated": self.truncated,
+            "sandbox": self.sandbox,
         }
 
 
 class TerminalTool:
     def __init__(self, workspace: WorkspaceManager, timeout_seconds: float = 30.0,
-                 max_output_chars: int = 20000):
+                 max_output_chars: int = 20000, sandbox=None):
         self.workspace = workspace
         self.timeout_seconds = timeout_seconds
         self.max_output_chars = max_output_chars
+        # Optional Sandbox dial, separate from approvals. When set,
+        # commands run through its argv wrapper and every result
+        # carries the honest sandbox label.
+        self.sandbox = sandbox
         self.current_dir = workspace.root
         self.history: list[CommandResult] = []
 
@@ -91,8 +97,13 @@ class TerminalTool:
         timeout = self.timeout_seconds if timeout_seconds is None else timeout_seconds
         start = time.monotonic()
         try:
+            argv = ["sh", "-c", command]
+            sandbox_label = ""
+            if self.sandbox is not None:
+                argv = self.sandbox.wrap(command, self.current_dir)
+                sandbox_label = self.sandbox.describe()
             proc = subprocess.run(
-                ["sh", "-c", command],
+                argv,
                 cwd=self.current_dir,
                 capture_output=True,
                 text=True,
@@ -113,6 +124,7 @@ class TerminalTool:
                 approved=approved,
                 risk_level=risk_level,
                 truncated=trunc_out or trunc_err,
+                sandbox=sandbox_label,
             )
         except subprocess.TimeoutExpired as exc:
             duration = int((time.monotonic() - start) * 1000)

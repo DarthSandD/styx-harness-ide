@@ -16,31 +16,42 @@ SQLite event log was deterministic with a valid hash chain (tamper
 test on a copy correctly failed verification). One defect found and
 fixed in verification: a stopped session exited 0; it now exits 1.
 
+Stage 1 control plane built 2026-12-12: permission rules with shell
+decomposition, settings scopes with trust gating, deterministic
+hooks, plan mode as a permission state with plan file, shadow-git
+checkpoints with files-only restore, sandbox dial (bubblewrap
+verified live on Linux; sandbox-exec profile generated, not yet run
+on macOS), REPL with core slash commands, session resume. Study
+acceptance checks are covered by tests: compound-command bypass
+fails closed, untrusted repo cannot load hooks or allow rules, plan
+mode cannot edit, checkpoint restore files-only works, hook denial
+reaches the model with its reason.
+
 ## Claude Code CLI capabilities
 
 | Capability | Styx stage | Status |
 |---|---|---|
-| Interactive terminal session (REPL/TUI) | 0 basic run, 1 full REPL | run + interactive approvals done; REPL pending |
+| Interactive terminal session (REPL/TUI) | 0 basic run, 1 full REPL | done: styx repl, line-based, no full-screen TUI yet |
 | Streaming output | 0 | done |
 | Native tool use: read, edit exact-replace, write, glob, grep, bash | 0 | done |
 | Parallel tool calls | 0 | done (read batches) |
-| Permission modes and exact approval prompts | 0 ask/observe/trusted, 1 rules | partial |
-| Permission rules deny over ask over allow, with specifiers | 1 | pending |
-| Sandbox separate from approvals | 1 | pending |
-| Slash commands | 1 core set, grows per stage | pending |
-| Sessions, resume, continue | 0 event log + replay, 1 resume UX | partial |
+| Permission modes and exact approval prompts | 0 ask/observe/trusted, 1 rules | done: observe, ask, trusted, plan, exact approvals |
+| Permission rules deny over ask over allow, with specifiers | 1 | done, with shell decomposition |
+| Sandbox separate from approvals | 1 | done: off, workspace-write, read-only; bubblewrap verified, sandbox-exec untested on macOS |
+| Slash commands | 1 core set, grows per stage | done core set: help, plan, permissions, config, checkpoints, rewind, model, exit |
+| Sessions, resume, continue | 0 event log + replay, 1 resume UX | done: list, show, replay, resume |
 | Headless/print mode, scriptable | 0 run, 3 schema-typed output | partial |
 | Model selection and switching | 0 provider/model flags, 2 roles | partial |
 | Subagents (Markdown definitions, fresh context, summary return) | 3 | pending |
 | Skills (SKILL.md, progressive disclosure) | 2 load, 4 manage | pending |
-| Hooks (deterministic, can deny) | 1 | pending |
-| Plan mode (permission state, plan file) | 1 | pending |
+| Hooks (deterministic, can deny) | 1 | done: Pre/PostToolUse, UserPromptSubmit, SessionStart/End, Stop |
+| Plan mode (permission state, plan file) | 1 | done |
 | MCP client (deferred schemas, trust approval) | 2 deferred, 5 full | pending |
 | Instruction hierarchy (project/user/local files) | 2 | pending |
 | Auto-memory | 4 (bounded, staged approval) | pending |
 | Compaction with re-injection from disk | 2 | pending |
-| Checkpoints and rewind | 1 | pending |
-| Settings scopes | 1 | pending |
+| Checkpoints and rewind | 1 | done: shadow git, files-only restore |
+| Settings scopes | 1 | done: user, project, local, trust gating, config explain |
 | Background sessions | 3 | pending |
 | Worktree isolation | 3 | pending |
 | Context inspector | 2 | pending |
@@ -52,8 +63,8 @@ fixed in verification: a stopped session exited 0; it now exits 1.
 
 | Capability | Styx stage | Status |
 |---|---|---|
-| Interactive CLI session | 0 basic, 1 full | partial |
-| Tool use with approvals, hardline deny floor | 0, 1 rules | partial (git push hard-blocked) |
+| Interactive CLI session | 0 basic, 1 full | done: styx repl |
+| Tool use with approvals, hardline deny floor | 0, 1 rules | done: rules plus hard floor, git push hard-blocked |
 | Bounded curated memory (MEMORY.md, USER.md, frozen snapshot) | 4 | pending |
 | Session search (SQLite FTS5) | 4 | pending |
 | Autonomous skill creation and patching | 4, staged inbox approval | pending |
@@ -66,8 +77,8 @@ fixed in verification: a stopped session exited 0; it now exits 1.
 | Delegation to subagents | 3 | pending |
 | Tool-RPC code execution | 3 | pending |
 | Recipes and workflow DAG | 5 | pending |
-| Plugins and hooks | 1 hooks, 5 code plugins | pending |
-| Terminal backends (local, Docker, SSH) | 1 sandbox dial, later backends | pending |
+| Plugins and hooks | 1 hooks, 5 code plugins | hooks done, code plugins pending stage 5 |
+| Terminal backends (local, Docker, SSH) | 1 sandbox dial, later backends | sandbox dial done, Docker and SSH backends later |
 | Model/provider routing | 0 Styx Router default + native providers | done |
 | Trajectory recording for evaluation | 4 | pending |
 

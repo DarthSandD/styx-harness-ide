@@ -2,14 +2,29 @@
 
 Usage:
   styx run --task "Create hello.txt" --workspace ./workspace
+  styx repl --workspace ./workspace
   styx demo
   styx sessions list
   styx sessions show <id>
   styx sessions replay <id>
+  styx sessions resume <id> --task "continue"
+  styx config explain --workspace ./workspace
+  styx checkpoints list --workspace ./workspace
+  styx checkpoints restore <id> --workspace ./workspace
+  styx trust --workspace ./workspace
   styx memory list
   styx memory add --kind preference --text "Use plain language"
   styx memory delete <id>
   styx version
+
+Settings scopes: ~/.styx/settings.json (user),
+<workspace>/.styx/settings.json (project), and
+<workspace>/.styx/settings.local.json (local). An untrusted
+workspace cannot load project hooks or grant itself permission
+allow rules; run `styx trust` once per workspace to trust it.
+Permission modes: observe, ask, trusted, plan. Sandbox dial:
+--sandbox off, workspace-write, or read-only, separate from
+approvals.
 
 The default provider route is the local Styx Router at
 http://127.0.0.1:20127/v1, using native tool calling. Native
@@ -111,8 +126,29 @@ def cli_approval_callback(command_or_key: str, cwd: str, risk: str, reasons: lis
 
 def make_runtime(config: StyxConfig, task: str, mock_script: list[dict] | None, interactive: bool):
     workspace = WorkspaceManager(config.workspace)
+    loaded = getattr(config, "loaded_settings", None)
+    if loaded is None:
+        from styx_harness.settings import load_settings
+
+        loaded = load_settings(workspace.root,
+                               trust_workspace=config.trust_workspace)
+        config.loaded_settings = loaded
+    from styx_harness.hooks import HookRunner
+    from styx_harness.policy.rules import PermissionRules
+    from styx_harness.sandbox import Sandbox
+
+    rules = PermissionRules(
+        deny=[rule for rule, _scope in loaded.permissions.get("deny", [])],
+        ask=[rule for rule, _scope in loaded.permissions.get("ask", [])],
+        allow=[rule for rule, _scope in loaded.permissions.get("allow", [])],
+    )
+    hooks = HookRunner(loaded.hooks, cwd=workspace.root)
+    sandbox = Sandbox(mode=config.sandbox, workspace=workspace.root,
+                      allow_network=config.allow_network,
+                      required=config.sandbox_required)
     terminal = TerminalTool(workspace, timeout_seconds=config.command_timeout_seconds,
-                            max_output_chars=config.max_output_chars)
+                            max_output_chars=config.max_output_chars,
+                            sandbox=sandbox)
     # The runtime approval callback is preferred over the approval
     # manager interactive prompt, so approvals land in the event log.
     approvals = ApprovalManager(auto_approve_low=config.auto_approve_low,
@@ -129,8 +165,15 @@ def make_runtime(config: StyxConfig, task: str, mock_script: list[dict] | None, 
     from styx_harness.events.store import EventStore
 
     event_store = EventStore(os.path.join(config.data_dir, "events.sqlite3"))
+    checkpoints = None
+    if config.checkpoints:
+        from styx_harness.checkpoints import CheckpointManager
+
+        checkpoints = CheckpointManager(workspace.root, config.data_dir)
     runtime = AgentRuntime(config, provider, workspace, terminal, policy, sessions,
-                           memory, audit, session, event_store=event_store)
+                           memory, audit, session, event_store=event_store,
+                           rules=rules, hooks=hooks,
+                           checkpoints=checkpoints, settings=loaded)
     if interactive:
         runtime.approval_callback = cli_approval_callback
     return runtime, sessions, memory
@@ -166,6 +209,10 @@ _ENV_FIELDS = {
     "STYX_AUTO_APPROVE_HIGH": "auto_approve_high",
     "STYX_ALLOW_NETWORK": "allow_network",
     "STYX_PERMISSION_MODE": "permission_mode",
+    "STYX_SANDBOX": "sandbox",
+    "STYX_SANDBOX_REQUIRED": "sandbox_required",
+    "STYX_TRUST_WORKSPACE": "trust_workspace",
+    "STYX_CHECKPOINTS": "checkpoints",
     "STYX_DATA_DIR": "data_dir",
     "STYX_SESSION_ID": "session_id",
 }
@@ -173,6 +220,34 @@ _ENV_FIELDS = {
 
 def load_config(args) -> StyxConfig:
     config = StyxConfig()
+    # Settings scopes are the base layer: user, then project, then
+    # local. An explicit --config file, environment, and CLI flags
+    # override them in that order.
+    workspace_hint = (getattr(args, "workspace", "")
+                      or os.environ.get("STYX_WORKSPACE", "")
+                      or config.workspace)
+    trust_hint = bool(getattr(args, "trust_workspace", False)) or (
+        os.environ.get("STYX_TRUST_WORKSPACE", "").strip().lower()
+        in ("1", "true", "yes", "on"))
+    try:
+        from styx_harness.settings import load_settings
+
+        loaded = load_settings(os.path.abspath(workspace_hint),
+                               trust_workspace=trust_hint)
+        config.loaded_settings = loaded
+        values = {k: v for k, v in loaded.values.items()
+                  if k not in ("permissions", "hooks")}
+        sandbox_value = values.pop("sandbox", None)
+        if isinstance(sandbox_value, dict):
+            if sandbox_value.get("mode"):
+                config.sandbox = str(sandbox_value["mode"])
+            if "required" in sandbox_value:
+                config.sandbox_required = bool(sandbox_value["required"])
+        elif isinstance(sandbox_value, str):
+            config.sandbox = sandbox_value
+        config = apply_config_dict(config, values)
+    except Exception as exc:  # settings must never block the CLI
+        print("Styx: settings load warning: %s" % exc, file=sys.stderr)
     if getattr(args, "config", ""):
         data = load_config_file(args.config)
         config = apply_config_dict(config, data)
@@ -203,6 +278,14 @@ def load_config(args) -> StyxConfig:
         config.allow_network = True
     if getattr(args, "no_stream", False):
         config.stream = False
+    if getattr(args, "permission_mode", ""):
+        config.permission_mode = args.permission_mode
+    if getattr(args, "sandbox", ""):
+        config.sandbox = args.sandbox
+    if getattr(args, "sandbox_required", False):
+        config.sandbox_required = True
+    if getattr(args, "trust_workspace", False):
+        config.trust_workspace = True
     return config
 
 
@@ -222,6 +305,13 @@ def cmd_run(args) -> int:
     print("Workspace: %s" % runtime.workspace.root)
     print("Provider: %s" % config.provider)
     print("Model: %s" % (config.effective_model() or "not set"))
+    print("Permission mode: %s" % config.permission_mode)
+    if runtime.terminal.sandbox is not None:
+        print(runtime.terminal.sandbox.describe())
+    loaded = getattr(config, "loaded_settings", None)
+    if loaded is not None:
+        for warning in loaded.warnings:
+            print("Settings warning: %s" % warning, file=sys.stderr)
     streamed = {"any": False}
 
     def on_delta(delta: str) -> None:
@@ -263,6 +353,38 @@ def cmd_demo(args) -> int:
 
 def cmd_sessions(args) -> int:
     config = load_config(args)
+    if args.action == "resume":
+        if not args.session_id or not args.task:
+            print("sessions resume needs a session id and --task",
+                  file=sys.stderr)
+            return 2
+        sessions = SessionManager(config.data_dir)
+        try:
+            previous = sessions.load(args.session_id)
+        except Exception as exc:
+            print("Styx: cannot load session: %s" % exc, file=sys.stderr)
+            return 1
+        config.session_id = args.session_id
+        mock_script = None
+        if getattr(args, "mock_script", ""):
+            with open(args.mock_script, "r", encoding="utf-8") as handle:
+                mock_script = json.load(handle)
+        try:
+            runtime, _s, _m = make_runtime(
+                config, args.task, mock_script,
+                interactive=getattr(args, "interactive", False))
+        except ValueError as exc:
+            print("Styx: %s" % exc, file=sys.stderr)
+            return 2
+        # Continue the same session record and conversation.
+        runtime.session = previous
+        runtime._started = True
+        result = runtime.run(task=args.task,
+                             messages=previous.get("messages"))
+        print(result["summary"])
+        print("Session: %s  Status: %s"
+              % (result["session_id"], result["status"]))
+        return 0 if result.get("status") == "finished" else 1
     if args.action == "replay":
         if not args.session_id:
             print("sessions replay needs a session id", file=sys.stderr)
@@ -342,6 +464,185 @@ def _add_global_args(target, suppress: bool) -> None:
     target.add_argument("--allow-network", action="store_true", default=argparse.SUPPRESS if suppress else False)
     target.add_argument("--no-stream", action="store_true", default=argparse.SUPPRESS if suppress else False)
     target.add_argument("--interactive", action="store_true", default=argparse.SUPPRESS if suppress else False)
+    target.add_argument("--permission-mode", choices=["observe", "ask", "trusted", "plan"],
+                        default=argparse.SUPPRESS if suppress else "")
+    target.add_argument("--sandbox", choices=["off", "workspace-write", "read-only"],
+                        default=argparse.SUPPRESS if suppress else "")
+    target.add_argument("--sandbox-required", action="store_true", default=argparse.SUPPRESS if suppress else False)
+    target.add_argument("--trust-workspace", action="store_true", default=argparse.SUPPRESS if suppress else False)
+
+
+
+def cmd_config(args) -> int:
+    config = load_config(args)
+    loaded = getattr(config, "loaded_settings", None)
+    if loaded is None:
+        print("no settings loaded", file=sys.stderr)
+        return 1
+    print(loaded.explain())
+    print("effective permission_mode: %s" % config.permission_mode)
+    print("effective sandbox: %s (required: %s)"
+          % (config.sandbox, config.sandbox_required))
+    print("workspace trusted: %s" % loaded.trusted)
+    return 0
+
+
+def cmd_trust(args) -> int:
+    config = load_config(args)
+    from styx_harness.settings import add_trust
+
+    workspace = os.path.abspath(config.workspace)
+    add_trust(workspace)
+    print("Trusted workspace: %s" % workspace)
+    print("Project hooks and permission allow rules will now load "
+          "for this workspace.")
+    return 0
+
+
+def cmd_checkpoints(args) -> int:
+    config = load_config(args)
+    from styx_harness.checkpoints import CheckpointError, CheckpointManager
+
+    manager = CheckpointManager(os.path.abspath(config.workspace),
+                                config.data_dir)
+    if args.action == "list":
+        items = manager.list()
+        if not items:
+            print("no checkpoints")
+            return 0
+        for item in items:
+            print("%s  %s  %d files  %s"
+                  % (item.id[:12], item.created_at, item.files, item.label))
+        return 0
+    if args.action == "restore":
+        if not args.checkpoint_id:
+            print("checkpoints restore needs a checkpoint id",
+                  file=sys.stderr)
+            return 2
+        # Accept the short id printed by list when it is unambiguous.
+        target = args.checkpoint_id
+        matches = [item.id for item in manager.list()
+                   if item.id.startswith(target)]
+        if len(matches) == 1:
+            target = matches[0]
+        try:
+            result = manager.restore(target)
+        except CheckpointError as exc:
+            print("Styx: %s" % exc, file=sys.stderr)
+            return 1
+        print("Restored checkpoint %s" % result["restored"][:12])
+        if result.get("deleted"):
+            print("Deleted files created since: %s"
+                  % ", ".join(result["deleted"]))
+        return 0
+    print("unknown checkpoints action", file=sys.stderr)
+    return 2
+
+
+SLASH_HELP = """Slash commands:
+  /help          show this help
+  /plan          toggle plan mode (read-only, plan file output)
+  /permissions   show permission mode and rules
+  /config        explain settings scopes and provenance
+  /checkpoints   list checkpoints
+  /rewind <id>   restore files to a checkpoint
+  /model         show provider and model
+  /exit          leave the REPL
+Anything else is sent as a task. Approvals are exact, per command."""
+
+
+def cmd_repl(args) -> int:
+    config = load_config(args)
+    mock_script = None
+    if getattr(args, "mock_script", ""):
+        with open(args.mock_script, "r", encoding="utf-8") as handle:
+            mock_script = json.load(handle)
+    try:
+        runtime, _sessions, _memory = make_runtime(
+            config, "interactive session", mock_script, interactive=True)
+    except ValueError as exc:
+        print("Styx: %s" % exc, file=sys.stderr)
+        return 2
+    print("Styx REPL. Workspace: %s" % runtime.workspace.root)
+    print("Provider: %s  Model: %s  Permission mode: %s"
+          % (config.provider, config.effective_model() or "not set",
+             config.permission_mode))
+    if runtime.terminal.sandbox is not None:
+        print(runtime.terminal.sandbox.describe())
+    print("Type /help for commands, /exit to leave.")
+    messages = None
+    while True:
+        try:
+            line = input("styx> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return 0
+        if not line:
+            continue
+        if line.startswith("/"):
+            parts = line.split(maxsplit=1)
+            command = parts[0].lower()
+            rest = parts[1] if len(parts) > 1 else ""
+            if command in ("/exit", "/quit"):
+                return 0
+            if command == "/help":
+                print(SLASH_HELP)
+            elif command == "/plan":
+                if config.permission_mode == "plan":
+                    config.permission_mode = "ask"
+                else:
+                    config.permission_mode = "plan"
+                print("Permission mode: %s" % config.permission_mode)
+            elif command == "/permissions":
+                print("Permission mode: %s" % config.permission_mode)
+                loaded = getattr(config, "loaded_settings", None)
+                if loaded is not None:
+                    for decision in ("deny", "ask", "allow"):
+                        for rule, scope in loaded.permissions.get(decision, []):
+                            print("  %s %s (from %s)" % (decision, rule, scope))
+            elif command == "/config":
+                loaded = getattr(config, "loaded_settings", None)
+                print(loaded.explain() if loaded is not None
+                      else "no settings loaded")
+            elif command == "/checkpoints":
+                if runtime.checkpoints is None:
+                    print("checkpoints disabled")
+                else:
+                    items = runtime.checkpoints.list()
+                    if not items:
+                        print("no checkpoints")
+                    for item in items:
+                        print("%s  %s  %s"
+                              % (item.id[:12], item.created_at, item.label))
+            elif command == "/rewind":
+                if runtime.checkpoints is None or not rest:
+                    print("usage: /rewind <checkpoint id>")
+                else:
+                    matches = [item.id for item in runtime.checkpoints.list()
+                               if item.id.startswith(rest)]
+                    target = matches[0] if len(matches) == 1 else rest
+                    try:
+                        result = runtime.checkpoints.restore(target)
+                        print("Restored %s" % result["restored"][:12])
+                    except Exception as exc:
+                        print("rewind failed: %s" % exc)
+            elif command == "/model":
+                print("Provider: %s  Model: %s"
+                      % (config.provider,
+                         config.effective_model() or "not set"))
+            else:
+                print("unknown command %s; /help lists commands" % command)
+            continue
+        result = runtime.run(
+            ask_callback=lambda q: input("Styx asks: %s\nYour answer: " % q),
+            task=line, messages=messages)
+        messages = result.get("messages")
+        print(result["summary"])
+        if result.get("plan_path"):
+            print("Plan written to %s" % result["plan_path"])
+        print("Session: %s  Status: %s"
+              % (result["session_id"], result["status"]))
+
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -362,8 +663,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     sess_p = sub.add_parser("sessions", help="List, show, or replay sessions")
     _add_global_args(sess_p, suppress=True)
-    sess_p.add_argument("action", choices=["list", "show", "replay"])
+    sess_p.add_argument("action", choices=["list", "show", "replay", "resume"])
     sess_p.add_argument("session_id", nargs="?", default="")
+    sess_p.add_argument("--task", default="")
+    sess_p.add_argument("--mock-script", default="")
     sess_p.set_defaults(func=cmd_sessions)
 
     mem_p = sub.add_parser("memory", help="Inspect or change persistent memory")
@@ -373,6 +676,26 @@ def build_parser() -> argparse.ArgumentParser:
     mem_p.add_argument("--text", default="")
     mem_p.add_argument("entry_id", nargs="?", default="")
     mem_p.set_defaults(func=cmd_memory)
+
+    repl_p = sub.add_parser("repl", help="Interactive session with slash commands")
+    _add_global_args(repl_p, suppress=True)
+    repl_p.add_argument("--mock-script", default="")
+    repl_p.set_defaults(func=cmd_repl)
+
+    config_p = sub.add_parser("config", help="Explain settings scopes")
+    _add_global_args(config_p, suppress=True)
+    config_p.add_argument("action", choices=["explain"])
+    config_p.set_defaults(func=cmd_config)
+
+    ckpt_p = sub.add_parser("checkpoints", help="List or restore checkpoints")
+    _add_global_args(ckpt_p, suppress=True)
+    ckpt_p.add_argument("action", choices=["list", "restore"])
+    ckpt_p.add_argument("checkpoint_id", nargs="?", default="")
+    ckpt_p.set_defaults(func=cmd_checkpoints)
+
+    trust_p = sub.add_parser("trust", help="Trust this workspace for project hooks and allow rules")
+    _add_global_args(trust_p, suppress=True)
+    trust_p.set_defaults(func=cmd_trust)
     return parser
 
 
@@ -380,6 +703,9 @@ def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
     # demo needs task/mock_script attributes that cmd_run reads
     if args.command == "demo":
+        args.task = ""
+        args.mock_script = ""
+    if args.command in ("config", "checkpoints", "trust"):
         args.task = ""
         args.mock_script = ""
     return args.func(args)

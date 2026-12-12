@@ -50,3 +50,16 @@ their license texts.
   research: client/server session split, agent profiles as prompt plus
   model plus permission rules, deferred tool schemas, compaction,
   headless runs. Mechanisms only; no code copied into Stage 0.
+
+## Stage 1 mechanisms, 2026-12-12
+
+Stage 1 took mechanisms, not code: permission rules with deny over
+ask over allow and tool specifiers, shell command decomposition for
+permission checks, deterministic lifecycle hooks that can deny with
+a reason, plan mode as a permission state, shadow-git checkpoints,
+settings scopes with workspace trust gating, and a sandbox dial
+separate from approvals. These are public behaviour concepts from
+the harnesses listed above (Claude Code proprietary, concepts only;
+Hermes and OpenCode MIT). All Stage 1 code in this repository is an
+original implementation written for Styx; no third-party code,
+prompts, or assets were copied.
