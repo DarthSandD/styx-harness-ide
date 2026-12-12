@@ -7,13 +7,21 @@ anything outside a throwaway workspace.
 
 ## Desktop renderer risks
 
-The Electron renderer has no Node access and no shell access. It
-only calls the localhost HTTP API. A compromised renderer still
-cannot run a command directly, because every API path, command, and
-file operation is re-validated by the runtime server with the
-workspace manager and policy engine. The runtime server listens on
-127.0.0.1 only, never on a public interface, in v1. The user terminal
-is separate from agent execution: agent commands never go through
+The Electron renderer is sandboxed, with context isolation, no
+Node access, and no shell access. It only calls the localhost HTTP
+API. That API requires a per-launch auth token: the Electron main
+process generates it, passes it to the Python server through the
+environment, and hands it to the renderer in the page query. The
+token is never written to disk. A compromised renderer still
+cannot run a command directly, because every API path, command,
+and file operation is re-validated by the runtime server with the
+workspace manager and policy engine, and exact approvals still
+gate mutating agent actions. The runtime server listens on
+127.0.0.1 only, never on a public interface. Provider keys come
+from the environment only; the desktop settings API refuses to
+store key, token, or secret fields. First run is local-only: the
+default provider is the offline mock. The user terminal is
+separate from agent execution: agent commands never go through
 the user terminal as keystrokes, and user terminal input is not
 treated as an agent action.
 

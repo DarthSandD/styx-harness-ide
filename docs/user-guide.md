@@ -1,0 +1,203 @@
+# Styx user guide
+
+## Surfaces
+
+Styx has one runtime and three surfaces: the CLI (`styx run` and
+friends), the interactive REPL (`styx repl`), and the Electron
+desktop IDE. All three use the same session service, policy
+engine, exact approvals, and event log.
+
+## Install and first run
+
+Requirements: Node 18 or newer, Python 3.10 or newer. On Windows
+the wrapper tries the `py` launcher first, then `python`, then
+`python3`. Set `STYX_PYTHON` to choose an interpreter explicitly.
+If no suitable Python is found, the wrapper exits 127 and says
+what it tried.
+
+```
+npm install -g styx-harness        # when published
+npm install -g ./styx-harness-0.1.0.tgz   # from a tarball
+styx demo --workspace ./workspace --data-dir ./data
+```
+
+The demo is offline and deterministic. First run is local-only:
+the desktop defaults to the mock provider, and provider keys are
+read from the environment only (`STYX_API_KEY`,
+`ANTHROPIC_API_KEY`, `STYX_SEARCH_API_KEY`,
+`STYX_TELEGRAM_TOKEN`). Keys are never written to config files.
+
+## CLI reference
+
+Global flags work before or after the subcommand: `--workspace`,
+`--data-dir`, `--profile`, `--provider`, `--model`, `--base-url`,
+`--permission-mode {observe,ask,trusted,plan}`,
+`--sandbox {off,workspace-write,read-only}`, `--trust-workspace`,
+budget flags (`--max-iterations`, `--max-total-tokens`,
+`--max-cost-usd`, and friends), and `--config`. Run
+`styx <command> --help` for the exact flags of each command; this
+table is checked against that help.
+
+| Command | Purpose |
+|---|---|
+| `styx run --task "..."` | Run one task. `--interactive` prompts for exact approvals. `--output-format json` prints a JSON envelope. `--output-schema file.json` requires schema-valid output. Exit 0 finished, 1 stopped, 3 schema-invalid. |
+| `styx demo` | Offline mock demo. No key, no network. |
+| `styx repl` | Interactive session with slash commands (below). |
+| `styx sessions list\|show\|replay\|resume` | Inspect, replay, or continue sessions from the event log. |
+| `styx context` | Context budget by category (estimates). |
+| `styx repomap --budget N` | Ranked repository map within a token budget. |
+| `styx config explain` | Settings scopes and where each value came from. |
+| `styx trust` | Trust this workspace for project hooks, allow rules, skills, MCP, and plugins. |
+| `styx checkpoints list\|restore <id>` | Shadow-git checkpoints, files-only restore. |
+| `styx agents list\|show <name>` | Subagent profiles. |
+| `styx background start\|list\|status\|output\|cancel` | Detached background sessions with durable state. |
+| `styx worktree list\|merge\|discard` | Isolated child checkouts and explicit merge-back. |
+| `styx memory show\|inbox\|propose\|approve\|reject` | Bounded MEMORY.md and USER.md through staged approval. |
+| `styx skills list\|show\|propose\|inbox\|approve\|reject\|pin\|restore\|rollback` | Skill library and staged skill changes. |
+| `styx inbox list\|show\|approve\|reject` | Unified learning inbox. |
+| `styx search <query>` | FTS5 keyword search over past sessions. |
+| `styx learn <file\|url\|session>` | Distil a source into a skill proposal in the inbox. |
+| `styx reflect --session <id>` | Reflect on a finished session into the inbox. |
+| `styx journey` | Audit timeline of proposals, decisions, curator actions, rollbacks. |
+| `styx curator run\|status` | Skill aging, telemetry, consolidation proposals. |
+| `styx trajectory export <session\|all> --out file` | Deterministic redacted JSONL export. |
+| `styx profile list\|create\|show\|use\|clone\|delete` | Isolated profiles. |
+| `styx cron add\|list\|show\|remove\|enable\|disable\|run-now\|tick\|daemon\|history` | Durable cron jobs. |
+| `styx gateway telegram run\|status\|pair`, `styx gateway whatsapp status` | Messaging gateway. |
+| `styx recipe list\|show\|validate\|run` | Recipes and the deterministic DAG runner. |
+| `styx mcp list\|health\|tools` | MCP servers, health, deferred tools. |
+| `styx plugins list\|show` | Checksum-pinned code plugins and refusals. |
+
+## REPL slash commands
+
+Type `/` for the palette, or a partial command such as `/mem` to
+list matches. `/help` and `/commands` list everything.
+
+- `/status`: status line with provider, model, mode, context
+  estimate, cost (unknown unless the provider reports it or local
+  rates are set), and profile. The status line also prints after
+  each task.
+- `/model [name]`: show the model, or switch model mid-session.
+  The conversation and approvals carry over.
+- `/plan`: toggle plan mode (read-only, plan file output).
+- `/context`: context budget by category.
+- `/checkpoints`, `/rewind <id>`: list checkpoints, restore files.
+- `/permissions`, `/config`: mode, rules, and settings provenance.
+- `/skills [name|inbox]`, `/memory`, `/inbox [show|approve|reject
+  <id>]`, `/learn <src>`, `/journey`, `/search <q>`, `/reflect`:
+  the learning plane.
+- `/agents`, `/background`, `/profile`, `/cron`, `/recipes`,
+  `/gateway`, `/plugins`, `/mcp`: status views.
+- `/compact`: compact the conversation now, with re-injection.
+- `/exit`: leave.
+
+Approval prompts show the exact command or, for edits and writes,
+the exact diff, plus the working directory and reasons. Approving
+covers that exact action only.
+
+## Configuration
+
+Layers, lowest precedence first: user settings
+(`~/.styx/settings.json`, or the profile home), project settings
+(`<workspace>/.styx/settings.json`), local settings
+(`<workspace>/.styx/settings.local.json`), an explicit `--config`
+file, environment variables, then CLI flags. Project and local
+scopes load hooks, allow rules, skills, MCP servers, and plugins
+only in a trusted workspace. `styx config explain` shows the
+provenance of every value. See `.env.example` and
+`config/example.yaml` in the repository for the full list.
+
+Permission modes: `observe` (read-only, including shell
+inspection limits), `plan` (read-only plus a plan file), `ask`
+(exact approval for mutations), `trusted` (medium risk
+auto-approved, high risk still asks). Permission rules use
+deny over ask over allow with specifiers such as `Bash(git *)`,
+`WebFetch(example.com)`, and `Edit(src/**)`. The sandbox dial
+(`--sandbox`) is separate from approvals; add
+`--sandbox-required` to fail closed when no sandbox backend is
+available.
+
+## Profiles
+
+A profile is an isolated home: settings, skills, memory, cron,
+gateway, recipes, plugins, and data. The default profile keeps the
+legacy `~/.styx` and `./data` paths. Select one with `--profile`,
+`STYX_PROFILE`, or `styx profile use <name>`. Cloning a profile
+excludes sessions, trust, allowlists, and credentials, and prints
+what was excluded. Deleting needs `--yes`.
+
+## Cron
+
+Jobs are data, run by `styx cron daemon` or by an external
+scheduler calling `styx cron tick`. Fires are idempotent, with
+overlap and missed-run policies. Unattended exact approvals are
+denied and recorded unless a narrow allow rule pre-authorizes the
+action; the hard floor (for example `git push`) never moves.
+Delivery goes to a file, the log, or the gateway.
+
+## Gateway
+
+The Telegram gateway uses `STYX_TELEGRAM_TOKEN` from the
+environment only. Users pair through an allowlist code, chats route
+to profiles, per-channel tool restrictions apply, and in-chat
+exact approvals are bound to a hash with a timeout that denies.
+WhatsApp is an honest seam: webhook payload validation exists,
+sending and receiving are not implemented, and Styx does not fake
+them.
+
+## Recipes
+
+Recipes are YAML (bounded subset) or JSON with typed parameters
+and a deterministic DAG runner: cycle detection, sub-recipes,
+verifier retries with feedback, and honest failure when a check
+never passes. Tool allowlists are capped by parent permissions.
+See `examples/recipe-fix-build.yaml`.
+
+## Learning and the inbox
+
+Memory and skill proposals stage in one inbox with provenance
+(author, source session, event ids, confidence). Nothing learned
+takes effect until a human approves it in `styx inbox`, the REPL
+`/inbox`, or the desktop Learning page. Bounded memory caps are
+2,200 chars for MEMORY.md and 1,375 for USER.md; hitting a cap
+stages a visible consolidation proposal instead of silently
+truncating. Reflection modes are `off`, `manual` (default), and
+`auto`. The curator marks skills stale after 14 days and archived
+after 30 (never deleted, restorable; pinned and referenced skills
+are skipped), with an append-only ledger and rollback by hash.
+`/journey` audits all of it. Learning never grants authority: a
+learned skill or memory entry cannot widen permissions.
+
+## Desktop
+
+```
+cd desktop && npm install && npm start
+```
+
+The renderer is sandboxed with no Node or shell access. It talks
+to the Python session service on 127.0.0.1 using a per-launch
+token generated by the Electron main process; the server
+re-validates every path, command, and file operation. The same
+service also serves the UI over HTTP for local development: run
+`python3 -m styx_harness.desktop.server` from `src/` and open the
+printed URL (it carries the token).
+
+What you see: sessions sidebar, terminal-first chat with a status
+line, exact-approval cards with inline diffs, slash palette, plan
+banner, files, preview with Monaco, git review with a checkpoint
+rewind picker, context breakdown, a user terminal (xterm) that is
+separate from agent execution, the Learning page (inbox, memory
+caps, journey), the skill library with curator state, profile
+switching, and gateway and cron status.
+
+## Known limits
+
+- The REPL is line-based, not a full-screen TUI.
+- WhatsApp sending and receiving are not implemented.
+- The Docker terminal backend needs a working Docker install; SSH
+  reachability is proven by the first command.
+- Code plugins are not inherited by subagents. MCP tools are.
+- Reflection distillation for `/learn` is deterministic, not
+  model-written.
+- Cost is unknown unless the provider reports it or you configure
+  local rates.

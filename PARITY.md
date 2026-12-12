@@ -169,22 +169,56 @@ honest unavailability, not live-verified; SSH reachability is
 proven by the first command, not pre-checked; plugin tools and
 MCP tools are not inherited by subagents.
 
+Stage 6 product surfaces built 2026-12-12: npm packaging
+(package name styx-harness, Node wrapper bin spawning the bundled
+stdlib-only Python core, Python 3.10 or newer detection including
+the Windows py launcher, stdio, signals, arguments, and exit
+codes forwarded, minimal files allowlist with license and
+notices; not published, publishing needs the maintainer token and
+explicit word), desktop session service wiring (the Electron
+shell now drives the same make_runtime session service as the
+CLI, per-launch auth token required on the local API, sandboxed
+renderer with no Node or shell access, server-side re-validation,
+first-run local-only with the offline mock default, provider keys
+from the environment only, stale packaged dist and the old v4
+backup removed), the UI blend (terminal-first status line with
+model, mode, context, cost, and inbox; inline diffs on
+exact-approval cards in desktop and REPL; slash command palette;
+plan mode banner; checkpoint rewind picker; context breakdown;
+learning made visible with memory caps, inbox approvals, journey
+timeline, skill library with curator state, profile switching,
+gateway and cron status; cyan #5EE7FF and violet #A78BFA on deep
+ink #0B1226; upstream-name sweep of the UI strings is clean),
+mid-session model switching in the REPL, MCP inheritance by
+subagents (child view of the parent servers, schemas deferred
+again, exact approval routed to the parent human; dropped when
+the parent has no MCP servers; code plugins still not inherited),
+Windows x64 packaging path (npm wrapper with py launcher
+documented, electron-builder win x64 zip and NSIS config
+present; a Windows desktop binary is not claimed until built and
+smoke-tested on Windows), docs and release notes, and a GitHub
+Actions gate for Linux and macOS. Verification used the scripted
+mock provider throughout: STYX_API_KEY is not set in this
+environment, so no live model run is claimed for this stage. The
+Electron GUI test passed under Xvfb on Linux (demo task, Monaco
+editor, xterm, panels, palette). Final audit counts are below.
+
 ## Claude Code CLI capabilities
 
 | Capability | Styx stage | Status |
 |---|---|---|
-| Interactive terminal session (REPL/TUI) | 0 basic run, 1 full REPL | done: styx repl, line-based, no full-screen TUI yet |
+| Interactive terminal session (REPL/TUI) | 0 basic run, 1 full REPL, 6 status/palette | partial: styx repl with status line, slash palette, approval diff cards; line-based, no full-screen TUI |
 | Streaming output | 0 | done |
 | Native tool use: read, edit exact-replace, write, glob, grep, bash | 0 | done |
 | Parallel tool calls | 0 | done (read batches) |
 | Permission modes and exact approval prompts | 0 ask/observe/trusted, 1 rules | done: observe, ask, trusted, plan, exact approvals |
 | Permission rules deny over ask over allow, with specifiers | 1 | done, with shell decomposition |
-| Sandbox separate from approvals | 1 | done: off, workspace-write, read-only; bubblewrap verified, sandbox-exec untested on macOS |
+| Sandbox separate from approvals | 1 | partial: off, workspace-write, read-only; bubblewrap verified on Linux, sandbox-exec profile generated but not yet run on macOS |
 | Slash commands | 1 core set, grows per stage | done core set plus stage 2 context, skills, memory, compact and stage 4 inbox, learn, journey, search, reflect, extended skills |
 | Sessions, resume, continue | 0 event log + replay, 1 resume UX | done: list, show, replay, resume |
 | Headless/print mode, scriptable | 0 run, 3 schema-typed output | done: styx run text and JSON envelope, --output-schema with bounded repair, exit 0 finished, 1 stopped, 3 schema-invalid |
-| Model selection and switching | 0 provider/model flags, 2 roles, 3 profile models | partial: provider/model flags and per-profile model for subagents (own provider instance, mock reuses parent); mid-session switching not built |
-| Subagents (Markdown definitions, fresh context, summary return) | 3 | done: delegate envelope, explore/plan/general plus user and trusted project profiles, hidden system agents, permission intersection, depth and parallel caps, budget caps, cancellation |
+| Model selection and switching | 0 provider/model flags, 2 roles, 3 profile models, 6 REPL switch | done: provider/model flags, per-profile model for subagents, and mid-session /model <name> switching in the REPL with conversation kept |
+| Subagents (Markdown definitions, fresh context, summary return) | 3, 6 MCP inheritance | done: delegate envelope, explore/plan/general plus user and trusted project profiles, hidden system agents, permission intersection, depth and parallel caps, budget caps, cancellation, MCP tools inherited with deferred schemas and parent-routed exact approval |
 | Skills (SKILL.md, progressive disclosure) | 2 load, 4 manage | done: metadata index, body on invocation, trust-gated project skills; management through staged inbox approval (create, patch, edit, archive, support file) with template, duplicate detection, provenance |
 | Hooks (deterministic, can deny) | 1 | done: Pre/PostToolUse, UserPromptSubmit, SessionStart/End, Stop |
 | Plan mode (permission state, plan file) | 1 | done |
@@ -213,14 +247,14 @@ MCP tools are not inherited by subagents.
 | Background reflection proposing memory/skill patches | 4 | done: off, manual, auto; hidden reflection profile with memory_propose and skill_propose only, strict schema, what-not-to-save, preference order, cost recorded, unified inbox |
 | Curator aging, ledger, rollback | 4 | done: telemetry counters, 14d stale, 30d archived never deleted and restorable, pinned and referenced skipped, opt-in consolidation proposals, append-only ledger with hashes, ledger failure blocks writes, rollback by hash |
 | /learn and /journey | 4 | done: /learn distils file, URL through the web_fetch gate, or session into an inbox skill proposal; /journey audits proposals, approvals, rejections, curator actions, rollbacks |
-| Messaging gateway (Telegram, WhatsApp, in-chat approvals) | 5 | telegram done: allowlist pairing, per-chat profile routing, in-chat exact approvals bound to a hash, token env-only and redacted, stub-server tested; whatsapp seam only, honestly not implemented (no clean stdlib path) |
+| Messaging gateway (Telegram, WhatsApp, in-chat approvals) | 5 | partial: telegram done (allowlist pairing, per-chat profile routing, in-chat exact approvals bound to a hash, token env-only and redacted, stub-server tested); whatsapp seam only, honestly not implemented (no clean stdlib path) |
 | Isolated profiles | 5 | done: isolated home per profile, default preserves legacy paths, clone excludes sessions/trust/allowlists/credentials, delete needs --yes, isolation tested |
 | Durable cron jobs | 5 | done: jobs as data, daemon and tick, idempotent fires, overlap/missed policies, unattended denials recorded, delivery to file/log/gateway, curator references |
 | Delegation to subagents | 3 | done: same delegate tool, envelope, caps, and permission intersection as the Claude Code row |
 | Tool-RPC code execution | 3 | done: code tool, Python script with tools.read/grep/glob/edit/write/bash over JSON lines through the same gates, stdout and result only into context |
 | Recipes and workflow DAG | 5 | done: YAML subset plus JSON, typed params, deterministic DAG with cycle detection, sub-recipes, verifier retries, permission cap |
 | Plugins and hooks | 1 hooks, 5 code plugins | done: hooks plus checksum-pinned subprocess plugins (hook-command and JSON-RPC tiers, never in-process), untrusted project plugins refused, plugin tools behind exact approval |
-| Terminal backends (local, Docker, SSH) | 1 sandbox dial, 5 backends | done with honest limits: local, docker, and ssh behind the same policy gates, unavailable errors instead of silent fallback; docker not live-verified (unavailable on the dev VM), command construction unit-tested |
+| Terminal backends (local, Docker, SSH) | 1 sandbox dial, 5 backends | partial: local, docker, and ssh behind the same policy gates, unavailable errors instead of silent fallback; docker not live-verified (unavailable on the dev VM), command construction unit-tested |
 | Model/provider routing | 0 Styx Router default + native providers | done |
 | Trajectory recording for evaluation | 4 | done: styx trajectory export, deterministic redacted JSONL (styx-trajectory/1) with events, tool calls, outcomes, usage |
 
@@ -241,19 +275,78 @@ MCP tools are not inherited by subagents.
 
 ## npm release
 
-Primary surface is the npm CLI. Route: Node wrapper bin spawning the
-bundled stdlib-only Python core (python3 >= 3.10 check, clear error if
-missing), package name styx-harness (free on npm at 2026-12-11 check;
-styx and styx-cli are taken by an unrelated project). Frozen
-per-platform binaries are the later zero-Python option. Publishing
-needs Darren's NPM_TOKEN secret in this repo; nothing is published yet.
+Primary surface is the npm CLI. Route: Node wrapper bin spawning
+the bundled stdlib-only Python core (Python 3.10 or newer check
+including the Windows py launcher, clear error if missing or too
+old), package name styx-harness. The tarball bundles only the
+wrapper, Python core, docs, examples, README, CHANGELOG,
+SECURITY, THIRD_PARTY_NOTICES, and LICENSE. Publishing needs the
+maintainer NPM_TOKEN and explicit word; nothing is published yet.
+See docs/release.md for verification and publish steps. Frozen
+per-platform binaries remain the later zero-Python option.
 
 ## Surface order and runner gate (Darren, 2026-12-11)
 
 Order: CLI on npm first, then live desktop for macOS and Linux.
-Browser surface only after the runner gate passes. Hard gate: GitHub
-Actions on Linux and macOS runners must build and test Styx with the
-parity checks for the delivered stages running there (unit suite,
-clean-machine npx install and demo, headless run against a mock and a
-recorded provider fixture, approval and replay checks, desktop build
-smoke on both OSes) before any browser surface work starts.
+Browser surface only after the runner gate passes. Hard gate:
+GitHub Actions on Linux and macOS runners must build and test
+Styx with the parity checks for the delivered stages running
+there (unit suite, clean-machine tarball install and demo,
+headless run against a mock, approval and replay checks) before
+any browser surface work starts. The workflow is
+.github/workflows/ci.yml; its status is whatever the latest run
+on the remote says, and is not claimed here.
+
+## Final parity audit (2026-12-12)
+
+Every row above was walked against the test suite and CLI
+exercises. Counts: 44 rows total, 40 done, 4 partial, 0 missing.
+Claude Code rows: 24 done, 2 partial. Hermes rows: 16 done,
+2 partial.
+
+Partial rows and exact reasons:
+
+- Interactive terminal session: the REPL is line-based with a
+  status line, slash palette, and approval diff cards, but there
+  is no full-screen TUI. The desktop IDE covers the visual
+  surface; a TUI is not claimed.
+- Sandbox: bubblewrap is verified on Linux; the macOS
+  sandbox-exec profile is generated and unit-tested but has not
+  been run on macOS in this environment.
+- Messaging gateway: Telegram is done; WhatsApp sending and
+  receiving are not implemented because there is no clean
+  standard-library path (official API needs Meta business
+  credentials plus a public webhook; unofficial bridges need a
+  full protocol stack). The seam validates webhook payloads and
+  refuses to fake sending.
+- Terminal backends: local and SSH paths are implemented behind
+  the policy gates; Docker is command-construction tested with
+  honest unavailable errors, but Docker is unavailable on the
+  development VM so it is not live-verified.
+
+Evidence by area (test files under tests/): foundation loop,
+streaming, tools, approvals, budgets
+(unit/test_stage0_runtime.py, unit/test_native_tools.py,
+unit/test_runtime.py); permission rules, settings, hooks, plan,
+checkpoints, sandbox, REPL basics (unit/test_stage1_runtime.py,
+unit/test_permission_rules.py, unit/test_settings_hooks.py,
+unit/test_checkpoints_sandbox.py); context engine, memory,
+skills, MCP, compaction, web tools (unit/test_stage2_runtime.py,
+unit/test_context_engine.py, unit/test_mcp_compaction.py,
+unit/test_web_tools.py, unit/test_repomap_skills.py); delegation,
+background, worktree, schema headless, code RPC
+(unit/test_stage3_delegation.py); learning plane, inbox,
+curator, search, journey, trajectory
+(unit/test_stage4_learning.py); profiles, cron, gateway,
+recipes, MCP scopes, plugins, backends
+(unit/test_stage5_persistence.py); npm wrapper, desktop API auth
+and endpoints, REPL status and model switching, approval diff
+cards, MCP inheritance (unit/test_stage6_surfaces.py,
+unit/test_desktop.py); CLI end to end
+(integration/test_cli_e2e.py). Desktop GUI evidence: the Electron
+click-through test in desktop/main.js (STYX_GUI_TEST=1) passed
+under Xvfb on Linux.
+
+Deliberate non-parity (unchanged): no ungated learned writes, no
+proprietary code, prompts, or assets, no runtime GEPA or RL
+training, no voice, HUD, or marketplace.

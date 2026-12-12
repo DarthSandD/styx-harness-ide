@@ -861,7 +861,8 @@ def cmd_sessions(args) -> int:
         print(result["summary"])
         print("Session: %s  Status: %s"
               % (result["session_id"], result["status"]))
-        print(format_status_line(config, runtime, messages))
+        print(format_status_line(config, runtime,
+                                 result.get("messages")))
         return 0 if result.get("status") == "finished" else 1
     if args.action == "replay":
         if not args.session_id:
@@ -2251,6 +2252,7 @@ def cmd_repl(args) -> int:
             print("Plan written to %s" % result["plan_path"])
         print("Session: %s  Status: %s"
               % (result["session_id"], result["status"]))
+        print(format_status_line(config, runtime, messages))
 
 
 

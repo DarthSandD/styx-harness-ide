@@ -1,0 +1,93 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    name: ${{ matrix.os }} python ${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        python: ["3.10", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Unit suite (offline, scripted providers)
+        run: python -m unittest discover -s tests
+      - name: JavaScript syntax checks
+        run: |
+          node --check bin/styx.js
+          node --check desktop/app.js
+          node --check desktop/main.js
+          node --check desktop/preload.js
+          node --check desktop/scripts/vendor.js
+      - name: npm pack
+        run: npm pack
+      - name: Clean install smoke from tarball
+        shell: bash
+        run: |
+          set -euo pipefail
+          TARBALL="$(ls styx-harness-*.tgz)"
+          echo "tarball: $TARBALL"
+          tar -tzf "$TARBALL" | sort
+          if tar -tzf "$TARBALL" | grep -E 'data/|tests/|\.env|desktop/'; then
+            echo "tarball contains forbidden paths" >&2
+            exit 1
+          fi
+          CLEAN="$(mktemp -d)"
+          cd "$CLEAN"
+          npm init -y >/dev/null
+          npm install "$GITHUB_WORKSPACE/$TARBALL"
+          ./node_modules/.bin/styx --version
+          ./node_modules/.bin/styx --help > help.txt
+          grep -q "repl" help.txt
+          mkdir -p ws
+          ./node_modules/.bin/styx demo --workspace ./ws --data-dir ./data
+          test -f ws/hello.txt
+          printf '/status\n/model ci-model\n/exit\n' | \
+            ./node_modules/.bin/styx repl --provider mock \
+              --workspace ./ws --data-dir ./data > repl.txt
+          grep -q "Model switched to ci-model" repl.txt
+      - name: Headless mock run, approval and replay checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          WORK="$(mktemp -d)"
+          mkdir -p "$WORK/ws"
+          echo "seed" > "$WORK/ws/seed.txt"
+          # Headless run with a scripted edit that needs approval.
+          # Without an approval callback the edit must be blocked,
+          # recorded, and the file must stay unchanged.
+          cat > "$WORK/script.json" <<'JSON'
+          [{"tool_calls": [{"name": "read", "arguments": {"path": "seed.txt"}}]},
+           {"tool_calls": [{"name": "edit", "arguments": {"path": "seed.txt", "old_text": "seed", "new_text": "changed"}}]},
+           {"type": "finish", "summary": "attempted edit"}]
+          JSON
+          python -m styx_harness.cli run --provider mock \
+            --mock-script "$WORK/script.json" \
+            --workspace "$WORK/ws" --data-dir "$WORK/data" \
+            --task "edit seed" > "$WORK/run.txt" || true
+          grep -q "seed" "$WORK/ws/seed.txt"
+          if grep -q "changed" "$WORK/ws/seed.txt"; then
+            echo "unapproved edit was applied" >&2
+            exit 1
+          fi
+          # Replay the demo session from the event log.
+          ./styx demo --workspace "$WORK/ws2" --data-dir "$WORK/data2" \
+            > "$WORK/demo.txt"
+          SESSION="$(grep -o 'Session: [a-f0-9]*' "$WORK/demo.txt" | head -1 | cut -d' ' -f2)"
+          test -n "$SESSION"
+          ./styx sessions replay "$SESSION" --data-dir "$WORK/data2" \
+            > "$WORK/replay.txt"
+          grep -qi "hello" "$WORK/replay.txt"
+        env:
+          PYTHONPATH: src
