@@ -123,20 +123,25 @@ class ContextEngine:
                  settings_values: dict | None = None,
                  user_home=None, repomap_tokens: int = 1024,
                  window_tokens: int = 200000,
-                 enable_skills: bool = True, enable_mcp: bool = True):
+                 enable_skills: bool = True, enable_mcp: bool = True,
+                 styx_home=None, mcp_scopes=None,
+                 workspace_trusted_for_mcp=None):
         self.workspace = workspace
         self.data_dir = data_dir
         self.trusted = trusted
         self.user_home = user_home
+        self.styx_home = styx_home
         self.settings_values = settings_values or {}
         self.window_tokens = int(window_tokens or 0)
         self.warnings: list[str] = []
 
         self.instructions = load_instruction_chain(
-            workspace, trusted=trusted, user_home=user_home)
+            workspace, trusted=trusted, user_home=user_home,
+            styx_home=styx_home)
         self.warnings.extend(self.instructions.warnings)
         self.jit = JitInstructions(workspace, trusted=trusted)
-        self.memory = MemoryInbox(data_dir, user_home=user_home)
+        self.memory = MemoryInbox(data_dir, user_home=user_home,
+                                  styx_home=styx_home)
 
         values = settings_values or {}
         if enable_skills:
@@ -144,12 +149,15 @@ class ContextEngine:
             extra_paths = extra if isinstance(extra, list) else []
             self.skills = SkillLibrary.discover(
                 workspace, trusted=trusted, user_home=user_home,
-                extra_paths=extra_paths)
+                extra_paths=extra_paths, styx_home=styx_home)
             self.warnings.extend(self.skills.warnings)
         else:
             self.skills = SkillLibrary({}, [])
 
-        if enable_mcp:
+        if enable_mcp and mcp_scopes is not None:
+            self.mcp = McpRegistry.from_scopes(
+                mcp_scopes, workspace, trusted=trusted)
+        elif enable_mcp:
             self.mcp = McpRegistry.from_settings(values, workspace)
             self.warnings.extend(self.mcp.warnings)
         else:

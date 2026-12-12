@@ -128,13 +128,14 @@ class SkillLibrary:
 
     @classmethod
     def discover(cls, workspace, trusted: bool, user_home=None,
-                 extra_paths=None) -> "SkillLibrary":
-        home = os.path.abspath(os.path.expanduser(str(user_home))) \
-            if user_home else os.path.expanduser("~")
+                 extra_paths=None, styx_home=None) -> "SkillLibrary":
+        from styx_harness.settings import styx_home_dir
+
         workspace = os.path.abspath(os.path.expanduser(str(workspace)))
         skills: dict[str, Skill] = {}
         warnings: list[str] = []
-        _discover_in(os.path.join(home, ".styx", "skills"), "user",
+        _discover_in(os.path.join(
+            styx_home_dir(user_home, styx_home), "skills"), "user",
                      skills, warnings)
         for extra in extra_paths or []:
             _discover_in(os.path.abspath(os.path.expanduser(str(extra))),

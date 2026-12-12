@@ -126,7 +126,7 @@ def list_states(data_dir: str,
 
 
 def start_background(data_dir: str, inner_argv: list,
-                     task: str = "") -> dict:
+                     task: str = "", profile: str = "default") -> dict:
     """Spawn the detached worker. inner_argv is a styx CLI argv
     (for example ["run", "--task", ..., "--workspace", ...])."""
     background_id = uuid.uuid4().hex[:12]
@@ -136,6 +136,7 @@ def start_background(data_dir: str, inner_argv: list,
     state = {
         "id": background_id,
         "task": task,
+        "styx_profile": profile,
         "status": "starting",
         "argv": list(inner_argv),
         "data_dir": os.path.abspath(data_dir),

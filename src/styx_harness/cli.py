@@ -31,6 +31,16 @@ Usage:
   styx curator run [--consolidate] [--dry-run] | status
   styx trajectory export <session|all> --out traj.jsonl
   styx memory rollback <ledger-hash>
+  styx profile list | create <name> | show [name] | use <name>
+  styx profile clone <src> --to <dst> | delete <name> --yes
+  styx cron add --schedule "0 9 * * 1" --prompt "..." <job-id>
+  styx cron list | show <id> | remove <id> | enable|disable <id>
+  styx cron run-now <id> | tick [--dry-run] | daemon | history
+  styx gateway telegram run | status | pair
+  styx gateway whatsapp status
+  styx recipe list | show <name> | validate <name> | run <name>
+  styx mcp list | health | tools
+  styx plugins list | show <name>
   styx context --workspace ./workspace
   styx agents list | show <name>
   styx background start --task "..." --workspace ./workspace
@@ -66,6 +76,19 @@ them; private addresses are SSRF-blocked unless --web-allow-private
 is given for local development. Search uses STYX_SEARCH_API_URL
 plus STYX_SEARCH_API_KEY when set, else a keyless HTML endpoint
 that fails honestly when blocked.
+
+Persistence surfaces (Stage 5): isolated profiles (--profile or
+STYX_PROFILE on every command; the default profile keeps the
+legacy ~/.styx and ./data paths), durable cron jobs that run
+unattended with exact approvals denied and recorded unless a
+narrow allow rule pre-authorizes them, a Telegram gateway with
+allowlist pairing and in-chat exact approvals bound to a hash
+(token from STYX_TELEGRAM_TOKEN only; WhatsApp is an honest seam,
+not implemented), YAML or JSON recipes with a deterministic DAG
+runner and verifier retries, MCP user/project/local scopes with
+whole-entry precedence, limits, env filtering, and HTTP
+transport, checksum-pinned subprocess code plugins, and docker
+and ssh terminal backends behind the same policy gates.
 
 Learning plane (Stage 4): memory and skill proposals stage in one
 unified inbox (`styx inbox`) with provenance and take effect only
@@ -130,6 +153,12 @@ def build_provider(config: StyxConfig, mock_script: list[dict] | None = None):
         "output_cost_per_million": config.output_cost_per_million_usd,
     }
     if provider == "mock":
+        # A shared MockProvider instance keeps one script sequence
+        # across cron jobs, gateway messages, and recipe steps.
+        if mock_script is not None and not isinstance(
+                mock_script, list) and hasattr(
+                mock_script, "complete"):
+            return mock_script
         return MockProvider(mock_script)
     if provider in ROUTER_PROVIDERS:
         kwargs = _supported_kwargs(OpenAICompatibleProvider, {
@@ -177,40 +206,83 @@ def cli_approval_callback(command_or_key: str, cwd: str, risk: str, reasons: lis
     return False
 
 
-def make_runtime(config: StyxConfig, task: str, mock_script: list[dict] | None, interactive: bool):
+def make_runtime(config: StyxConfig, task: str, mock_script: list[dict] | None, interactive: bool,
+                 allowed_tools=None, approval_callback=None,
+                 extra_allow_rules=None, extra_deny_rules=None,
+                 unattended: bool = False):
     workspace = WorkspaceManager(config.workspace)
     loaded = getattr(config, "loaded_settings", None)
     if loaded is None:
         from styx_harness.settings import load_settings
 
-        loaded = load_settings(workspace.root,
-                               trust_workspace=config.trust_workspace)
+        loaded = load_settings(
+            workspace.root,
+            trust_workspace=config.trust_workspace,
+            styx_home=getattr(config, "styx_home", "") or None)
         config.loaded_settings = loaded
     from styx_harness.hooks import HookRunner
     from styx_harness.policy.rules import PermissionRules
     from styx_harness.sandbox import Sandbox
 
     rules = PermissionRules(
-        deny=[rule for rule, _scope in loaded.permissions.get("deny", [])],
+        deny=[rule for rule, _scope in loaded.permissions.get("deny", [])]
+        + list(extra_deny_rules or []),
         ask=[rule for rule, _scope in loaded.permissions.get("ask", [])],
-        allow=[rule for rule, _scope in loaded.permissions.get("allow", [])],
+        allow=[rule for rule, _scope in loaded.permissions.get("allow", [])]
+        + list(extra_allow_rules or []),
     )
     hooks = HookRunner(loaded.hooks, cwd=workspace.root)
+    # Stage 5 code plugins: profile plugins always, project
+    # plugins only in a trusted workspace, checksum pinned,
+    # subprocess hosted. Refusals are warnings, never silent.
+    plugin_registry = None
+    if getattr(config, "plugins_enabled", True):
+        from styx_harness.plugins import PluginRegistry
+
+        plugin_registry = PluginRegistry.discover(
+            getattr(config, "styx_home", "") or
+            os.path.join(os.path.expanduser("~"), ".styx"),
+            workspace=workspace.root,
+            trusted=bool(loaded.trusted))
+        for warning in plugin_registry.warnings:
+            print("Plugins warning: %s" % warning, file=sys.stderr)
+        for event, entries in plugin_registry.hook_entries().items():
+            for entry in entries:
+                hooks._hooks.setdefault(event, []).append(
+                    {"matcher": entry["matcher"],
+                     "command": entry["command"],
+                     "scope": "plugin", "fn": None})
+        for warning in plugin_registry.register_into(hooks):
+            print("Plugins warning: %s" % warning, file=sys.stderr)
     sandbox = Sandbox(mode=config.sandbox, workspace=workspace.root,
                       allow_network=config.allow_network,
                       required=config.sandbox_required)
+    from styx_harness.terminal_backends import TerminalBackend
+
+    backend = TerminalBackend(
+        kind=getattr(config, "terminal_backend", "local"),
+        docker_image=getattr(config, "docker_image", ""),
+        ssh_target=getattr(config, "ssh_target", ""),
+        workspace=workspace.root)
     terminal = TerminalTool(workspace, timeout_seconds=config.command_timeout_seconds,
                             max_output_chars=config.max_output_chars,
-                            sandbox=sandbox)
+                            sandbox=sandbox, backend=backend)
     # The runtime approval callback is preferred over the approval
     # manager interactive prompt, so approvals land in the event log.
-    approvals = ApprovalManager(auto_approve_low=config.auto_approve_low,
-                                auto_approve_medium=config.auto_approve_medium,
-                                auto_approve_high=config.auto_approve_high,
-                                interactive=False)
+    # Unattended runs (cron) force medium and high auto-approve
+    # off: no callback means exact approvals deny, recorded.
+    approvals = ApprovalManager(
+        auto_approve_low=config.auto_approve_low,
+        auto_approve_medium=False if unattended
+        else config.auto_approve_medium,
+        auto_approve_high=False if unattended
+        else config.auto_approve_high,
+        interactive=False)
     policy = PolicyEngine(workspace.root, approvals, allow_network=config.allow_network)
     sessions = SessionManager(config.data_dir)
     session = sessions.new_session(task, session_id=config.session_id)
+    session["styx_profile"] = getattr(config, "profile", "default")
+    sessions.save(session)
     memory_path = os.path.join(config.data_dir, "memory.json")
     memory = JsonMemoryStore(memory_path)
     audit = AuditLogger(os.path.join(config.data_dir, "audit.jsonl"))
@@ -231,11 +303,14 @@ def make_runtime(config: StyxConfig, task: str, mock_script: list[dict] | None, 
         repomap_tokens=config.repomap_tokens,
         window_tokens=config.context_window_tokens,
         enable_skills=config.skills_enabled,
-        enable_mcp=config.mcp_enabled)
+        enable_mcp=config.mcp_enabled,
+        styx_home=getattr(config, "styx_home", "") or None,
+        mcp_scopes=getattr(loaded, "mcp_servers", None))
     from styx_harness.delegation import ProfileLibrary
 
     profiles = ProfileLibrary.discover(
-        workspace.root, trusted=bool(loaded.trusted))
+        workspace.root, trusted=bool(loaded.trusted),
+        styx_home=getattr(config, "styx_home", "") or None)
     for warning in profiles.warnings:
         print("Agents warning: %s" % warning, file=sys.stderr)
 
@@ -253,8 +328,12 @@ def make_runtime(config: StyxConfig, task: str, mock_script: list[dict] | None, 
                            checkpoints=checkpoints, settings=loaded,
                            context_engine=context_engine,
                            profiles=profiles,
-                           provider_factory=provider_factory)
-    if interactive:
+                           provider_factory=provider_factory,
+                           allowed_tools=allowed_tools,
+                           plugins=plugin_registry)
+    if approval_callback is not None:
+        runtime.approval_callback = approval_callback
+    elif interactive:
         runtime.approval_callback = cli_approval_callback
     return runtime, sessions, memory
 
@@ -312,11 +391,40 @@ _ENV_FIELDS = {
     "STYX_REFLECTION_MIN_TOOL_CALLS": "reflection_min_tool_calls",
     "STYX_CURATOR_STALE_DAYS": "curator_stale_days",
     "STYX_CURATOR_ARCHIVE_DAYS": "curator_archive_days",
+    "STYX_TERMINAL_BACKEND": "terminal_backend",
+    "STYX_DOCKER_IMAGE": "docker_image",
+    "STYX_SSH_TARGET": "ssh_target",
+    "STYX_PLUGINS_ENABLED": "plugins_enabled",
 }
+
+
+def resolve_profile(args=None):
+    """The selected Stage 5 profile: --profile, STYX_PROFILE,
+    the `styx profile use` pointer, then default."""
+    from styx_harness.profiles import ProfileStore
+
+    explicit = getattr(args, "profile", "") if args is not None else ""
+    return ProfileStore().resolve(explicit or "")
 
 
 def load_config(args) -> StyxConfig:
     config = StyxConfig()
+    # Profile selection happens before settings: the user settings
+    # scope is the profile home. An invalid profile name is a
+    # usage error surfaced by the caller paths that catch
+    # ValueError; here it falls back to default with a warning so
+    # read-only commands still work.
+    try:
+        profile = resolve_profile(args)
+    except ValueError as exc:
+        print("Styx: %s; using the default profile" % exc,
+              file=sys.stderr)
+        from styx_harness.profiles import ProfileStore
+
+        profile = ProfileStore().resolve("default")
+    config.profile = profile.name
+    config.styx_home = profile.home
+    config.profile_record = profile
     # Settings scopes are the base layer: user, then project, then
     # local. An explicit --config file, environment, and CLI flags
     # override them in that order.
@@ -330,7 +438,8 @@ def load_config(args) -> StyxConfig:
         from styx_harness.settings import load_settings
 
         loaded = load_settings(os.path.abspath(workspace_hint),
-                               trust_workspace=trust_hint)
+                               trust_workspace=trust_hint,
+                               styx_home=profile.home)
         config.loaded_settings = loaded
         values = {k: v for k, v in loaded.values.items()
                   if k not in ("permissions", "hooks")}
@@ -397,7 +506,124 @@ def load_config(args) -> StyxConfig:
         config.code_tool_enabled = False
     if getattr(args, "reflection_mode", ""):
         config.reflection_mode = args.reflection_mode
+    if getattr(args, "terminal_backend", ""):
+        config.terminal_backend = args.terminal_backend
+    if getattr(args, "docker_image", ""):
+        config.docker_image = args.docker_image
+    if getattr(args, "ssh_target", ""):
+        config.ssh_target = args.ssh_target
+    # Profile identity is operator selection, never settings or
+    # config-file content: restore it after every layer above.
+    config.profile = profile.name
+    config.styx_home = profile.home
+    config.profile_record = profile
+    # Named profile data isolation: the profile data directory
+    # wins over settings and config files. Only an explicit
+    # --data-dir or STYX_DATA_DIR (the operator speaking
+    # directly) overrides it. The default profile keeps the
+    # legacy ./data behavior untouched.
+    if not profile.is_default and not getattr(args, "data_dir", "") \
+            and not os.environ.get("STYX_DATA_DIR"):
+        config.data_dir = profile.data_dir
     return config
+
+
+def _denied_actions(runtime) -> list:
+    """Exact denials recorded during a run, for cron and gateway
+    delivery. Approval rejections, policy blocks, and hook denials
+    all count; each entry names the exact command or key."""
+    denied = []
+    seen = set()
+    for entry in runtime.session.get("history", []):
+        kind = entry.get("type", "")
+        text = ""
+        if kind == "approval_resolved" and \
+                entry.get("verdict") in ("reject", "cancel"):
+            text = "approval %s: %s" % (
+                entry.get("verdict"),
+                entry.get("command_or_key") or entry.get("command")
+                or "")
+        elif kind == "policy_blocked":
+            text = "policy blocked: %s (%s)" % (
+                entry.get("command", ""), entry.get("error", ""))
+        elif kind == "hook_denied":
+            text = "hook denied %s: %s" % (
+                entry.get("tool", ""), entry.get("error", ""))
+        elif kind == "approval_rejected":
+            text = "approval rejected: %s" % entry.get("command", "")
+        text = " ".join(str(text).split())
+        # One denial per exact key: the approval resolution and
+        # the policy block that follows it are the same event.
+        dedupe_key = str(entry.get("command_or_key")
+                         or entry.get("command") or text)
+        if text and dedupe_key not in seen:
+            seen.add(dedupe_key)
+            denied.append(text)
+    return denied
+
+
+def execute_task(config, task, mock_script=None,
+                 approval_callback=None, allowed_tools=None,
+                 extra_allow_rules=None, extra_deny_rules=None,
+                 unattended: bool = False) -> dict:
+    """Run one agent task and return a plain result dict.
+
+    Shared by cron, gateway, and recipes so every surface gets the
+    same runtime, permissions, and denial recording. The result
+    always carries the explicit profile context.
+    """
+    runtime, _sessions, _memory = make_runtime(
+        config, task, mock_script, interactive=False,
+        allowed_tools=allowed_tools,
+        approval_callback=approval_callback,
+        extra_allow_rules=extra_allow_rules,
+        extra_deny_rules=extra_deny_rules,
+        unattended=unattended)
+    try:
+        result = runtime.run()
+    finally:
+        if runtime.plugins is not None:
+            runtime.plugins.stop_all()
+        if runtime.context_engine is not None:
+            runtime.context_engine.close()
+    return {
+        "status": result.get("status", "stopped"),
+        "summary": result.get("summary", ""),
+        "session_id": result.get("session_id", ""),
+        "profile": config.profile,
+        "denied_actions": _denied_actions(runtime),
+        "usage": result.get("usage", {}),
+        "tool_calls": result.get("tool_calls", 0),
+        "tools_used": result.get("tools_used", {}),
+        "failures": result.get("failures", []),
+        "error": "" if result.get("status") == "finished"
+                 else "; ".join(result.get("failures", [])),
+    }
+
+
+def _args_for_profile(args, profile_name: str, workspace: str = ""):
+    """A copy of CLI args pinned to one profile.
+
+    Cron jobs and gateway principals carry their profile
+    explicitly; executing them must not inherit the ticking
+    process profile or an explicit data dir meant for another
+    profile.
+    """
+    import copy as _copy
+
+    clone = _copy.copy(args)
+    clone.profile = profile_name
+    clone.data_dir = ""
+    if workspace:
+        clone.workspace = workspace
+    return clone
+
+
+def _load_mock_script(path: str):
+    if not path:
+        return None
+    with open(path, "r", encoding="utf-8") as handle:
+        return json.load(handle)
 
 
 def cmd_run(args) -> int:
@@ -432,6 +658,7 @@ def cmd_run(args) -> int:
         print("Provider: %s" % config.provider)
         print("Model: %s" % (config.effective_model() or "not set"))
         print("Permission mode: %s" % config.permission_mode)
+        print("Profile: %s" % config.profile)
         if runtime.terminal.sandbox is not None:
             print(runtime.terminal.sandbox.describe())
     loaded = getattr(config, "loaded_settings", None)
@@ -621,7 +848,8 @@ def cmd_memory(args) -> int:
                        "rollback", "consolidate"):
         from styx_harness.instructions import MEMORY_CAPS, MemoryInbox
 
-        inbox = MemoryInbox(config.data_dir)
+        inbox = MemoryInbox(config.data_dir,
+                            styx_home=config.styx_home or None)
         if args.action == "show":
             snapshot = inbox.snapshot()
             for kind in ("memory", "user"):
@@ -717,6 +945,9 @@ def _add_global_args(target, suppress: bool) -> None:
     # both `styx --workspace X demo` and `styx demo --workspace X` work.
     default = argparse.SUPPRESS if suppress else ""
     target.add_argument("--config", default=default)
+    target.add_argument("--profile", default=default,
+                        help="isolated profile name (or STYX_PROFILE; "
+                             "default preserves legacy paths)")
     target.add_argument("--workspace", default=default)
     target.add_argument("--provider", default=default)
     target.add_argument("--model", default=default)
@@ -765,6 +996,15 @@ def _add_global_args(target, suppress: bool) -> None:
                         help="reflection into the learning inbox: "
                              "off, manual (default), or auto on "
                              "session completion")
+    target.add_argument("--terminal-backend",
+                        choices=["local", "docker", "ssh"],
+                        default=argparse.SUPPRESS if suppress else "",
+                        help="where approved bash commands run "
+                             "(default local)")
+    target.add_argument("--docker-image", default=default,
+                        help="image for the docker terminal backend")
+    target.add_argument("--ssh-target", default=default,
+                        help="user@host for the ssh terminal backend")
 
 
 
@@ -774,6 +1014,8 @@ def cmd_config(args) -> int:
     if loaded is None:
         print("no settings loaded", file=sys.stderr)
         return 1
+    print("profile: %s (home %s, data %s)"
+          % (config.profile, config.styx_home, config.data_dir))
     print(loaded.explain())
     print("effective permission_mode: %s" % config.permission_mode)
     print("effective sandbox: %s (required: %s)"
@@ -792,7 +1034,7 @@ def cmd_trust(args) -> int:
     from styx_harness.settings import add_trust
 
     workspace = os.path.abspath(config.workspace)
-    add_trust(workspace)
+    add_trust(workspace, styx_home=config.styx_home or None)
     print("Trusted workspace: %s" % workspace)
     print("Project hooks and permission allow rules will now load "
           "for this workspace.")
@@ -847,6 +1089,9 @@ def _build_context_engine(config):
         os.path.abspath(config.workspace), config.data_dir,
         trusted=bool(loaded.trusted) if loaded is not None else False,
         settings_values=loaded.values if loaded is not None else {},
+        styx_home=config.styx_home or None,
+        mcp_scopes=getattr(loaded, "mcp_servers", None)
+        if loaded is not None else None,
         repomap_tokens=config.repomap_tokens,
         window_tokens=config.context_window_tokens,
         enable_skills=config.skills_enabled,
@@ -875,6 +1120,7 @@ def _learning_store(config):
     loaded = getattr(config, "loaded_settings", None)
     return LearningStore(
         config.data_dir,
+        styx_home=config.styx_home or None,
         workspace=os.path.abspath(config.workspace),
         trusted=bool(loaded.trusted) if loaded is not None else False,
         stale_days=int(getattr(config, "curator_stale_days", 14) or 14),
@@ -1298,7 +1544,8 @@ def cmd_agents(args) -> int:
 
     library = ProfileLibrary.discover(
         os.path.abspath(config.workspace),
-        trusted=bool(loaded.trusted) if loaded is not None else False)
+        trusted=bool(loaded.trusted) if loaded is not None else False,
+        styx_home=config.styx_home or None)
     for warning in library.warnings:
         print("Warning: %s" % warning, file=sys.stderr)
     if args.action == "list":
@@ -1340,6 +1587,7 @@ def cmd_agents(args) -> int:
 
 def _background_inner_argv(args, config) -> list:
     argv = ["run", "--task", args.task,
+            "--profile", config.profile,
             "--workspace", os.path.abspath(config.workspace),
             "--data-dir", os.path.abspath(config.data_dir),
             "--provider", config.provider,
@@ -1384,7 +1632,8 @@ def cmd_background(args) -> int:
             return 2
         state = start_background(
             config.data_dir,
-            _background_inner_argv(args, config), task=args.task)
+            _background_inner_argv(args, config), task=args.task,
+            profile=config.profile)
         print("Background session %s started (pid %s)."
               % (state["id"], state["pid"]))
         print("Status: styx background status %s" % state["id"])
@@ -1515,6 +1764,12 @@ SLASH_HELP = """Slash commands:
   /compact       compact the conversation now, with re-injection
   /agents        list delegatable subagent profiles
   /background    list background sessions
+  /profile       show the active isolated profile and its paths
+  /cron          list cron jobs for this profile
+  /recipes       list recipes for this profile
+  /gateway       gateway status (telegram, whatsapp seam)
+  /plugins       list code plugins and refusals
+  /mcp           list MCP servers and deferred tools
   /model         show provider and model
   /exit          leave the REPL
 Anything else is sent as a task. Approvals are exact, per command.
@@ -1611,6 +1866,81 @@ def cmd_repl(args) -> int:
                 for state in states:
                     print("%s  %s  %s" % (state["id"], state["status"],
                                           state.get("task", "")[:80]))
+            elif command == "/profile":
+                print("Profile: %s" % config.profile)
+                print("Home: %s" % config.styx_home)
+                print("Data: %s" % config.data_dir)
+                print("Switch with --profile, STYX_PROFILE, or "
+                      "`styx profile use <name>` before starting "
+                      "the REPL.")
+            elif command == "/cron":
+                from styx_harness.cronjobs import CronStore
+
+                store = CronStore(os.path.join(config.styx_home,
+                                               "cron"))
+                jobs = store.load_jobs()
+                if not jobs:
+                    print("no cron jobs for profile %s"
+                          % config.profile)
+                for job in jobs:
+                    print("%s  %s  %s" % (
+                        job["id"], job["schedule"],
+                        "enabled" if job["enabled"]
+                        else "disabled"))
+            elif command == "/recipes":
+                from styx_harness.recipes import RecipeLibrary
+
+                library = RecipeLibrary(os.path.join(
+                    config.styx_home, "recipes"))
+                recipes, warnings = library.list_recipes()
+                for warning in warnings:
+                    print("Recipe warning: %s" % warning)
+                if not recipes:
+                    print("no recipes for profile %s"
+                          % config.profile)
+                for recipe in recipes:
+                    print("%s  %s" % (
+                        recipe["name"],
+                        recipe["description"][:100]))
+            elif command == "/gateway":
+                from styx_harness.gateway import (
+                    GatewayStore, TelegramAdapter, WhatsAppAdapter)
+
+                adapter = TelegramAdapter()
+                store = GatewayStore(os.path.join(
+                    config.styx_home, "gateway"))
+                print("Telegram: %s (token from "
+                      "STYX_TELEGRAM_TOKEN only)"
+                      % ("configured" if adapter.configured
+                         else "not configured"))
+                print("Allowlisted principals: %d"
+                      % len(store.principals()))
+                print("WhatsApp: %s"
+                      % WhatsAppAdapter().status()["detail"])
+            elif command == "/plugins":
+                registry = runtime.plugins
+                if registry is None or not registry.plugins:
+                    print("no code plugins loaded")
+                else:
+                    for plugin in registry.plugins.values():
+                        print("%s %s [%s]" % (
+                            plugin.name,
+                            plugin.manifest["version"],
+                            plugin.source))
+                if registry is not None:
+                    for refused in registry.refused:
+                        print("refused %s: %s" % (
+                            refused["name"], refused["reason"]))
+            elif command == "/mcp":
+                engine = runtime.context_engine
+                if engine is None or not engine.mcp.servers:
+                    print("no MCP servers configured")
+                else:
+                    for row in engine.mcp.describe():
+                        print("%s [%s/%s] tools: %s" % (
+                            row["name"], row["scope"],
+                            row["transport"],
+                            ", ".join(row["tools"]) or "none"))
             elif command == "/model":
                 print("Provider: %s  Model: %s"
                       % (config.provider,
@@ -1996,6 +2326,126 @@ def build_parser() -> argparse.ArgumentParser:
     trust_p = sub.add_parser("trust", help="Trust this workspace for project hooks and allow rules")
     _add_global_args(trust_p, suppress=True)
     trust_p.set_defaults(func=cmd_trust)
+
+    from styx_harness.persistence_cli import (
+        cmd_cron, cmd_gateway, cmd_mcp, cmd_plugins, cmd_profile,
+        cmd_recipe)
+
+    profile_p = sub.add_parser(
+        "profile", help="Isolated profiles: list, create, show, use, clone, delete")
+    _add_global_args(profile_p, suppress=True)
+    profile_p.add_argument(
+        "action",
+        choices=["list", "create", "show", "use", "clone", "delete"])
+    profile_p.add_argument("name", nargs="?", default="")
+    profile_p.add_argument("--to", default="",
+                           help="destination profile for clone")
+    profile_p.add_argument("--description", default="")
+    profile_p.add_argument("--yes", action="store_true",
+                           help="confirm profile deletion")
+    profile_p.add_argument("--json", action="store_true")
+    profile_p.set_defaults(func=cmd_profile)
+
+    cron_p = sub.add_parser(
+        "cron", help="Durable cron jobs: add, list, show, remove, enable, disable, run-now, tick, daemon, history")
+    _add_global_args(cron_p, suppress=True)
+    cron_p.add_argument(
+        "action",
+        choices=["add", "list", "show", "remove", "enable",
+                 "disable", "run-now", "tick", "daemon", "history"])
+    cron_p.add_argument("job_id", nargs="?", default="")
+    cron_p.add_argument("--schedule", default="",
+                        help="five-field cron expression")
+    cron_p.add_argument("--prompt", default="")
+    cron_p.add_argument("--recipe", default="")
+    cron_p.add_argument("--skill", default="")
+    cron_p.add_argument("--job-profile", default="",
+                        help="profile the job runs under "
+                             "(default: selected profile)")
+    cron_p.add_argument("--job-workspace", default="")
+    cron_p.add_argument("--allow-rule", action="append", default=[],
+                        help="narrow pre-authorized permission rule")
+    cron_p.add_argument("--deny-rule", action="append", default=[])
+    cron_p.add_argument("--tool", action="append", default=[],
+                        help="allowed tool (repeatable)")
+    cron_p.add_argument("--job-permission-mode", default="ask",
+                        choices=["observe", "ask", "plan"])
+    cron_p.add_argument("--delivery", default="file",
+                        choices=["file", "log", "gateway", "none"])
+    cron_p.add_argument("--delivery-target", default="",
+                        help="log path or telegram:<chat_id>")
+    cron_p.add_argument("--overlap", default="skip",
+                        choices=["skip", "queue"])
+    cron_p.add_argument("--missed", default="skip",
+                        choices=["skip", "run_once"])
+    cron_p.add_argument("--disabled", action="store_true")
+    cron_p.add_argument("--param", action="append", default=[],
+                        help="recipe param key=value")
+    cron_p.add_argument("--budget-iterations", type=int, default=0)
+    cron_p.add_argument("--budget-tokens", type=int, default=0)
+    cron_p.add_argument("--budget-cost", type=float, default=0)
+    cron_p.add_argument("--budget-seconds", type=float, default=0)
+    cron_p.add_argument("--dry-run", action="store_true")
+    cron_p.add_argument("--all-profiles", action="store_true",
+                        help="tick every profile")
+    cron_p.add_argument("--interval", type=float, default=20.0,
+                        help="daemon tick interval seconds")
+    cron_p.add_argument("--max-ticks", type=int, default=None,
+                        help="daemon stops after N ticks (tests)")
+    cron_p.add_argument("--limit", type=int, default=50)
+    cron_p.add_argument("--mock-script", default="")
+    cron_p.add_argument("--api-base", default="",
+                        help="Telegram API base (stub servers)")
+    cron_p.set_defaults(func=cmd_cron)
+
+    gateway_p = sub.add_parser(
+        "gateway", help="Messaging gateway: telegram run, status, pair; whatsapp status")
+    _add_global_args(gateway_p, suppress=True)
+    gateway_p.add_argument("channel",
+                           choices=["telegram", "whatsapp"])
+    gateway_p.add_argument("action",
+                           choices=["run", "status", "pair"])
+    gateway_p.add_argument("--pair-permission-mode", default="ask",
+                           choices=["observe", "ask", "plan"])
+    gateway_p.add_argument("--tool", action="append", default=[],
+                           help="allowed tool for the paired user")
+    gateway_p.add_argument("--api-base", default="",
+                           help="Telegram API base (stub servers)")
+    gateway_p.add_argument("--max-rounds", type=int, default=None,
+                           help="stop after N poll rounds (tests)")
+    gateway_p.add_argument("--poll-timeout", type=int, default=25)
+    gateway_p.add_argument("--approval-timeout", type=float,
+                           default=300.0)
+    gateway_p.add_argument("--mock-script", default="")
+    gateway_p.set_defaults(func=cmd_gateway)
+
+    recipe_p = sub.add_parser(
+        "recipe", help="Recipes and DAG runner: list, show, validate, run")
+    _add_global_args(recipe_p, suppress=True)
+    recipe_p.add_argument(
+        "action", choices=["list", "show", "validate", "run"])
+    recipe_p.add_argument("name", nargs="?", default="",
+                          help="recipe name or file path")
+    recipe_p.add_argument("--param", action="append", default=[],
+                          help="param key=value")
+    recipe_p.add_argument("--parallel", action="store_true",
+                          help="run independent steps in parallel")
+    recipe_p.add_argument("--json", action="store_true")
+    recipe_p.add_argument("--mock-script", default="")
+    recipe_p.set_defaults(func=cmd_recipe)
+
+    mcp_p = sub.add_parser(
+        "mcp", help="MCP servers: list, health, tools")
+    _add_global_args(mcp_p, suppress=True)
+    mcp_p.add_argument("action", choices=["list", "health", "tools"])
+    mcp_p.set_defaults(func=cmd_mcp)
+
+    plugins_p = sub.add_parser(
+        "plugins", help="Code plugins: list, show")
+    _add_global_args(plugins_p, suppress=True)
+    plugins_p.add_argument("action", choices=["list", "show"])
+    plugins_p.add_argument("name", nargs="?", default="")
+    plugins_p.set_defaults(func=cmd_plugins)
     return parser
 
 
@@ -2011,7 +2461,8 @@ def _dispatch(args) -> int:
                         "skills", "context", "memory", "agents",
                         "worktree", "background-worker", "inbox",
                         "search", "journey", "learn", "reflect",
-                        "curator", "trajectory"):
+                        "curator", "trajectory", "profile", "cron",
+                        "gateway", "recipe", "mcp", "plugins"):
         if not hasattr(args, "task"):
             args.task = ""
         if not hasattr(args, "mock_script"):

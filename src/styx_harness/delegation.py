@@ -269,13 +269,15 @@ class ProfileLibrary:
         self.warnings = warnings
 
     @classmethod
-    def discover(cls, workspace, trusted: bool, user_home=None):
-        home = os.path.abspath(os.path.expanduser(str(user_home))) \
-            if user_home else os.path.expanduser("~")
+    def discover(cls, workspace, trusted: bool, user_home=None,
+                 styx_home=None):
+        from styx_harness.settings import styx_home_dir
+
         workspace = os.path.abspath(os.path.expanduser(str(workspace)))
         profiles = builtin_profiles()
         warnings: list = []
-        _discover_in(os.path.join(home, ".styx", "agents"), "user",
+        _discover_in(os.path.join(
+            styx_home_dir(user_home, styx_home), "agents"), "user",
                      profiles, warnings)
         project_dir = os.path.join(workspace, ".styx", "agents")
         if os.path.isdir(project_dir):

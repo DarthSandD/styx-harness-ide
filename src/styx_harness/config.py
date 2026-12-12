@@ -142,6 +142,18 @@ class StyxConfig:
     reflection_min_tool_calls: int = 3
     curator_stale_days: int = 14
     curator_archive_days: int = 30
+    # Stage 5 persistence surfaces. profile selects the isolated
+    # home (see profiles.py for the path mapping); styx_home is the
+    # resolved profile home directory, filled in by the CLI, never
+    # a place for secrets. terminal_backend is local, docker, or
+    # ssh; docker_image and ssh_target name the target and are
+    # operator configuration, blocked from untrusted workspaces.
+    profile: str = "default"
+    styx_home: str = ""
+    terminal_backend: str = "local"
+    docker_image: str = ""
+    ssh_target: str = ""
+    plugins_enabled: bool = True
 
     @classmethod
     def from_env(cls) -> "StyxConfig":
@@ -226,6 +238,15 @@ class StyxConfig:
             curator_archive_days=_env_int(
                 "STYX_CURATOR_ARCHIVE_DAYS",
                 defaults.curator_archive_days),
+            profile=os.environ.get("STYX_PROFILE", defaults.profile),
+            terminal_backend=os.environ.get(
+                "STYX_TERMINAL_BACKEND", defaults.terminal_backend),
+            docker_image=os.environ.get(
+                "STYX_DOCKER_IMAGE", defaults.docker_image),
+            ssh_target=os.environ.get(
+                "STYX_SSH_TARGET", defaults.ssh_target),
+            plugins_enabled=_env_bool(
+                "STYX_PLUGINS_ENABLED", defaults.plugins_enabled),
         )
 
     def effective_model(self) -> str:

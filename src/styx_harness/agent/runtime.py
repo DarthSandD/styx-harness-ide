@@ -124,7 +124,7 @@ class AgentRuntime:
                  profiles=None, depth=0, allowed_tools=None,
                  allowed_paths=None, system_extra="",
                  provider_factory=None, approval_lock=None,
-                 parent_session_id=""):
+                 parent_session_id="", plugins=None):
         self.config = config
         self.provider = provider
         self.workspace = workspace
@@ -193,6 +193,10 @@ class AgentRuntime:
         self.allowed_paths = list(allowed_paths or [])
         self.provider_factory = provider_factory
         self.parent_session_id = parent_session_id
+        # Stage 5 code plugins: subprocess-hosted, checksum
+        # pinned. Plugin tools run only through plugin_tool with
+        # exact approval; plugin hooks deny through HookRunner.
+        self.plugins = plugins
         self._approval_lock = approval_lock or threading.Lock()
         self._record_lock = threading.Lock()
         self._children_lock = threading.Lock()
@@ -256,6 +260,8 @@ class AgentRuntime:
             self._learning_store = LearningStore(
                 self.config.data_dir,
                 user_home=getattr(engine, "user_home", None),
+                styx_home=getattr(engine, "styx_home", None)
+                or getattr(self.config, "styx_home", None) or None,
                 workspace=self.workspace.root,
                 trusted=bool(getattr(engine, "trusted", False)),
                 stale_days=int(getattr(
@@ -341,6 +347,8 @@ class AgentRuntime:
             names.append("delegate")
         if getattr(self.config, "code_tool_enabled", True):
             names.append("code")
+        if self.plugins is not None and self.plugins.tool_index():
+            names.append("plugin_tool")
         if self.allowed_tools is not None:
             allowed = set(self.allowed_tools)
             names = [name for name in names if name in allowed]
@@ -367,6 +375,29 @@ class AgentRuntime:
             from styx_harness.tools.rpc_code import CODE_SCHEMA
 
             schemas.append(copy.deepcopy(CODE_SCHEMA))
+        if "plugin_tool" in available:
+            index = "; ".join(
+                "%s/%s: %s" % entry
+                for entry in self.plugins.tool_index())
+            schemas.append({
+                "type": "function",
+                "function": {
+                    "name": "plugin_tool",
+                    "description": (
+                        "Call a code-plugin tool. Needs exact human "
+                        "approval. Available: " + index),
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "plugin": {"type": "string"},
+                            "tool": {"type": "string"},
+                            "arguments": {"type": "object"},
+                        },
+                        "required": ["plugin", "tool"],
+                        "additionalProperties": False,
+                    },
+                },
+            })
         return schemas
 
     def context_report(self, messages: list[dict] | None = None) -> str:
@@ -845,6 +876,8 @@ class AgentRuntime:
                           "answer": redact_text(str(answer))})
             return {"ok": True, "data": {"answer": redact_text(str(answer))},
                     "error": "", "metadata": {}}, "ok"
+        if name == "plugin_tool":
+            return self._execute_plugin_tool(call)
         if name == "delegate":
             return self._execute_delegate(call)
         if name == "code":
@@ -1190,6 +1223,10 @@ class AgentRuntime:
             envelope["objective"], session_id=child_id)
         child_session["parent_session_id"] = self.session.get("id", "")
         child_session["profile"] = profile.name
+        # The isolated Stage 5 profile travels with every subagent;
+        # a child can never widen into another profile's home.
+        child_session["styx_profile"] = getattr(
+            self.config, "profile", "default")
         child_session["depth"] = self.depth + 1
         self.sessions.save(child_session)
 
@@ -1205,6 +1242,8 @@ class AgentRuntime:
                                      False)),
                 settings_values={},
                 user_home=getattr(self.context_engine, "user_home", None),
+                styx_home=getattr(self.context_engine, "styx_home", None)
+                or getattr(self.config, "styx_home", None) or None,
                 repomap_tokens=0,
                 window_tokens=self.config.context_window_tokens,
                 enable_skills=True, enable_mcp=False)
@@ -1285,6 +1324,7 @@ class AgentRuntime:
             child.cancel()
         self._append_event("delegate_started", {
             "child_session_id": child_id, "profile": profile.name,
+            "styx_profile": getattr(self.config, "profile", "default"),
             "depth": self.depth + 1, "objective": envelope["objective"],
             "isolation": isolation, "tools": child_tools,
             "permission_mode": effective_mode,
@@ -1570,6 +1610,60 @@ class AgentRuntime:
                 or 20000))
         return self._normalize_result(result), \
             ("ok" if result.get("ok") else "error")
+
+    def _execute_plugin_tool(self, call: dict) -> tuple[dict, str]:
+        args = call["arguments"] if isinstance(
+            call["arguments"], dict) else {}
+        plugin_name = str(args.get("plugin", "") or "")
+        tool_name = str(args.get("tool", "") or "")
+        arguments = args.get("arguments") or {}
+        if self.plugins is None:
+            return self._blocked_result(
+                "no code plugins are loaded"), "blocked"
+        hook = self._run_hooks("PreToolUse", {
+            "tool_name": "plugin_tool", "tool_input": args,
+            "tool_call_id": call["id"]})
+        if hook is not None and hook.decision == "deny":
+            reason = hook.reason or "denied by hook"
+            self._record({"type": "hook_denied",
+                          "tool": "plugin_tool",
+                          "error": redact_text(reason)})
+            return self._blocked_result(
+                "hook denied: %s" % reason), "blocked"
+        mode = self._permission_mode()
+        if mode in ("observe", "plan"):
+            return self._blocked_result(
+                "%s mode blocks plugin tools; their side effects "
+                "are not read-only by construction" % mode), "blocked"
+        subject = "%s/%s" % (plugin_name, tool_name)
+        decision, rule = self._rule_decision("plugin_tool", subject)
+        if decision == "deny":
+            self._record({"type": "policy_blocked",
+                          "command": subject,
+                          "error": "permission rule denied: %s"
+                                   % rule})
+            return self._blocked_result(
+                "permission rule denied: %s" % rule), "blocked"
+        if decision != "allow":
+            key = "plugin_tool %s %s" % (
+                subject, _canonical_json(arguments)[:300])
+            allowed, outcome = self._approve_exact(
+                call, key, "medium",
+                ["plugin tool call: %s" % subject], force=True)
+            if not allowed:
+                if outcome == "cancel":
+                    return self._blocked_result(
+                        "cancelled by user"), "cancel"
+                return self._blocked_result(
+                    "approval rejected for %s" % key), "rejected"
+        try:
+            result = self.plugins.call_tool(
+                plugin_name, tool_name, arguments)
+        except ValueError as exc:
+            return self._blocked_result(redact_text(str(exc))), "error"
+        return {"ok": True, "data": {"result": result},
+                "error": "", "metadata": {"plugin": plugin_name,
+                                          "tool": tool_name}}, "ok"
 
     def _execute_context_tool(self, call: dict) -> tuple[dict, str]:
         """Context tools: skill, tool_search, mcp_call, proposals, search.

@@ -1,0 +1,842 @@
+"""Stage 5 CLI commands: profile, cron, gateway, recipe, mcp,
+plugins.
+
+Kept beside cli.py so the parser stays readable. Every command
+resolves its profile explicitly and prints it where it matters:
+a job, a message, and a recipe run always know whose home they
+are using. Secrets come from the environment only and are never
+printed.
+"""
+from __future__ import annotations
+
+import json
+import os
+import sys
+from datetime import datetime
+
+from styx_harness.logging.audit import redact_text
+
+
+def _cli():
+    from styx_harness import cli
+
+    return cli
+
+
+def _parse_params(pairs) -> dict:
+    params = {}
+    for pair in pairs or []:
+        if "=" not in pair:
+            raise ValueError(
+                "param %r must be key=value" % pair)
+        key, _, value = pair.partition("=")
+        params[key.strip()] = value
+    return params
+
+
+def _shared_mock(args):
+    cli = _cli()
+    script = cli._load_mock_script(
+        getattr(args, "mock_script", "") or "")
+    if script is None:
+        return None
+    from styx_harness.models.mock import MockProvider
+
+    return MockProvider(script)
+
+
+# -- profile ------------------------------------------------------------------
+
+
+def cmd_profile(args) -> int:
+    from styx_harness.profiles import ProfileStore
+
+    store = ProfileStore()
+    action = args.action
+    try:
+        if action == "list":
+            current = store.selected_name(
+                getattr(args, "profile", "") or "")
+            for profile in store.list_profiles():
+                marker = "*" if profile.name == current else " "
+                print("%s %s  home %s  data %s"
+                      % (marker, profile.name, profile.home,
+                         profile.data_dir))
+            print("Selected profile: %s (--profile, then "
+                  "STYX_PROFILE, then the profile use pointer, "
+                  "then default)" % current)
+            return 0
+        if action == "create":
+            if not args.name:
+                print("profile create needs a name", file=sys.stderr)
+                return 2
+            profile = store.create(
+                args.name,
+                description=getattr(args, "description", "") or "")
+            print("Created profile %s" % profile.name)
+            print("  home: %s" % profile.home)
+            print("  data: %s" % profile.data_dir)
+            print("Use it with --profile %s, STYX_PROFILE=%s, or "
+                  "`styx profile use %s`"
+                  % (profile.name, profile.name, profile.name))
+            return 0
+        if action == "show":
+            profile = store.resolve(
+                args.name or getattr(args, "profile", "") or "")
+            if getattr(args, "json", False):
+                print(json.dumps(profile.to_dict(), indent=2,
+                                 sort_keys=True))
+                return 0
+            print("profile: %s%s" % (
+                profile.name,
+                " (default, legacy paths)" if profile.is_default
+                else ""))
+            print("exists: %s" % ("yes" if profile.exists else "no"))
+            print("home: %s" % profile.home)
+            print("data_dir: %s" % profile.data_dir)
+            print("cron_dir: %s" % profile.cron_dir)
+            print("gateway_dir: %s" % profile.gateway_dir)
+            print("recipes_dir: %s" % profile.recipes_dir)
+            print("plugins_dir: %s" % profile.plugins_dir)
+            if profile.identity:
+                print("identity: %s" % json.dumps(
+                    profile.identity, sort_keys=True))
+            return 0
+        if action == "use":
+            if not args.name:
+                print("profile use needs a name", file=sys.stderr)
+                return 2
+            profile = store.use(args.name)
+            print("Current profile: %s (home %s)"
+                  % (profile.name, profile.home))
+            return 0
+        if action == "clone":
+            dest = getattr(args, "to", "") or ""
+            if not args.name or not dest:
+                print("usage: styx profile clone <source> --to "
+                      "<dest>", file=sys.stderr)
+                return 2
+            result = store.clone(args.name, dest)
+            print("Cloned profile %s to %s (home %s)"
+                  % (result["source"], result["dest"],
+                     result["home"]))
+            print("Copied (%d): %s" % (
+                len(result["copied"]),
+                ", ".join(result["copied"]) or "nothing"))
+            print("Excluded, never cloned (%d): %s" % (
+                len(result["excluded"]),
+                ", ".join(result["excluded"]) or "nothing"))
+            print("Sessions, cron, gateway allowlists, workspace "
+                  "trust, and credentials do not clone.")
+            return 0
+        if action == "delete":
+            if not args.name:
+                print("profile delete needs a name",
+                      file=sys.stderr)
+                return 2
+            result = store.delete(
+                args.name, confirm=bool(getattr(args, "yes", False)))
+            print("Deleted profile %s (%s)"
+                  % (result["deleted"], result["home"]))
+            if result["current_reset_to_default"]:
+                print("Current profile reset to default.")
+            return 0
+    except ValueError as exc:
+        print("Styx: %s" % exc, file=sys.stderr)
+        return 1
+    print("unknown profile action", file=sys.stderr)
+    return 2
+
+
+# -- cron -----------------------------------------------------------------------
+
+
+def _cron_store_for(profile_name: str):
+    from styx_harness.cronjobs import CronStore
+    from styx_harness.profiles import ProfileStore
+
+    profile = ProfileStore().resolve(profile_name)
+    return CronStore(profile.cron_dir), profile
+
+
+def _cron_runner(args, mock_provider):
+    cli = _cli()
+
+    def runner(job: dict) -> dict:
+        config = cli.load_config(cli._args_for_profile(
+            args, job["profile"],
+            workspace=job.get("workspace") or ""))
+        policy = job.get("tool_policy") or {}
+        config.permission_mode = policy.get(
+            "permission_mode", "ask")
+        budget = job.get("budget") or {}
+        if budget.get("max_iterations"):
+            config.max_iterations = budget["max_iterations"]
+        if budget.get("max_total_tokens"):
+            config.max_total_tokens = budget["max_total_tokens"]
+        if budget.get("max_cost_usd"):
+            config.max_cost_usd = budget["max_cost_usd"]
+        if budget.get("max_session_seconds"):
+            config.max_session_seconds = \
+                budget["max_session_seconds"]
+        allowed_tools = policy.get("allowed_tools") or None
+        allow_rules = policy.get("allow_rules") or []
+        deny_rules = policy.get("deny_rules") or []
+        if job.get("recipe"):
+            return _run_recipe_for_job(
+                args, config, job, mock_provider,
+                allowed_tools, allow_rules, deny_rules)
+        task = str(job.get("prompt", "") or "")
+        if job.get("skill"):
+            task = _skill_task(config, job)
+        return cli.execute_task(
+            config, task, mock_script=mock_provider,
+            approval_callback=None, allowed_tools=allowed_tools,
+            extra_allow_rules=allow_rules,
+            extra_deny_rules=deny_rules, unattended=True)
+
+    return runner
+
+
+def _skill_task(config, job: dict) -> str:
+    from styx_harness.skills import SkillLibrary
+
+    loaded = getattr(config, "loaded_settings", None)
+    library = SkillLibrary.discover(
+        os.path.abspath(config.workspace),
+        trusted=bool(loaded.trusted) if loaded is not None
+        else False,
+        styx_home=config.styx_home or None)
+    body = library.invoke(job["skill"])
+    return ("Run the following skill now, unattended. Anything "
+            "that needs exact approval will be denied and "
+            "recorded.\n\n%s" % body)
+
+
+def _run_recipe_for_job(args, config, job, mock_provider,
+                        allowed_tools, allow_rules, deny_rules):
+    cli = _cli()
+    from styx_harness.recipes import RecipeLibrary, RecipeRunner
+
+    library = RecipeLibrary(
+        os.path.join(config.styx_home, "recipes"))
+    recipe = library.get(job["recipe"])
+    parent_tools = allowed_tools or _default_tool_names()
+
+    def step_runner(task, effective_tools, _recipe, _step):
+        return cli.execute_task(
+            config, task, mock_script=mock_provider,
+            approval_callback=None,
+            allowed_tools=effective_tools,
+            extra_allow_rules=allow_rules,
+            extra_deny_rules=deny_rules, unattended=True)
+
+    runner = RecipeRunner(
+        library, os.path.abspath(config.workspace), step_runner,
+        parent_tools=parent_tools, profile=config.profile)
+    record = runner.run(recipe, job.get("params") or {})
+    denied = []
+    for step in record["steps"]:
+        denied.extend(step.get("denied_actions") or [])
+    return {
+        "status": record["status"],
+        "summary": record["summary"],
+        "session_id": "",
+        "profile": config.profile,
+        "denied_actions": denied,
+        "error": record.get("error", ""),
+        "usage": {},
+    }
+
+
+def _default_tool_names() -> list:
+    return ["read", "edit", "write", "glob", "grep", "bash",
+            "web_fetch", "web_search", "skill", "tool_search",
+            "mcp_call", "memory_propose", "skill_propose",
+            "session_search", "delegate", "code", "plugin_tool"]
+
+
+def _gateway_deliver_fn(args):
+    def deliver(job: dict, text: str) -> str:
+        target = str(job.get("delivery_target", "") or "")
+        channel, _, chat_id = target.partition(":")
+        if channel != "telegram" or not chat_id:
+            raise ValueError(
+                "gateway delivery target must be telegram:<chat_id>"
+                " (got %r); WhatsApp delivery is not implemented"
+                % target)
+        from styx_harness.gateway import TelegramAdapter
+
+        adapter = TelegramAdapter(
+            api_base=getattr(args, "api_base", "") or "")
+        if not adapter.configured:
+            raise ValueError(
+                "STYX_TELEGRAM_TOKEN is not set; gateway delivery "
+                "cannot send")
+        adapter.send_message(chat_id, text)
+        return "delivered to telegram chat %s" % chat_id
+
+    return deliver
+
+
+def cmd_cron(args) -> int:
+    from styx_harness.cronjobs import (
+        CronSchedule, daemon_loop, run_job_once, tick)
+    from styx_harness.profiles import ProfileStore
+
+    cli = _cli()
+    action = args.action
+    try:
+        if action == "add":
+            profile_name = getattr(args, "job_profile", "") or \
+                cli.resolve_profile(args).name
+            store, _profile = _cron_store_for(profile_name)
+            job = {
+                "id": args.job_id,
+                "schedule": args.schedule,
+                "prompt": getattr(args, "prompt", "") or "",
+                "recipe": getattr(args, "recipe", "") or "",
+                "skill": getattr(args, "skill", "") or "",
+                "profile": profile_name,
+                "workspace": getattr(args, "job_workspace", "")
+                             or getattr(args, "workspace", "")
+                             or "",
+                "tool_policy": {
+                    "allow_rules": list(
+                        getattr(args, "allow_rule", []) or []),
+                    "deny_rules": list(
+                        getattr(args, "deny_rule", []) or []),
+                    "allowed_tools": list(
+                        getattr(args, "tool", []) or []),
+                    "permission_mode": getattr(
+                        args, "job_permission_mode", "ask") or "ask",
+                },
+                "budget": {
+                    "max_iterations": getattr(
+                        args, "budget_iterations", 0) or 0,
+                    "max_total_tokens": getattr(
+                        args, "budget_tokens", 0) or 0,
+                    "max_cost_usd": getattr(
+                        args, "budget_cost", 0) or 0,
+                    "max_session_seconds": getattr(
+                        args, "budget_seconds", 0) or 0,
+                },
+                "delivery": getattr(args, "delivery", "file")
+                            or "file",
+                "delivery_target": getattr(
+                    args, "delivery_target", "") or "",
+                "overlap": getattr(args, "overlap", "skip")
+                           or "skip",
+                "missed": getattr(args, "missed", "skip") or "skip",
+                "enabled": not bool(
+                    getattr(args, "disabled", False)),
+                "params": _parse_params(
+                    getattr(args, "param", []) or []),
+            }
+            saved = store.add_job(job)
+            if saved.get("skill"):
+                _register_skill_reference(saved, add=True)
+            schedule = CronSchedule(saved["schedule"])
+            print("Added cron job %s (profile %s, schedule %s)"
+                  % (saved["id"], saved["profile"],
+                     saved["schedule"]))
+            print("Next fire: %s" % schedule.next_fire(
+                datetime.now().astimezone()).isoformat())
+            print("Unattended policy: exact approvals deny and are "
+                  "recorded; allow rules pre-authorize narrow "
+                  "actions only.")
+            return 0
+
+        # Actions on one profile store, or every profile for tick.
+        if action in ("tick", "daemon") and getattr(
+                args, "all_profiles", False):
+            stores = []
+            for profile in ProfileStore().list_profiles():
+                store, _p = _cron_store_for(profile.name)
+                stores.append((profile.name, store))
+        else:
+            profile_name = cli.resolve_profile(args).name
+            store, _profile = _cron_store_for(profile_name)
+            stores = [(profile_name, store)]
+
+        if action == "list":
+            for profile_name, store in stores:
+                jobs = store.load_jobs()
+                if not jobs:
+                    print("no cron jobs for profile %s"
+                          % profile_name)
+                for job in jobs:
+                    schedule = CronSchedule(job["schedule"])
+                    print("%s  [%s] %s  %s  next %s" % (
+                        job["id"], profile_name,
+                        "enabled" if job["enabled"] else "disabled",
+                        job["schedule"],
+                        schedule.next_fire(
+                            datetime.now().astimezone()
+                        ).strftime("%Y-%m-%d %H:%M")))
+            return 0
+        if action == "show":
+            job = stores[0][1].get_job(args.job_id)
+            if job is None:
+                print("Styx: unknown cron job %r" % args.job_id,
+                      file=sys.stderr)
+                return 1
+            print(json.dumps(job, indent=2, sort_keys=True))
+            return 0
+        if action == "remove":
+            job = stores[0][1].get_job(args.job_id)
+            if job is None or not stores[0][1].remove_job(
+                    args.job_id):
+                print("Styx: unknown cron job %r" % args.job_id,
+                      file=sys.stderr)
+                return 1
+            if job.get("skill"):
+                _register_skill_reference(job, add=False)
+            print("Removed cron job %s" % args.job_id)
+            return 0
+        if action in ("enable", "disable"):
+            job = stores[0][1].set_enabled(
+                args.job_id, action == "enable")
+            print("Cron job %s %s" % (job["id"], action + "d"))
+            return 0
+        if action == "history":
+            entries = stores[0][1].history(
+                job_id=args.job_id or "",
+                limit=getattr(args, "limit", 50) or 50)
+            if not entries:
+                print("no cron run history")
+                return 0
+            for entry in entries:
+                print("%s  %s  %s  %s" % (
+                    entry.get("finished_at")
+                    or entry.get("started_at", ""),
+                    entry.get("job_id", ""),
+                    entry.get("status", ""),
+                    (entry.get("summary", "") or "")[:80]))
+                for denied in entry.get("denied_actions") or []:
+                    print("    denied: %s" % denied)
+            return 0
+        if action == "run-now":
+            job = stores[0][1].get_job(args.job_id)
+            if job is None:
+                print("Styx: unknown cron job %r" % args.job_id,
+                      file=sys.stderr)
+                return 1
+            if getattr(args, "dry_run", False):
+                print("dry run: would run cron job %s now "
+                      "(profile %s, unattended policy)"
+                      % (job["id"], job["profile"]))
+                return 0
+            record = run_job_once(
+                stores[0][1], job,
+                _cron_runner(args, _shared_mock(args)),
+                datetime.now().astimezone(),
+                deliver_fn=_gateway_deliver_fn(args),
+                trigger="manual")
+            _print_cron_record(record)
+            return 0 if record["status"] in (
+                "finished", "finished_with_denials") else 1
+        if action == "tick":
+            runner = _cron_runner(args, _shared_mock(args))
+            total = []
+            for _profile_name, store in stores:
+                total.extend(tick(
+                    store, runner,
+                    deliver_fn=_gateway_deliver_fn(args),
+                    dry_run=bool(getattr(args, "dry_run", False))))
+            if not total:
+                print("cron tick: nothing due")
+                return 0
+            for record in total:
+                _print_cron_record(record)
+            return 0
+        if action == "daemon":
+            if len(stores) != 1:
+                print("cron daemon runs one profile; drop "
+                      "--all-profiles or select a profile",
+                      file=sys.stderr)
+                return 2
+            store = stores[0][1]
+            print("Cron daemon for profile %s (lock %s). "
+                  "Ctrl-C to stop."
+                  % (stores[0][0], store.lock_path))
+            try:
+                ticks = daemon_loop(
+                    store, _cron_runner(args, _shared_mock(args)),
+                    deliver_fn=_gateway_deliver_fn(args),
+                    interval_seconds=getattr(
+                        args, "interval", 20.0) or 20.0,
+                    max_ticks=getattr(args, "max_ticks", None))
+            except KeyboardInterrupt:
+                print("Cron daemon stopped.")
+                return 0
+            print("Cron daemon ran %d tick(s)." % ticks)
+            return 0
+    except ValueError as exc:
+        print("Styx: %s" % redact_text(str(exc)), file=sys.stderr)
+        return 1
+    print("unknown cron action", file=sys.stderr)
+    return 2
+
+
+def _print_cron_record(record: dict) -> None:
+    print("cron %s: %s (profile %s, scheduled %s)" % (
+        record.get("job_id", ""), record.get("status", ""),
+        record.get("profile", ""),
+        record.get("scheduled_for", "")))
+    if record.get("summary"):
+        print("  %s" % str(record["summary"])[:300])
+    for denied in record.get("denied_actions") or []:
+        print("  denied: %s" % denied)
+    delivery = record.get("delivery") or {}
+    if delivery:
+        print("  delivery %s: %s (%s)" % (
+            delivery.get("target", ""),
+            "ok" if delivery.get("ok") else "failed",
+            delivery.get("detail", "")))
+
+
+def _register_skill_reference(job: dict, add: bool) -> None:
+    try:
+        from styx_harness.learning import LearningStore
+        from styx_harness.profiles import ProfileStore
+
+        profile = ProfileStore().resolve(job["profile"])
+        data_dir = profile.data_dir
+        if profile.is_default:
+            data_dir = os.environ.get("STYX_DATA_DIR", "./data")
+        store = LearningStore(data_dir, styx_home=profile.home)
+        reference = "cron:%s" % job["id"]
+        if add:
+            store.add_reference(job["skill"], reference)
+        else:
+            store.remove_reference(job["skill"], reference)
+    except Exception as exc:
+        print("Cron warning: curator reference update failed: %s"
+              % exc, file=sys.stderr)
+
+
+# -- gateway ----------------------------------------------------------------------
+
+
+def cmd_gateway(args) -> int:
+    cli = _cli()
+    channel = args.channel
+    action = args.action
+    config = cli.load_config(args)
+    from styx_harness.gateway import (
+        GatewayCore, GatewayStore, TelegramAdapter, TelegramError,
+        WhatsAppAdapter)
+
+    store = GatewayStore(os.path.join(config.styx_home, "gateway"))
+    if channel == "whatsapp":
+        print(json.dumps(WhatsAppAdapter().status(), indent=2))
+        return 0
+    if channel != "telegram":
+        print("Styx: unknown gateway channel %r" % channel,
+              file=sys.stderr)
+        return 2
+    adapter = TelegramAdapter(
+        api_base=getattr(args, "api_base", "") or "")
+    if action == "status":
+        status = adapter.status()
+        status["profile"] = config.profile
+        status["allowlisted"] = [
+            {"platform_user_id": p.platform_user_id,
+             "profile": p.profile,
+             "permission_mode": p.permission_mode,
+             "allowed_tools": p.allowed_tools}
+            for p in store.principals()
+            if p.channel == "telegram"]
+        status["whatsapp"] = WhatsAppAdapter().status()
+        print(json.dumps(status, indent=2, sort_keys=True))
+        return 0
+    if action == "pair":
+        record = store.create_pairing_code(
+            "telegram", config.profile,
+            permission_mode=getattr(
+                args, "pair_permission_mode", "ask") or "ask",
+            allowed_tools=list(getattr(args, "tool", []) or []))
+        print("Pairing code: %s" % record["code"])
+        print("Send this to the bot within 10 minutes as:")
+        print("  pair %s" % record["code"])
+        print("It allowlists that Telegram user for profile %s "
+              "only, once." % config.profile)
+        return 0
+    if action == "run":
+        if not adapter.configured:
+            print("Styx: STYX_TELEGRAM_TOKEN is not set. The "
+                  "token comes from the environment only, never "
+                  "a config file.", file=sys.stderr)
+            return 2
+        mock_provider = _shared_mock(args)
+
+        def runner(principal, chat_id, text, approval_callback,
+                   allowed_tools):
+            job_config = cli.load_config(cli._args_for_profile(
+                args, principal.profile))
+            job_config.permission_mode = principal.permission_mode
+            return cli.execute_task(
+                job_config, text, mock_script=mock_provider,
+                approval_callback=approval_callback,
+                allowed_tools=allowed_tools)
+
+        def send_fn(_channel, chat_id, text):
+            adapter.send_message(chat_id, text)
+
+        core = GatewayCore(
+            store, runner, send_fn,
+            approval_timeout=getattr(
+                args, "approval_timeout", 300.0) or 300.0)
+        print("Telegram gateway running for profile %s "
+              "(allowlist enforced, exact approvals in chat). "
+              "Ctrl-C to stop." % config.profile)
+        try:
+            rounds = adapter.run(
+                core,
+                max_rounds=getattr(args, "max_rounds", None),
+                poll_timeout=getattr(args, "poll_timeout", 25)
+                or 25)
+        except TelegramError as exc:
+            print("Styx: %s" % redact_text(str(exc)),
+                  file=sys.stderr)
+            return 1
+        except KeyboardInterrupt:
+            print("Telegram gateway stopped.")
+            return 0
+        print("Telegram gateway ran %d poll round(s)." % rounds)
+        return 0
+    print("unknown gateway action", file=sys.stderr)
+    return 2
+
+
+# -- recipe -----------------------------------------------------------------------
+
+
+def cmd_recipe(args) -> int:
+    cli = _cli()
+    config = cli.load_config(args)
+    from styx_harness.recipes import RecipeLibrary, RecipeRunner
+
+    library = RecipeLibrary(os.path.join(config.styx_home,
+                                         "recipes"))
+    action = args.action
+    try:
+        if action == "list":
+            recipes, warnings = library.list_recipes()
+            for warning in warnings:
+                print("Recipe warning: %s" % warning,
+                      file=sys.stderr)
+            if not recipes:
+                print("no recipes in %s" % library.recipes_dir)
+                return 0
+            for recipe in recipes:
+                print("%s  %s" % (recipe["name"],
+                                  recipe["description"][:100]))
+            return 0
+        if not args.name:
+            print("recipe %s needs a name or path" % action,
+                  file=sys.stderr)
+            return 2
+        recipe = library.get(args.name)
+        if action == "show":
+            print(json.dumps(recipe, indent=2, sort_keys=True,
+                             default=str))
+            return 0
+        if action == "validate":
+            print("Recipe %s is valid: %d step(s), params %s, "
+                  "tools %s" % (
+                      recipe["name"], len(recipe["steps"]),
+                      ", ".join(sorted(recipe["params"]))
+                      or "none",
+                      ", ".join(recipe["tools"]) or "parent set"))
+            return 0
+        if action == "run":
+            params = _parse_params(getattr(args, "param", []) or [])
+            mock_provider = _shared_mock(args)
+            interactive = bool(getattr(args, "interactive", False))
+
+            def step_runner(task, effective_tools, _recipe, _step):
+                return cli.execute_task(
+                    config, task, mock_script=mock_provider,
+                    approval_callback=(
+                        cli.cli_approval_callback
+                        if interactive else None),
+                    allowed_tools=effective_tools,
+                    unattended=not interactive)
+
+            runner = RecipeRunner(
+                library, os.path.abspath(config.workspace),
+                step_runner, parent_tools=_default_tool_names(),
+                parallel=bool(getattr(args, "parallel", False)),
+                profile=config.profile)
+            record = runner.run(recipe, params)
+            if getattr(args, "json", False):
+                print(json.dumps(record, indent=2, sort_keys=True,
+                                 default=str))
+            else:
+                print("Recipe %s: %s (profile %s)" % (
+                    record["recipe"], record["status"],
+                    record["profile"]))
+                for step in record["steps"]:
+                    print("  step %s: %s (%d attempt(s))" % (
+                        step["id"], step["status"],
+                        step["attempt_count"]))
+                    if step.get("verifier"):
+                        check = step["verifier"]
+                        print("    verifier %s: %s" % (
+                            "passed" if check["ok"] else "failed",
+                            check["command"]))
+                    for denied in step.get("denied_actions") or []:
+                        print("    denied: %s" % denied)
+                if record["summary"]:
+                    print(record["summary"])
+                if record.get("error"):
+                    print("Error: %s" % record["error"],
+                          file=sys.stderr)
+                print("Run record: %s"
+                      % record.get("run_record_path", ""))
+            return 0 if record["status"] == "finished" else 1
+    except ValueError as exc:
+        print("Styx: %s" % redact_text(str(exc)), file=sys.stderr)
+        return 1
+    print("unknown recipe action", file=sys.stderr)
+    return 2
+
+
+# -- mcp ----------------------------------------------------------------------------
+
+
+def cmd_mcp(args) -> int:
+    cli = _cli()
+    config = cli.load_config(args)
+    loaded = getattr(config, "loaded_settings", None)
+    from styx_harness.mcp import McpRegistry
+
+    registry = McpRegistry.from_scopes(
+        getattr(loaded, "mcp_servers", {}) or {},
+        os.path.abspath(config.workspace),
+        trusted=bool(loaded.trusted) if loaded is not None
+        else False)
+    try:
+        for warning in registry.warnings:
+            print("MCP warning: %s" % warning, file=sys.stderr)
+        if args.action == "list":
+            rows = registry.describe()
+            if not rows:
+                print("no MCP servers configured for profile %s"
+                      % config.profile)
+                return 0
+            for row in rows:
+                print("%s  [%s/%s] tools: %s" % (
+                    row["name"], row["scope"], row["transport"],
+                    ", ".join(row["tools"]) or "none"))
+                limits = []
+                if row["allow_tools"]:
+                    limits.append("allow %s"
+                                  % ",".join(row["allow_tools"]))
+                if row["deny_tools"]:
+                    limits.append("deny %s"
+                                  % ",".join(row["deny_tools"]))
+                limits.append("timeout %ss"
+                              % row["timeout_seconds"])
+                limits.append("output cap %d"
+                              % row["max_output_chars"])
+                if row["rate_limit_per_minute"]:
+                    limits.append("rate %d/min"
+                                  % row["rate_limit_per_minute"])
+                print("    limits: %s" % "; ".join(limits))
+            return 0
+        if args.action == "tools":
+            index = registry.tool_index()
+            if not index:
+                print("no MCP tools available")
+                return 0
+            for server, tool, description in index:
+                print("%s/%s: %s" % (server, tool, description))
+            print("Schemas are deferred: tool_search loads one, "
+                  "mcp_call needs exact approval.")
+            return 0
+        if args.action == "health":
+            rows = registry.health()
+            if not rows:
+                print("no MCP servers configured")
+                return 0
+            ok = True
+            for row in rows:
+                print("%s  [%s/%s] %s  %dms  tools: %s%s" % (
+                    row["name"], row["scope"], row["transport"],
+                    "healthy" if row["ok"] else "UNHEALTHY",
+                    row["latency_ms"],
+                    ", ".join(row["tools"]) or "none",
+                    ("  error: %s" % row["error"])
+                    if row["error"] else ""))
+                ok = ok and row["ok"]
+            return 0 if ok else 1
+    finally:
+        registry.stop_all()
+    print("unknown mcp action", file=sys.stderr)
+    return 2
+
+
+# -- plugins --------------------------------------------------------------------------
+
+
+def cmd_plugins(args) -> int:
+    cli = _cli()
+    config = cli.load_config(args)
+    loaded = getattr(config, "loaded_settings", None)
+    from styx_harness.plugins import PluginRegistry
+
+    registry = PluginRegistry.discover(
+        config.styx_home,
+        workspace=os.path.abspath(config.workspace),
+        trusted=bool(loaded.trusted) if loaded is not None
+        else False)
+    try:
+        if args.action == "list":
+            if not registry.plugins and not registry.refused:
+                print("no plugins for profile %s (%s)"
+                      % (config.profile,
+                         os.path.join(config.styx_home, "plugins")))
+                return 0
+            for plugin in registry.plugins.values():
+                manifest = plugin.manifest
+                print("%s %s  [%s] capabilities: %s  hooks: %d  "
+                      "tools: %s" % (
+                          plugin.name, manifest["version"],
+                          plugin.source,
+                          ", ".join(manifest["capabilities"])
+                          or "none",
+                          len(manifest["hooks"]),
+                          ", ".join(t["name"]
+                                    for t in manifest["tools"])
+                          or "none"))
+            for refused in registry.refused:
+                print("refused %s [%s]: %s" % (
+                    refused["name"], refused["source"],
+                    refused["reason"]))
+            for warning in registry.warnings:
+                print("Plugins warning: %s" % warning,
+                      file=sys.stderr)
+            return 0
+        if args.action == "show":
+            plugin = registry.plugins.get(args.name or "")
+            if plugin is None:
+                print("Styx: unknown plugin %r" % args.name,
+                      file=sys.stderr)
+                return 1
+            print(json.dumps({
+                "name": plugin.name,
+                "source": plugin.source,
+                "directory": plugin.directory,
+                "manifest": plugin.manifest,
+                "checksum": "pinned and matching"
+                            if plugin.manifest["entrypoint"]
+                            else "no entrypoint",
+            }, indent=2, sort_keys=True))
+            return 0
+    finally:
+        registry.stop_all()
+    print("unknown plugins action", file=sys.stderr)
+    return 2

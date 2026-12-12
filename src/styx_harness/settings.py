@@ -33,6 +33,12 @@ UNTRUSTED_BLOCKED_KEYS = (
     "reflection_mode", "reflection_model",
     "reflection_min_tool_calls", "curator_stale_days",
     "curator_archive_days",
+    # Stage 5 persistence surfaces: an untrusted repo must not pick
+    # the profile, move the profile home, choose a terminal
+    # backend or its target, enable plugins, or register gateway
+    # or cron authority.
+    "profile", "styx_home", "terminal_backend", "docker_image",
+    "ssh_target", "plugins_enabled", "gateway", "cron",
 )
 
 
@@ -46,6 +52,10 @@ class LoadedSettings:
     provenance: dict = field(default_factory=dict)
     trusted: bool = False
     sources: list = field(default_factory=list)
+    # Stage 5: MCP servers kept per scope so whole-entry
+    # precedence (local over project over user) can apply.
+    # Project and local entries only land here when trusted.
+    mcp_servers: dict = field(default_factory=dict)
 
     def explain(self):
         lines = []
@@ -68,6 +78,10 @@ class LoadedSettings:
                     "Hook %s: matcher=%r command=%r (from %s)"
                     % (event, hook.get("matcher", ""), hook.get("command", ""),
                        scope))
+        for scope in SCOPES:
+            for name in sorted(self.mcp_servers.get(scope, {})):
+                lines.append(
+                    "MCP server %s (from %s settings)" % (name, scope))
         for warning in self.warnings:
             lines.append("Warning: %s" % warning)
         return "\n".join(lines)
@@ -79,10 +93,24 @@ def _home(user_home):
     return os.path.expanduser("~")
 
 
-def _trust_store_path(trust_store_path, user_home):
+def styx_home_dir(user_home=None, styx_home=None):
+    """The profile home: explicit styx_home wins, else ~/.styx.
+
+    Stage 5 profiles pass their own home here so settings, trust,
+    skills, agents, and memory all isolate per profile. The
+    default profile passes ~/.styx itself, which is exactly the
+    legacy path, so nothing migrates.
+    """
+    if styx_home:
+        return os.path.abspath(os.path.expanduser(str(styx_home)))
+    return os.path.join(_home(user_home), ".styx")
+
+
+def _trust_store_path(trust_store_path, user_home, styx_home=None):
     if trust_store_path:
         return os.path.abspath(os.path.expanduser(str(trust_store_path)))
-    return os.path.join(_home(user_home), ".styx", "trusted.json")
+    return os.path.join(styx_home_dir(user_home, styx_home),
+                        "trusted.json")
 
 
 def _read_trust_store(path):
@@ -99,18 +127,20 @@ def _read_trust_store(path):
     return [str(item) for item in workspaces]
 
 
-def is_trusted(workspace, trust_store_path=None, user_home=None):
+def is_trusted(workspace, trust_store_path=None, user_home=None,
+               styx_home=None):
     target = os.path.abspath(os.path.expanduser(str(workspace)))
-    path = _trust_store_path(trust_store_path, user_home)
+    path = _trust_store_path(trust_store_path, user_home, styx_home)
     for entry in _read_trust_store(path):
         if os.path.abspath(os.path.expanduser(entry)) == target:
             return True
     return False
 
 
-def add_trust(workspace, trust_store_path=None, user_home=None):
+def add_trust(workspace, trust_store_path=None, user_home=None,
+              styx_home=None):
     target = os.path.abspath(os.path.expanduser(str(workspace)))
-    path = _trust_store_path(trust_store_path, user_home)
+    path = _trust_store_path(trust_store_path, user_home, styx_home)
     workspaces = _read_trust_store(path)
     normalized = [os.path.abspath(os.path.expanduser(item))
                   for item in workspaces]
@@ -202,16 +232,17 @@ def _flatten_hooks(raw, scope, warnings):
 
 
 def load_settings(workspace, user_home=None, trust_store_path=None,
-                  trust_workspace=False):
+                  trust_workspace=False, styx_home=None):
     workspace = os.path.abspath(os.path.expanduser(str(workspace)))
-    home = _home(user_home)
     paths = {
-        "user": os.path.join(home, ".styx", "settings.json"),
+        "user": os.path.join(styx_home_dir(user_home, styx_home),
+                             "settings.json"),
         "project": os.path.join(workspace, ".styx", "settings.json"),
         "local": os.path.join(workspace, ".styx", "settings.local.json"),
     }
     trusted = bool(trust_workspace) or is_trusted(
-        workspace, trust_store_path=trust_store_path, user_home=user_home)
+        workspace, trust_store_path=trust_store_path,
+        user_home=user_home, styx_home=styx_home)
 
     loaded = LoadedSettings(trusted=trusted)
     for scope in SCOPES:
@@ -230,6 +261,9 @@ def load_settings(workspace, user_home=None, trust_store_path=None,
                 continue
             loaded.values[key] = value
             loaded.provenance[key] = scope
+            if key in ("mcpServers", "mcp_servers") and \
+                    isinstance(value, dict):
+                loaded.mcp_servers[scope] = value
 
         permissions = data.get("permissions")
         if permissions is not None:

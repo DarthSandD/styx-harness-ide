@@ -1,0 +1,665 @@
+"""Messaging gateway (Stage 5).
+
+Channel-neutral core plus adapters. The core owns identity
+mapping (platform user -> principal -> profile and permissions),
+per-chat session routing, the allowlist, per-channel tool
+restrictions, and in-chat exact approvals. Adapters own the wire.
+
+Telegram is implemented over the Bot API with stdlib urllib: long
+polling getUpdates and sendMessage. The bot token comes from the
+STYX_TELEGRAM_TOKEN environment variable only. It is never read
+from a config file, never written to state or logs, and every
+string that leaves this module is redacted. STYX_TELEGRAM_API_BASE
+can point at a local stub server for tests; the default is
+https://api.telegram.org.
+
+WhatsApp has no clean standard-library path: the official API
+needs Meta business platform credentials and a public webhook
+endpoint, and unofficial bridges need a linked-device protocol
+implementation that does not belong in a stdlib core. The adapter
+seam is defined (WhatsAppAdapter with an honest status) and a
+webhook receiver stub validates payloads into core messages, but
+nothing here pretends to send or receive real WhatsApp messages.
+That status is stated in the CLI and the docs, not buried.
+
+Approvals in chat are exact approvals, same as the terminal: the
+approval prompt shows the exact command or key and a short hash
+bound to it. The reply must be `approve <hash>` or `deny <hash>`
+from an allowlisted principal in the same chat. A bare "yes"
+approves nothing. Timeout fails closed: the action is denied and
+recorded.
+
+State lives in the profile gateway directory
+(<profile-home>/gateway/): allowlist.json (principals),
+sessions.json (chat routing), approvals.jsonl (audit). The token
+is never in any of them.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import secrets
+import threading
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+
+from styx_harness.logging.audit import redact_text
+
+DEFAULT_TELEGRAM_API_BASE = "https://api.telegram.org"
+APPROVAL_TIMEOUT_SECONDS = 300.0
+PAIRING_CODE_TTL_SECONDS = 600.0
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def approval_hash(key: str, cwd: str = "") -> str:
+    raw = "%s|%s" % (key, cwd)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:8]
+
+
+@dataclass
+class InboundMessage:
+    channel: str
+    platform_user_id: str
+    chat_id: str
+    text: str
+    platform_username: str = ""
+    message_id: str = ""
+
+
+@dataclass
+class Principal:
+    channel: str
+    platform_user_id: str
+    profile: str = "default"
+    permission_mode: str = "ask"
+    allowed_tools: list = field(default_factory=list)
+    label: str = ""
+
+    def to_dict(self) -> dict:
+        return {
+            "channel": self.channel,
+            "platform_user_id": self.platform_user_id,
+            "profile": self.profile,
+            "permission_mode": self.permission_mode,
+            "allowed_tools": list(self.allowed_tools),
+            "label": self.label,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "Principal":
+        return cls(
+            channel=str(data.get("channel", "")),
+            platform_user_id=str(data.get("platform_user_id", "")),
+            profile=str(data.get("profile", "default") or "default"),
+            permission_mode=str(
+                data.get("permission_mode", "ask") or "ask"),
+            allowed_tools=[str(t) for t in
+                           data.get("allowed_tools", [])],
+            label=str(data.get("label", "") or ""),
+        )
+
+
+class GatewayStore:
+    """Allowlist, chat routing, and approval audit for one profile."""
+
+    def __init__(self, gateway_dir: str):
+        self.gateway_dir = os.path.abspath(
+            os.path.expanduser(str(gateway_dir)))
+        self.allowlist_path = os.path.join(self.gateway_dir,
+                                           "allowlist.json")
+        self.sessions_path = os.path.join(self.gateway_dir,
+                                          "sessions.json")
+        self.approvals_path = os.path.join(self.gateway_dir,
+                                           "approvals.jsonl")
+        self.pairing_path = os.path.join(self.gateway_dir,
+                                         "pairing.json")
+        self._lock = threading.Lock()
+
+    def _read_json(self, path, default):
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                return json.load(handle)
+        except (OSError, ValueError):
+            return default
+
+    def _write_json(self, path, data) -> None:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as handle:
+            json.dump(data, handle, indent=2, sort_keys=True)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+
+    # -- allowlist ------------------------------------------------------
+
+    def principals(self) -> list[Principal]:
+        data = self._read_json(self.allowlist_path, {})
+        entries = data.get("principals", []) if isinstance(
+            data, dict) else []
+        return [Principal.from_dict(entry) for entry in entries
+                if isinstance(entry, dict)]
+
+    def find_principal(self, channel: str, platform_user_id: str):
+        for principal in self.principals():
+            if principal.channel == channel and \
+                    principal.platform_user_id == str(platform_user_id):
+                return principal
+        return None
+
+    def add_principal(self, principal: Principal) -> Principal:
+        with self._lock:
+            principals = [p for p in self.principals()
+                           if not (p.channel == principal.channel
+                                   and p.platform_user_id
+                                   == principal.platform_user_id)]
+            principals.append(principal)
+            self._write_json(self.allowlist_path, {
+                "principals": [p.to_dict() for p in principals]})
+        return principal
+
+    # -- pairing ----------------------------------------------------------
+
+    def create_pairing_code(self, channel: str, profile: str,
+                            permission_mode: str = "ask",
+                            allowed_tools=None) -> dict:
+        code = "%06d" % secrets.randbelow(1000000)
+        record = {
+            "code": code,
+            "channel": channel,
+            "profile": profile,
+            "permission_mode": permission_mode,
+            "allowed_tools": list(allowed_tools or []),
+            "created_at": time.time(),
+            "expires_at": time.time() + PAIRING_CODE_TTL_SECONDS,
+        }
+        with self._lock:
+            self._write_json(self.pairing_path, record)
+        return record
+
+    def redeem_pairing_code(self, channel: str, code: str,
+                            platform_user_id: str,
+                            label: str = ""):
+        with self._lock:
+            record = self._read_json(self.pairing_path, {})
+            if not isinstance(record, dict) or not record.get("code"):
+                return None, "no pairing code is active"
+            if time.time() > float(record.get("expires_at", 0)):
+                return None, "pairing code expired; create a new one"
+            if record.get("channel") != channel:
+                return None, "pairing code is for another channel"
+            if not secrets.compare_digest(
+                    str(record["code"]), str(code).strip()):
+                return None, "pairing code does not match"
+            # One use only: burn it before adding the principal.
+            try:
+                os.remove(self.pairing_path)
+            except OSError:
+                pass
+        principal = Principal(
+            channel=channel,
+            platform_user_id=str(platform_user_id),
+            profile=str(record.get("profile", "default")),
+            permission_mode=str(
+                record.get("permission_mode", "ask")),
+            allowed_tools=list(record.get("allowed_tools", [])),
+            label=label)
+        self.add_principal(principal)
+        return principal, ""
+
+    # -- chat session routing --------------------------------------------
+
+    def chat_session(self, channel: str, chat_id: str) -> dict:
+        data = self._read_json(self.sessions_path, {})
+        chats = data.get("chats", {}) if isinstance(data, dict) else {}
+        return dict(chats.get("%s:%s" % (channel, chat_id), {}))
+
+    def bind_chat_session(self, channel: str, chat_id: str,
+                          session_id: str, profile: str) -> None:
+        with self._lock:
+            data = self._read_json(self.sessions_path, {})
+            chats = data.get("chats", {}) if isinstance(
+                data, dict) else {}
+            chats["%s:%s" % (channel, chat_id)] = {
+                "session_id": session_id,
+                "profile": profile,
+                "updated_at": _now_iso(),
+            }
+            self._write_json(self.sessions_path, {"chats": chats})
+
+    def record_approval(self, entry: dict) -> None:
+        os.makedirs(self.gateway_dir, exist_ok=True)
+        safe = {key: redact_text(str(value))
+                if isinstance(value, str) else value
+                for key, value in entry.items()}
+        safe.setdefault("at", _now_iso())
+        with self._lock:
+            with open(self.approvals_path, "a",
+                      encoding="utf-8") as handle:
+                handle.write(json.dumps(safe, sort_keys=True) + "\n")
+
+
+class PendingApproval:
+    def __init__(self, channel, chat_id, key, cwd, risk, reasons,
+                 profile):
+        self.channel = channel
+        self.chat_id = str(chat_id)
+        self.key = key
+        self.cwd = cwd
+        self.risk = risk
+        self.reasons = list(reasons or [])
+        self.profile = profile
+        self.hash = approval_hash(key, cwd)
+        self.event = threading.Event()
+        self.verdict = None  # True, False, or "cancel"
+        self.created_at = time.time()
+
+    def prompt_text(self) -> str:
+        lines = [
+            "Approval required (%s risk, profile %s)."
+            % (self.risk, self.profile),
+            "Exact command or key: %s" % self.key,
+            "Working directory: %s" % self.cwd,
+        ]
+        if self.reasons:
+            lines.append("Why: %s" % "; ".join(self.reasons))
+        lines.append(
+            "Reply exactly: approve %s   or   deny %s"
+            % (self.hash, self.hash))
+        lines.append(
+            "The hash binds this approval to the exact command "
+            "above. Anything else approves nothing.")
+        return redact_text("\n".join(lines))
+
+
+class GatewayCore:
+    """Channel-neutral routing and approval logic.
+
+    runner(principal, chat_id, text, approval_callback) -> dict
+    with summary, session_id, status, denied_actions. send_fn(
+    channel, chat_id, text) delivers a reply. The core never talks
+    to a network itself.
+    """
+
+    def __init__(self, store: GatewayStore, runner, send_fn,
+                 approval_timeout: float = APPROVAL_TIMEOUT_SECONDS,
+                 channel_tools: dict | None = None):
+        self.store = store
+        self.runner = runner
+        self.send_fn = send_fn
+        self.approval_timeout = float(approval_timeout)
+        # Per-channel tool restrictions, intersected with the
+        # principal's own list. Example: {"telegram": ["read"]}.
+        self.channel_tools = channel_tools or {}
+        self._pending: dict[tuple, PendingApproval] = {}
+        self._lock = threading.Lock()
+
+    def effective_tools(self, principal: Principal):
+        lists = []
+        if principal.allowed_tools:
+            lists.append(set(principal.allowed_tools))
+        channel_list = self.channel_tools.get(principal.channel)
+        if channel_list:
+            lists.append(set(channel_list))
+        if not lists:
+            return None
+        effective = lists[0]
+        for other in lists[1:]:
+            effective &= other
+        return sorted(effective)
+
+    def handle_message(self, message: InboundMessage) -> dict:
+        text = (message.text or "").strip()
+        # Pairing is the one thing a non-allowlisted user may do,
+        # and only with a fresh operator-created code.
+        if text.lower().startswith("pair "):
+            code = text[5:].strip()
+            principal, error = self.store.redeem_pairing_code(
+                message.channel, code, message.platform_user_id,
+                label=message.platform_username)
+            if principal is None:
+                reply = "Pairing refused: %s." % error
+                self._send(message, reply)
+                return {"status": "pairing_refused", "reply": reply,
+                        "profile": ""}
+            reply = ("Paired. You are allowlisted for profile %s "
+                     "with permission mode %s. Send a task."
+                     % (principal.profile, principal.permission_mode))
+            self._send(message, reply)
+            return {"status": "paired", "reply": reply,
+                    "profile": principal.profile}
+
+        principal = self.store.find_principal(
+            message.channel, message.platform_user_id)
+        if principal is None:
+            reply = ("Not allowlisted. Ask the operator to run "
+                     "`styx gateway %s pair` and send the code as: "
+                     "pair <code>" % message.channel)
+            self._send(message, reply)
+            return {"status": "refused_not_allowlisted",
+                    "reply": reply, "profile": ""}
+
+        # Approval replies are consumed by the pending approval,
+        # never treated as a new task.
+        approval_reply = self._match_approval_reply(message, text)
+        if approval_reply is not None:
+            return approval_reply
+
+        def approval_callback(key, cwd, risk, reasons):
+            return self._request_approval(
+                principal, message, key, cwd, risk, reasons)
+
+        result = self.runner(
+            principal, str(message.chat_id), text,
+            approval_callback, self.effective_tools(principal)) or {}
+        session_id = str(result.get("session_id", "") or "")
+        if session_id:
+            self.store.bind_chat_session(
+                message.channel, str(message.chat_id), session_id,
+                principal.profile)
+        summary = str(result.get("summary", "") or "").strip()
+        denied = list(result.get("denied_actions") or [])
+        reply_lines = []
+        if summary:
+            reply_lines.append(summary)
+        if denied:
+            reply_lines.append(
+                "Denied (%d): %s" % (len(denied),
+                                     "; ".join(denied)))
+        reply = redact_text("\n".join(reply_lines)
+                            or "(no summary)")
+        self._send(message, reply)
+        return {"status": str(result.get("status", "finished")),
+                "reply": reply, "profile": principal.profile,
+                "session_id": session_id,
+                "denied_actions": denied}
+
+    def _send(self, message: InboundMessage, text: str) -> None:
+        self.send_fn(message.channel, str(message.chat_id),
+                     redact_text(text))
+
+    def _match_approval_reply(self, message: InboundMessage,
+                              text: str):
+        parts = text.strip().lower().split()
+        if len(parts) != 2 or parts[0] not in (
+                "approve", "deny", "cancel"):
+            return None
+        key = (message.channel, str(message.chat_id), parts[1])
+        with self._lock:
+            pending = self._pending.get(key)
+        if pending is None:
+            reply = ("No pending approval with hash %s in this "
+                     "chat. Nothing was approved." % parts[1])
+            self._send(message, reply)
+            return {"status": "approval_unknown_hash",
+                    "reply": reply, "profile": ""}
+        pending.verdict = True if parts[0] == "approve" else \
+            ("cancel" if parts[0] == "cancel" else False)
+        pending.event.set()
+        reply = "Approval %s recorded for hash %s." % (
+            parts[0], parts[1])
+        self._send(message, reply)
+        return {"status": "approval_%s" % parts[0], "reply": reply,
+                "profile": pending.profile,
+                "approval_hash": parts[1]}
+
+    def _request_approval(self, principal, message, key, cwd, risk,
+                          reasons):
+        pending = PendingApproval(
+            message.channel, message.chat_id, key, cwd, risk,
+            reasons, principal.profile)
+        registry_key = (message.channel, str(message.chat_id),
+                        pending.hash)
+        with self._lock:
+            self._pending[registry_key] = pending
+        self.store.record_approval({
+            "event": "approval_requested",
+            "channel": message.channel,
+            "chat_id": str(message.chat_id),
+            "profile": principal.profile,
+            "hash": pending.hash,
+            "key": key, "risk": risk,
+        })
+        try:
+            self.send_fn(message.channel, str(message.chat_id),
+                         pending.prompt_text())
+            answered = pending.event.wait(self.approval_timeout)
+        finally:
+            with self._lock:
+                self._pending.pop(registry_key, None)
+        if not answered:
+            verdict = False
+            outcome = "timeout_denied"
+        elif pending.verdict == "cancel":
+            verdict = "cancel"
+            outcome = "cancel"
+        elif pending.verdict is True:
+            verdict = True
+            outcome = "approved"
+        else:
+            verdict = False
+            outcome = "denied"
+        self.store.record_approval({
+            "event": "approval_resolved",
+            "channel": message.channel,
+            "chat_id": str(message.chat_id),
+            "profile": principal.profile,
+            "hash": pending.hash,
+            "key": key, "outcome": outcome,
+        })
+        return verdict
+
+    def deliver(self, channel: str, chat_id: str, text: str) -> str:
+        self.send_fn(channel, str(chat_id), redact_text(text))
+        return "delivered to %s chat %s" % (channel, chat_id)
+
+
+# -- Telegram adapter ---------------------------------------------------------
+
+
+class TelegramError(RuntimeError):
+    pass
+
+
+class TelegramAdapter:
+    """Bot API over urllib. Token from the environment only."""
+
+    def __init__(self, token: str = "", api_base: str = "",
+                 timeout: float = 35.0):
+        self.token = token or os.environ.get(
+            "STYX_TELEGRAM_TOKEN", "")
+        self.api_base = (api_base or os.environ.get(
+            "STYX_TELEGRAM_API_BASE", "")
+            or DEFAULT_TELEGRAM_API_BASE).rstrip("/")
+        self.timeout = float(timeout)
+        self.offset = 0
+
+    @property
+    def configured(self) -> bool:
+        return bool(self.token)
+
+    def status(self) -> dict:
+        return {
+            "channel": "telegram",
+            "configured": self.configured,
+            "token_source": "STYX_TELEGRAM_TOKEN environment"
+                            if self.configured else "not set",
+            "api_base": self.api_base,
+        }
+
+    def _call(self, method: str, payload: dict) -> dict:
+        if not self.token:
+            raise TelegramError(
+                "STYX_TELEGRAM_TOKEN is not set; the Telegram "
+                "gateway cannot run. The token comes from the "
+                "environment only, never a config file.")
+        url = "%s/bot%s/%s" % (self.api_base, self.token, method)
+        request = urllib.request.Request(
+            url, data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST")
+        try:
+            with urllib.request.urlopen(
+                    request, timeout=self.timeout) as response:
+                body = response.read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as exc:
+            # Never echo the URL: it contains the token.
+            raise TelegramError(
+                "Telegram %s failed with HTTP %d"
+                % (method, exc.code))
+        except (urllib.error.URLError, OSError) as exc:
+            raise TelegramError(
+                "Telegram %s failed: %s"
+                % (method, redact_text(str(exc.reason
+                                              if hasattr(exc, "reason")
+                                              else exc))))
+        try:
+            data = json.loads(body)
+        except ValueError:
+            raise TelegramError(
+                "Telegram %s returned invalid JSON" % method)
+        if not data.get("ok"):
+            raise TelegramError(
+                "Telegram %s error: %s"
+                % (method, redact_text(
+                    str(data.get("description", "unknown")))))
+        return data.get("result") or {}
+
+    def send_message(self, chat_id: str, text: str) -> dict:
+        # Telegram caps messages at 4096 chars; split honestly.
+        chunks = [text[i:i + 4000]
+                  for i in range(0, max(len(text), 1), 4000)]
+        result = {}
+        for chunk in chunks:
+            result = self._call("sendMessage", {
+                "chat_id": chat_id, "text": redact_text(chunk)})
+        return result
+
+    def poll_once(self, core: GatewayCore,
+                  poll_timeout: int = 25,
+                  wait: bool = False) -> list[dict]:
+        """One getUpdates round; each message handled in a thread.
+
+        Approval replies must be handled while a task thread waits
+        for its approval, so messages never run on the poll thread
+        and the poll loop never joins task threads: joining would
+        deadlock the approval flow, because the reply arrives in a
+        later poll round. wait=True joins, for tests with no
+        pending approval.
+        """
+        updates = self._call("getUpdates", {
+            "offset": self.offset,
+            "timeout": int(poll_timeout),
+            "allowed_updates": ["message"],
+        })
+        if isinstance(updates, dict):
+            updates = updates.get("updates", [])
+        results = []
+        threads = []
+        for update in updates or []:
+            if not isinstance(update, dict):
+                continue
+            update_id = int(update.get("update_id", 0) or 0)
+            if update_id >= self.offset:
+                self.offset = update_id + 1
+            message = update.get("message") or {}
+            text = str(message.get("text", "") or "")
+            if not text:
+                continue
+            sender = message.get("from") or {}
+            chat = message.get("chat") or {}
+            inbound = InboundMessage(
+                channel="telegram",
+                platform_user_id=str(sender.get("id", "")),
+                chat_id=str(chat.get("id", "")),
+                text=text,
+                platform_username=str(sender.get("username", "")
+                                      or ""),
+                message_id=str(message.get("message_id", "")))
+            thread = threading.Thread(
+                target=lambda m=inbound: results.append(
+                    core.handle_message(m)),
+                daemon=True)
+            thread.start()
+            threads.append(thread)
+        if wait:
+            for thread in threads:
+                thread.join()
+        return results
+
+    def run(self, core: GatewayCore, max_rounds: int | None = None,
+            poll_timeout: int = 25) -> int:
+        if not self.configured:
+            raise TelegramError(
+                "STYX_TELEGRAM_TOKEN is not set; refusing to start "
+                "the Telegram gateway")
+        rounds = 0
+        while max_rounds is None or rounds < max_rounds:
+            self.poll_once(core, poll_timeout=poll_timeout)
+            rounds += 1
+        return rounds
+
+
+# -- WhatsApp seam --------------------------------------------------------------
+
+
+class WhatsAppAdapter:
+    """Honest seam, not a fake implementation.
+
+    There is no clean standard-library path to WhatsApp: the
+    official Cloud API needs Meta business platform credentials
+    plus a public HTTPS webhook endpoint, and unofficial
+    linked-device bridges need a full protocol stack. Styx defines
+    the seam so the core stays channel-neutral, validates webhook
+    payloads into core messages, and says plainly that sending and
+    receiving are not implemented. Nothing here sends a message.
+    """
+
+    STATUS = (
+        "not implemented: WhatsApp needs Meta business platform "
+        "credentials and a public webhook endpoint (official API) "
+        "or a linked-device protocol stack (unofficial). Neither "
+        "is a standard-library path, so Styx ships the adapter "
+        "seam and webhook payload validation only, and does not "
+        "fake sending or receiving.")
+
+    def status(self) -> dict:
+        return {"channel": "whatsapp", "configured": False,
+                "detail": self.STATUS}
+
+    def send_message(self, chat_id: str, text: str):
+        raise NotImplementedError(self.STATUS)
+
+    @staticmethod
+    def parse_webhook(payload: dict) -> list[InboundMessage]:
+        """Validate a Cloud API webhook payload into core messages.
+
+        Parsing only: wiring this to a public endpoint and to real
+        credentials is operator work outside the stdlib core.
+        """
+        messages = []
+        if not isinstance(payload, dict):
+            return messages
+        for entry in payload.get("entry", []) or []:
+            for change in (entry or {}).get("changes", []) or []:
+                value = (change or {}).get("value", {}) or {}
+                for item in value.get("messages", []) or []:
+                    text = ((item.get("text") or {}).get("body")
+                            or "")
+                    if not text:
+                        continue
+                    messages.append(InboundMessage(
+                        channel="whatsapp",
+                        platform_user_id=str(item.get("from", "")),
+                        chat_id=str(item.get("from", "")),
+                        text=str(text),
+                        message_id=str(item.get("id", ""))))
+        return messages

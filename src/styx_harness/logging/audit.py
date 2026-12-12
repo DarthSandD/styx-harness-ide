@@ -16,6 +16,8 @@ _PATTERNS = [
     re.compile(r"sk-[A-Za-z0-9_\-]{8,}"),
     re.compile(r"AKIA[0-9A-Z]{16}"),
     re.compile(r"ghp_[A-Za-z0-9]{20,}"),
+    # Telegram bot tokens: numeric bot id, colon, secret part.
+    re.compile(r"\b\d{6,}:[A-Za-z0-9_\-]{30,}\b"),
     re.compile(r"github_pat_[A-Za-z0-9_]{20,}"),
     re.compile(r"(?i)(bearer\s+)[^\s\"']+"),
     re.compile(r"(?i)(api[_-]?key\s*[:=]\s*)[^\s\"',;]+"),

@@ -229,7 +229,8 @@ class LearningStore:
     def __init__(self, data_dir, user_home=None, workspace=None,
                  trusted: bool = False, extra_skill_paths=None,
                  stale_days: int = DEFAULT_STALE_DAYS,
-                 archive_days: int = DEFAULT_ARCHIVE_DAYS):
+                 archive_days: int = DEFAULT_ARCHIVE_DAYS,
+                 styx_home=None):
         self.data_dir = os.path.abspath(os.path.expanduser(str(data_dir)))
         self.user_home = user_home
         self.workspace = (os.path.abspath(os.path.expanduser(str(workspace)))
@@ -245,10 +246,14 @@ class LearningStore:
                                            "skill_telemetry.json")
         self.reflections_path = os.path.join(self.data_dir,
                                              "reflections.jsonl")
-        self.user_skills_dir = os.path.join(_home(user_home), ".styx",
-                                            "skills")
+        self.styx_home = styx_home
+        from styx_harness.settings import styx_home_dir
+
+        self.user_skills_dir = os.path.join(
+            styx_home_dir(user_home, styx_home), "skills")
         self.archive_dir = os.path.join(self.user_skills_dir, ".archive")
-        self.memory = MemoryInbox(self.data_dir, user_home=user_home)
+        self.memory = MemoryInbox(self.data_dir, user_home=user_home,
+                                  styx_home=styx_home)
 
     # -- low level file helpers --------------------------------------
 
@@ -629,7 +634,8 @@ class LearningStore:
         workspace = self.workspace or self.data_dir
         library = SkillLibrary.discover(
             workspace, trusted=self.trusted, user_home=self.user_home,
-            extra_paths=self.extra_skill_paths)
+            extra_paths=self.extra_skill_paths,
+            styx_home=self.styx_home)
         return library.skills
 
     def _duplicate_check(self, name: str, description: str,
@@ -1037,6 +1043,22 @@ class LearningStore:
                         self.archive_dir, entry, "SKILL.md")):
                     names.append(entry)
         return names
+
+    def remove_reference(self, name: str, reference: str) -> dict:
+        """Drop a reference (for example a removed cron job) so
+        curator aging can see the skill again."""
+        data = self.telemetry()
+        record = data["skills"].setdefault(name, {
+            "loaded": 0, "invoked": 0, "success": 0, "failure": 0,
+            "pinned": False, "references": [], "state": "active",
+            "created_at": _now_iso(), "last_used_at": "",
+            "last_loaded_at": "", "archived_at": "",
+        })
+        record["references"] = [
+            item for item in record.get("references", [])
+            if item != reference]
+        self._save_telemetry(data)
+        return record
 
     def curator_run(self, now=None, actor: str = "curator",
                     dry_run: bool = False,

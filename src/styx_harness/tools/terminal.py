@@ -57,7 +57,8 @@ class CommandResult:
 
 class TerminalTool:
     def __init__(self, workspace: WorkspaceManager, timeout_seconds: float = 30.0,
-                 max_output_chars: int = 20000, sandbox=None):
+                 max_output_chars: int = 20000, sandbox=None,
+                 backend=None):
         self.workspace = workspace
         self.timeout_seconds = timeout_seconds
         self.max_output_chars = max_output_chars
@@ -65,6 +66,10 @@ class TerminalTool:
         # commands run through its argv wrapper and every result
         # carries the honest sandbox label.
         self.sandbox = sandbox
+        # Stage 5 terminal backend (local, docker, ssh). Policy
+        # gates run before this; the backend only decides where an
+        # approved command executes, and labels the result.
+        self.backend = backend
         self.current_dir = workspace.root
         self.history: list[CommandResult] = []
 
@@ -99,7 +104,21 @@ class TerminalTool:
         try:
             argv = ["sh", "-c", command]
             sandbox_label = ""
-            if self.sandbox is not None:
+            if self.backend is not None and \
+                    getattr(self.backend, "kind", "local") != "local":
+                available, reason = self.backend.availability()
+                if not available:
+                    result = CommandResult(
+                        command, self.current_dir, "",
+                        "terminal backend unavailable: %s" % reason,
+                        1, 0, False, approved, risk_level,
+                        sandbox=self.backend.label())
+                    self.history.append(result)
+                    return result
+                argv = self.backend.build_argv(
+                    command, self.current_dir)
+                sandbox_label = self.backend.label()
+            elif self.sandbox is not None:
                 argv = self.sandbox.wrap(command, self.current_dir)
                 sandbox_label = self.sandbox.describe()
             proc = subprocess.run(

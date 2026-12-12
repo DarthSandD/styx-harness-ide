@@ -93,7 +93,8 @@ def _home(user_home) -> str:
 
 
 def load_instruction_chain(workspace, trusted: bool, user_home=None,
-                           max_chain_chars: int = MAX_CHAIN_CHARS) -> InstructionChain:
+                           max_chain_chars: int = MAX_CHAIN_CHARS,
+                           styx_home=None) -> InstructionChain:
     """Load user, project, and local instruction files with caps.
 
     Project and local files require a trusted workspace. The chain
@@ -101,11 +102,13 @@ def load_instruction_chain(workspace, trusted: bool, user_home=None,
     files, so the most specific instructions survive.
     """
     workspace = os.path.abspath(os.path.expanduser(str(workspace)))
-    home = _home(user_home)
+    from styx_harness.settings import styx_home_dir
+
     chain = InstructionChain()
     candidates: list[tuple[str, str]] = []
 
-    user_path = os.path.join(home, ".styx", "STYX.md")
+    user_path = os.path.join(
+        styx_home_dir(user_home, styx_home), "STYX.md")
     if os.path.isfile(user_path):
         candidates.append(("user", user_path))
 
@@ -201,11 +204,15 @@ class MemoryInbox:
     would be exceeded, forcing visible consolidation.
     """
 
-    def __init__(self, data_dir, user_home=None):
+    def __init__(self, data_dir, user_home=None, styx_home=None):
         self.data_dir = os.path.abspath(os.path.expanduser(str(data_dir)))
         self.user_home = user_home
+        self.styx_home = styx_home
         self.inbox_path = os.path.join(self.data_dir, "memory_inbox.jsonl")
-        self.memory_dir = os.path.join(_home(user_home), ".styx", "memory")
+        from styx_harness.settings import styx_home_dir
+
+        self.memory_dir = os.path.join(
+            styx_home_dir(user_home, styx_home), "memory")
 
     # -- bounded memory files ----------------------------------------
 
@@ -343,7 +350,8 @@ class MemoryInbox:
         # Lazy import: learning imports this module.
         from styx_harness.learning import LearningStore
 
-        return LearningStore(self.data_dir, user_home=self.user_home)
+        return LearningStore(self.data_dir, user_home=self.user_home,
+                             styx_home=self.styx_home)
 
     def approve(self, proposal_id: str) -> dict:
         """Append a proposal to its bounded file. Human act only.
