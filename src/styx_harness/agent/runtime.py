@@ -50,6 +50,16 @@ approval callback with the child identity shown. The code tool
 runs a Python script whose tools.* calls come back over JSON-lines
 RPC through the same gates as direct tool calls.
 
+Stage 4 learning plane: memory_propose and skill_propose stage
+proposals in the unified learning inbox with provenance; they
+never write memory or skills directly and never grant authority.
+session_search is read-only FTS5 search over the event log,
+plan-safe. Skill invocation records curator telemetry and caps
+any frontmatter tool declaration by parent permissions. With
+reflection_mode=auto, a finished root session runs the hidden
+reflection profile (memory_propose and skill_propose only) into
+the inbox; manual and off never spend reflection tokens.
+
 Every step is appended to the event store when one is available, and
 the legacy session history is kept for the desktop and existing
 tests. Secrets are redacted in events, history, and tool results.
@@ -83,7 +93,8 @@ WEB_TOOLS = {"web_fetch", "web_search"}
 DELEGATION_TOOLS = {"delegate", "code"}
 KNOWN_TOOLS = FILE_TOOLS | {"bash"} | WEB_TOOLS | DELEGATION_TOOLS
 CONTEXT_TOOL_NAMES = {"skill", "tool_search", "mcp_call",
-                      "memory_propose"}
+                      "memory_propose", "skill_propose",
+                      "session_search"}
 # Cap on the summary a child may return into parent context.
 MAX_CHILD_SUMMARY_CHARS = 8000
 
@@ -188,6 +199,12 @@ class AgentRuntime:
         self._active_children: set = set()
         self._usage_lock = threading.Lock()
         self.tools_used: dict = {}
+        # Stage 4 learning state.
+        self._learning_store = None
+        self._recent_event_ids: list[str] = []
+        self._invoked_skills: list[str] = []
+        self.reflection_result = None
+        self._reflecting = False
         if system_extra:
             self.system_extra = system_extra
         elif self.depth == 0 and getattr(config, "delegation_enabled", True):
@@ -230,6 +247,23 @@ class AgentRuntime:
                     "--sandbox off if that is intended." % mode)
         return ""
 
+    def learning_store(self):
+        """Stage 4 unified inbox, skill manager, curator, ledger."""
+        if self._learning_store is None:
+            from styx_harness.learning import LearningStore
+
+            engine = self.context_engine
+            self._learning_store = LearningStore(
+                self.config.data_dir,
+                user_home=getattr(engine, "user_home", None),
+                workspace=self.workspace.root,
+                trusted=bool(getattr(engine, "trusted", False)),
+                stale_days=int(getattr(
+                    self.config, "curator_stale_days", 14) or 14),
+                archive_days=int(getattr(
+                    self.config, "curator_archive_days", 30) or 30))
+        return self._learning_store
+
     # -- event store and history ------------------------------------
 
     def _default_event_store(self):
@@ -252,6 +286,9 @@ class AgentRuntime:
         except Exception:
             return
         self._event_count += 1
+        if isinstance(event, dict) and event.get("event_id"):
+            self._recent_event_ids.append(str(event["event_id"]))
+            self._recent_event_ids = self._recent_event_ids[-50:]
         if isinstance(event, dict):
             self._event_last_hash = str(
                 event.get("hash") or event.get("event_hash") or self._event_last_hash)
@@ -813,7 +850,8 @@ class AgentRuntime:
         if name == "code":
             return self._execute_code(call)
         if self.context_engine is not None and name in (
-                "skill", "tool_search", "mcp_call", "memory_propose"):
+                "skill", "tool_search", "mcp_call", "memory_propose",
+                "skill_propose", "session_search"):
             return self._execute_context_tool(call)
         if name not in KNOWN_TOOLS:
             return self._blocked_result("unknown tool: %s" % name), "error"
@@ -1096,6 +1134,7 @@ class AgentRuntime:
             max_total_tokens=child_token_cap,
             max_cost_usd=child_cost_cap,
             max_session_seconds=child_time_cap,
+            reflection_mode="off",
         )
         if profile.model:
             child_config.model = profile.model
@@ -1533,14 +1572,16 @@ class AgentRuntime:
             ("ok" if result.get("ok") else "error")
 
     def _execute_context_tool(self, call: dict) -> tuple[dict, str]:
-        """Stage 2 tools: skill, tool_search, mcp_call, memory_propose.
+        """Context tools: skill, tool_search, mcp_call, proposals, search.
 
-        Skill and tool_search are read-only (progressive disclosure).
-        memory_propose only stages an inbox proposal; it cannot write
-        memory or grant authority, and plan/observe modes block it.
-        mcp_call is an external action: schema must be loaded first,
-        then exact human approval bound to server, tool, and args.
-        Hooks and permission rules apply to all four.
+        Skill, tool_search, and session_search are read-only
+        (progressive disclosure and FTS5 search); session_search is
+        plan-safe. memory_propose and skill_propose only stage
+        inbox proposals with provenance; they cannot write memory
+        or skills or grant authority, and plan/observe modes block
+        them. mcp_call is an external action: schema must be loaded
+        first, then exact human approval bound to server, tool, and
+        args. Hooks and permission rules apply to all of them.
         """
         name = call["name"]
         args = call["arguments"]
@@ -1556,7 +1597,8 @@ class AgentRuntime:
                           "error": redact_text(reason)})
             return self._blocked_result("hook denied: %s" % reason), "blocked"
         subject = str(args.get("name") or args.get("tool")
-                      or args.get("query") or args.get("kind") or "")
+                      or args.get("query") or args.get("kind")
+                      or args.get("session_id") or "")
         decision, rule = self._rule_decision(name, subject)
         if decision == "deny":
             return self._blocked_result(
@@ -1565,8 +1607,37 @@ class AgentRuntime:
         mode = self._permission_mode()
         try:
             if name == "skill":
-                body = engine.skills.invoke(str(args.get("name", "")))
-                return {"ok": True, "data": {"output": body},
+                skill_name = str(args.get("name", ""))
+                body = engine.skills.invoke(skill_name)
+                skill = engine.skills.skills.get(skill_name.strip())
+                declared = list(getattr(skill, "declared_tools", [])
+                                or [])
+                cap_note = ""
+                if declared:
+                    from styx_harness.learning import cap_skill_tools
+
+                    capped = cap_skill_tools(
+                        declared, self._available_tools())
+                    cap_note = (
+                        "\n[Skill %s declares tools %s; capped by "
+                        "parent permissions to %s%s. A skill grants "
+                        "no authority.]" % (
+                            skill_name, ", ".join(declared),
+                            ", ".join(capped["effective"]) or "none",
+                            ("; dropped: " + ", ".join(
+                                capped["dropped"]))
+                            if capped["dropped"] else ""))
+                    self._append_event("skill_tools_capped", {
+                        "skill": skill_name, **capped})
+                if skill_name not in self._invoked_skills:
+                    self._invoked_skills.append(skill_name)
+                try:
+                    self.learning_store().record_skill_event(
+                        skill_name, "invoked")
+                except Exception:
+                    pass
+                return {"ok": True,
+                        "data": {"output": body + cap_note},
                         "error": "", "metadata": {}}, "ok"
             if name == "tool_search":
                 matches = engine.mcp.search(str(args.get("query", "")))
@@ -1585,19 +1656,98 @@ class AgentRuntime:
                 if mode in ("observe", "plan"):
                     return self._blocked_result(
                         "%s mode: memory proposals are blocked" % mode), "blocked"
-                entry = engine.memory.propose(
+                evidence = [str(item) for item in
+                            (args.get("evidence_event_ids") or [])]
+                entry = self.learning_store().propose_memory(
                     str(args.get("kind", "")), str(args.get("text", "")),
-                    source="model", session_id=self.session.get("id", ""))
+                    rationale=str(args.get("rationale", "")),
+                    evidence_event_ids=evidence
+                    or list(self._recent_event_ids[-5:]),
+                    confidence=args.get("confidence"),
+                    author="model",
+                    source_session=self.session.get("id", ""))
                 self._append_event("memory_proposed", {
-                    "proposal_id": entry["id"], "kind": entry["kind"]})
+                    "proposal_id": entry["id"],
+                    "kind": entry["memory_kind"]})
                 self._record({"type": "memory_proposed",
                               "proposal_id": entry["id"],
-                              "kind": entry["kind"]})
+                              "kind": entry["memory_kind"]})
                 return {"ok": True, "data": {"output":
-                        "Proposal %s staged in the memory inbox. It "
-                        "takes effect only if a human approves it with "
-                        "`styx memory approve %s`."
+                        "Proposal %s staged in the learning inbox. "
+                        "It takes effect only if a human approves it "
+                        "with `styx inbox approve %s`."
                         % (entry["id"], entry["id"])},
+                        "error": "", "metadata": {}}, "ok"
+            if name == "skill_propose":
+                if mode in ("observe", "plan"):
+                    return self._blocked_result(
+                        "%s mode: skill proposals are blocked" % mode), "blocked"
+                evidence = [str(item) for item in
+                            (args.get("evidence_event_ids") or [])]
+                entry = self.learning_store().propose_skill(
+                    str(args.get("action", "")),
+                    str(args.get("name", "")),
+                    description=str(args.get("description", "")),
+                    body=str(args.get("body", "")),
+                    old_text=str(args.get("old_text", "")),
+                    new_text=str(args.get("new_text", "")),
+                    support_path=str(args.get("support_path", "")),
+                    support_content=str(
+                        args.get("support_content", "")),
+                    declared_tools=args.get("declared_tools"),
+                    rationale=str(args.get("rationale", "")),
+                    evidence_event_ids=evidence
+                    or list(self._recent_event_ids[-5:]),
+                    confidence=args.get("confidence"),
+                    author="model",
+                    source_session=self.session.get("id", ""))
+                self._append_event("skill_proposed", {
+                    "proposal_id": entry["id"],
+                    "skill": entry["skill_name"],
+                    "action": entry["action"]})
+                self._record({"type": "skill_proposed",
+                              "proposal_id": entry["id"],
+                              "skill": entry["skill_name"],
+                              "action": entry["action"]})
+                return {"ok": True, "data": {"output":
+                        "Skill proposal %s (%s %s) staged in the "
+                        "learning inbox. It takes effect only if a "
+                        "human approves it with `styx inbox approve "
+                        "%s`; it grants no authority."
+                        % (entry["id"], entry["action"],
+                           entry["skill_name"], entry["id"])},
+                        "error": "", "metadata": {}}, "ok"
+            if name == "session_search":
+                from styx_harness.session_search import (
+                    SessionSearch, render_search_result)
+
+                search = SessionSearch(self.event_log_path)
+                try:
+                    search_mode = str(args.get("mode") or "discovery")
+                    limit = int(args.get("limit") or 20)
+                    if search_mode == "discovery":
+                        result = search.discovery(
+                            str(args.get("query", "")), limit=limit,
+                            session_id=str(args.get("session_id", "")))
+                    elif search_mode == "scroll":
+                        result = search.scroll(
+                            str(args.get("session_id", "")),
+                            around_seq=int(args.get("around_seq") or 0))
+                    elif search_mode == "read":
+                        result = search.read(
+                            str(args.get("session_id", "")),
+                            limit=limit)
+                    elif search_mode == "browse":
+                        result = search.browse(limit=limit)
+                    else:
+                        raise ValueError(
+                            "session_search mode must be discovery, "
+                            "scroll, read, or browse")
+                finally:
+                    search.close()
+                return {"ok": True, "data": {
+                        "output": render_search_result(result),
+                        "engine": result.get("engine", "")},
                         "error": "", "metadata": {}}, "ok"
             # mcp_call
             if mode in ("observe", "plan"):
@@ -1977,6 +2127,16 @@ class AgentRuntime:
             # the first user message, so no duplicate user_message here.
             self._record({"type": "session_started", "task": task})
             self._run_hooks("SessionStart", {"task": task})
+            # Curator telemetry: skills in this session index count
+            # as loaded. Root sessions only, so children do not
+            # inflate usage.
+            if self.depth == 0 and self.context_engine is not None:
+                try:
+                    store = self.learning_store()
+                    for skill_name in self.context_engine.skills.names():
+                        store.record_skill_event(skill_name, "loaded")
+                except Exception:
+                    pass
             if self.checkpoints is not None:
                 self._snapshot_checkpoint("session start")
         prompt_hook = self._run_hooks("UserPromptSubmit", {"prompt": task})
@@ -2159,6 +2319,72 @@ class AgentRuntime:
             "tool_calls": self.state.tool_calls,
             "iterations": self.state.iterations,
         })
+        # Curator telemetry outcome for skills invoked this session.
+        if self._invoked_skills:
+            try:
+                store = self.learning_store()
+                outcome = "success" if status == "finished" else "failure"
+                for skill_name in self._invoked_skills:
+                    store.record_skill_event(skill_name, outcome)
+            except Exception:
+                pass
+            self._invoked_skills = []
+        # Stage 4 auto reflection: finished root sessions only,
+        # proposals into the inbox, never direct writes.
+        if (status == "finished" and self.depth == 0
+                and not self._reflecting
+                and str(getattr(self.config, "reflection_mode",
+                                "manual") or "manual").lower() == "auto"
+                and self.state.tool_calls >= int(getattr(
+                    self.config, "reflection_min_tool_calls", 3) or 0)):
+            self._reflecting = True
+            try:
+                from styx_harness.learning import run_reflection
+
+                provider = self.provider
+                model_note = ""
+                reflection_model = str(getattr(
+                    self.config, "reflection_model", "") or "")
+                if reflection_model and self.provider_factory is not None:
+                    from dataclasses import replace as _replace
+
+                    try:
+                        made = self.provider_factory(
+                            _replace(self.config,
+                                     model=reflection_model), None)
+                    except Exception as exc:
+                        made = None
+                        model_note = ("reflection model %s unavailable "
+                                      "(%s); used session provider"
+                                      % (reflection_model,
+                                         redact_text(str(exc))))
+                    if made is not None:
+                        provider = made
+                self.reflection_result = run_reflection(
+                    self.learning_store(), self.event_store,
+                    self.session["id"], provider, mode="auto")
+                if model_note:
+                    self.reflection_result["model_note"] = model_note
+                self._append_event("reflection_finished", {
+                    "proposals": [item["id"] for item in
+                                  self.reflection_result["proposals"]],
+                    "rejected": len(
+                        self.reflection_result["rejected"]),
+                    "cost_usd": self.reflection_result["cost_usd"],
+                    "cost_known": self.reflection_result["cost_known"],
+                })
+                self._record({
+                    "type": "reflection_finished",
+                    "proposals": [item["id"] for item in
+                                  self.reflection_result["proposals"]]})
+            except Exception as exc:
+                self.reflection_result = {
+                    "error": redact_text(str(exc)), "proposals": [],
+                    "rejected": []}
+                self._record({"type": "reflection_error",
+                              "error": redact_text(str(exc))})
+            finally:
+                self._reflecting = False
         event_count, last_hash = self._event_stats()
         self.session["status"] = status
         self.session["summary"] = summary
@@ -2214,6 +2440,7 @@ class AgentRuntime:
             "depth": self.depth,
             "tools_used": dict(self.tools_used),
             "parent_session_id": self.parent_session_id,
+            "reflection": self.reflection_result,
             "context": (self.context_engine.report(
                 messages, self._tool_schemas())
                 if self.context_engine is not None else None),

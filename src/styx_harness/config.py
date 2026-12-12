@@ -132,6 +132,16 @@ class StyxConfig:
     max_delegation_depth: int = 2
     max_parallel_children: int = 4
     code_tool_enabled: bool = True
+    # Stage 4 learning plane. Reflection proposes memory and skill
+    # updates into the approval inbox on session completion:
+    # off, manual (styx reflect or REPL /reflect), or auto.
+    # Manual is the default: reflection costs tokens and learned
+    # writes always need human approval either way.
+    reflection_mode: str = "manual"
+    reflection_model: str = ""
+    reflection_min_tool_calls: int = 3
+    curator_stale_days: int = 14
+    curator_archive_days: int = 30
 
     @classmethod
     def from_env(cls) -> "StyxConfig":
@@ -204,6 +214,18 @@ class StyxConfig:
                 "STYX_MAX_PARALLEL_CHILDREN", defaults.max_parallel_children),
             code_tool_enabled=_env_bool(
                 "STYX_CODE_TOOL_ENABLED", defaults.code_tool_enabled),
+            reflection_mode=os.environ.get(
+                "STYX_REFLECTION_MODE", defaults.reflection_mode),
+            reflection_model=os.environ.get(
+                "STYX_REFLECTION_MODEL", defaults.reflection_model),
+            reflection_min_tool_calls=_env_int(
+                "STYX_REFLECTION_MIN_TOOL_CALLS",
+                defaults.reflection_min_tool_calls),
+            curator_stale_days=_env_int(
+                "STYX_CURATOR_STALE_DAYS", defaults.curator_stale_days),
+            curator_archive_days=_env_int(
+                "STYX_CURATOR_ARCHIVE_DAYS",
+                defaults.curator_archive_days),
         )
 
     def effective_model(self) -> str:
@@ -340,7 +362,8 @@ def apply_config_dict(config: StyxConfig, data: dict) -> StyxConfig:
     _apply_mapping(config, data)
     # Nested sections in the example file, for example
     # limits: {max_iterations: 10} or budgets: {max_cost_usd: 1.0}.
-    for section in ("limits", "budgets", "cost", "pricing"):
+    for section in ("limits", "budgets", "cost", "pricing",
+                    "learning", "reflection", "curator"):
         nested = data.get(section)
         if isinstance(nested, dict):
             _apply_mapping(config, nested)

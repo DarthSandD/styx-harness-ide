@@ -19,6 +19,18 @@ Usage:
   styx memory approve <id> | reject <id>
   styx repomap --workspace ./workspace --budget 1024
   styx skills list | show <name>
+  styx skills propose --action create --name my-skill \
+      --description "..." --body-file skill-body.md
+  styx skills inbox | approve <id> | reject <id> | rollback <hash>
+  styx skills pin <name> | unpin <name> | restore <name>
+  styx inbox list | show <id> | approve <id> | reject <id>
+  styx search <query> [--mode discovery|scroll|read|browse]
+  styx learn <file|url|session-id> [--name slug]
+  styx reflect --session <id>
+  styx journey
+  styx curator run [--consolidate] [--dry-run] | status
+  styx trajectory export <session|all> --out traj.jsonl
+  styx memory rollback <ledger-hash>
   styx context --workspace ./workspace
   styx agents list | show <name>
   styx background start --task "..." --workspace ./workspace
@@ -54,6 +66,18 @@ them; private addresses are SSRF-blocked unless --web-allow-private
 is given for local development. Search uses STYX_SEARCH_API_URL
 plus STYX_SEARCH_API_KEY when set, else a keyless HTML endpoint
 that fails honestly when blocked.
+
+Learning plane (Stage 4): memory and skill proposals stage in one
+unified inbox (`styx inbox`) with provenance and take effect only
+on human approval; learning never grants authority. Reflection
+(--reflection-mode off|manual|auto, default manual) proposes into
+the inbox after a session; `styx search` is FTS5 keyword search
+over past sessions with no LLM calls; the curator ages unused
+skills (stale, then archived, never deleted) with an append-only
+ledger and rollback by hash; `styx learn` distils a file, URL
+(through the web_fetch approval gate), or session into a skill
+proposal; `styx journey` audits it all; `styx trajectory export`
+writes redacted JSONL for evaluation.
 
 The default provider route is the local Styx Router at
 http://127.0.0.1:20127/v1, using native tool calling. Native
@@ -283,6 +307,11 @@ _ENV_FIELDS = {
     "STYX_MAX_DELEGATION_DEPTH": "max_delegation_depth",
     "STYX_MAX_PARALLEL_CHILDREN": "max_parallel_children",
     "STYX_CODE_TOOL_ENABLED": "code_tool_enabled",
+    "STYX_REFLECTION_MODE": "reflection_mode",
+    "STYX_REFLECTION_MODEL": "reflection_model",
+    "STYX_REFLECTION_MIN_TOOL_CALLS": "reflection_min_tool_calls",
+    "STYX_CURATOR_STALE_DAYS": "curator_stale_days",
+    "STYX_CURATOR_ARCHIVE_DAYS": "curator_archive_days",
 }
 
 
@@ -366,6 +395,8 @@ def load_config(args) -> StyxConfig:
         config.delegation_enabled = False
     if getattr(args, "no_code_tool", False):
         config.code_tool_enabled = False
+    if getattr(args, "reflection_mode", ""):
+        config.reflection_mode = args.reflection_mode
     return config
 
 
@@ -465,6 +496,7 @@ def cmd_run(args) -> int:
                             if output_schema is not None else None,
             "schema_errors": schema_errors,
             "schema_repairs": repairs,
+            "reflection": result.get("reflection"),
         }
         print(json.dumps(envelope, indent=2, sort_keys=True))
     else:
@@ -479,6 +511,19 @@ def cmd_run(args) -> int:
             print("Cost: unknown")
         print("Session: %s" % result["session_id"])
         print("Event log: %s" % result.get("event_log_path", ""))
+        reflection = result.get("reflection")
+        if reflection:
+            if reflection.get("error"):
+                print("Reflection failed: %s" % reflection["error"])
+            elif reflection.get("proposals"):
+                print("Reflection staged %d proposal(s) in the "
+                      "learning inbox: %s"
+                      % (len(reflection["proposals"]),
+                         ", ".join(item["id"] for item in
+                                   reflection["proposals"])))
+                print("Review with: styx inbox list")
+            else:
+                print("Reflection proposed nothing durable.")
         if output_schema is not None:
             if schema_errors:
                 print("Output schema: invalid after %d repair "
@@ -572,7 +617,8 @@ def cmd_memory(args) -> int:
     config = load_config(args)
     # Stage 2 bounded auto-memory with staged inbox approval. The
     # model can only propose; approve/reject here are the human acts.
-    if args.action in ("inbox", "propose", "approve", "reject", "show"):
+    if args.action in ("inbox", "propose", "approve", "reject", "show",
+                       "rollback", "consolidate"):
         from styx_harness.instructions import MEMORY_CAPS, MemoryInbox
 
         inbox = MemoryInbox(config.data_dir)
@@ -604,11 +650,41 @@ def cmd_memory(args) -> int:
             print("Staged proposal %s; approve with: "
                   "styx memory approve %s" % (entry["id"], entry["id"]))
             return 0
+        if args.action == "rollback":
+            if not args.entry_id:
+                print("memory rollback needs a ledger hash",
+                      file=sys.stderr)
+                return 2
+            try:
+                result = _learning_store(config).rollback(
+                    args.entry_id, target_kind="memory")
+            except ValueError as exc:
+                print("Styx: %s" % exc, file=sys.stderr)
+                return 1
+            print("Rolled back %s to sha256 %s (ledger %s)"
+                  % (result["target"],
+                     result["restored_sha256"][:12],
+                     result["ledger_id"][:12]))
+            return 0
+        if args.action == "consolidate":
+            kind = args.kind if args.kind in MEMORY_CAPS else "memory"
+            try:
+                entry = _learning_store(config).propose_consolidation(
+                    kind, author="cli")
+            except ValueError as exc:
+                print("Styx: %s" % exc, file=sys.stderr)
+                return 1
+            print("Staged consolidation proposal %s for %s memory; "
+                  "review with: styx inbox show %s"
+                  % (entry["id"], kind, entry["id"]))
+            return 0
         try:
             if args.action == "approve":
                 entry = inbox.approve(args.entry_id)
                 print("Approved %s into %s memory"
                       % (entry["id"], entry["kind"]))
+                if entry.get("ledger_id"):
+                    print("Ledger: %s" % entry["ledger_id"])
             else:
                 entry = inbox.reject(args.entry_id)
                 print("Rejected %s" % entry["id"])
@@ -683,6 +759,12 @@ def _add_global_args(target, suppress: bool) -> None:
                         default=argparse.SUPPRESS if suppress else False)
     target.add_argument("--no-code-tool", action="store_true",
                         default=argparse.SUPPRESS if suppress else False)
+    target.add_argument("--reflection-mode",
+                        choices=["off", "manual", "auto"],
+                        default=argparse.SUPPRESS if suppress else "",
+                        help="reflection into the learning inbox: "
+                             "off, manual (default), or auto on "
+                             "session completion")
 
 
 
@@ -787,22 +869,140 @@ def cmd_repomap(args) -> int:
     return 0
 
 
+def _learning_store(config):
+    from styx_harness.learning import LearningStore
+
+    loaded = getattr(config, "loaded_settings", None)
+    return LearningStore(
+        config.data_dir,
+        workspace=os.path.abspath(config.workspace),
+        trusted=bool(loaded.trusted) if loaded is not None else False,
+        stale_days=int(getattr(config, "curator_stale_days", 14) or 14),
+        archive_days=int(getattr(config, "curator_archive_days", 30)
+                         or 30))
+
+
 def cmd_skills(args) -> int:
     config = load_config(args)
+    store = _learning_store(config)
+    action = args.action
+    if action in ("propose", "inbox", "approve", "reject", "rollback",
+                  "pin", "unpin", "restore"):
+        from styx_harness.learning import render_inbox, render_proposal
+
+        try:
+            if action == "propose":
+                body = getattr(args, "body", "") or ""
+                if getattr(args, "body_file", ""):
+                    with open(args.body_file, "r",
+                              encoding="utf-8") as handle:
+                        body = handle.read()
+                support_content = getattr(args, "support_content", "") or ""
+                if getattr(args, "support_file", ""):
+                    with open(args.support_file, "r",
+                              encoding="utf-8") as handle:
+                        support_content = handle.read()
+                entry = store.propose_skill(
+                    getattr(args, "skill_action", "") or "create",
+                    args.name,
+                    description=getattr(args, "description", "") or "",
+                    body=body,
+                    old_text=getattr(args, "old_text", "") or "",
+                    new_text=getattr(args, "new_text", "") or "",
+                    support_path=getattr(args, "support_path", "") or "",
+                    support_content=support_content,
+                    rationale=getattr(args, "rationale", "") or "",
+                    confidence=getattr(args, "confidence", None),
+                    author="cli")
+                print("Staged skill proposal %s (%s %s); review with: "
+                      "styx inbox show %s"
+                      % (entry["id"], entry["action"],
+                         entry["skill_name"], entry["id"]))
+                return 0
+            if action == "inbox":
+                pending = [entry for entry in store.pending()
+                           if entry.get("kind") in ("skill",
+                                                    "consolidation")]
+                print(render_inbox(pending))
+                return 0
+            if action in ("approve", "reject"):
+                if not args.name:
+                    print("skills %s needs a proposal id" % action,
+                          file=sys.stderr)
+                    return 2
+                entry = (store.approve(args.name)
+                         if action == "approve"
+                         else store.reject(args.name))
+                print("%s %s (%s %s)"
+                      % ("Approved" if action == "approve"
+                         else "Rejected", entry["id"],
+                         entry.get("action", ""),
+                         entry.get("skill_name", "")))
+                if entry.get("applied_path"):
+                    print("Applied to: %s" % entry["applied_path"])
+                if entry.get("ledger_id"):
+                    print("Ledger: %s" % entry["ledger_id"])
+                return 0
+            if action == "rollback":
+                if not args.name:
+                    print("skills rollback needs a ledger hash",
+                          file=sys.stderr)
+                    return 2
+                result = store.rollback(args.name, target_kind="skill")
+                print("Rolled back skill %s to sha256 %s (ledger %s)"
+                      % (result["target"],
+                         result["restored_sha256"][:12],
+                         result["ledger_id"][:12]))
+                return 0
+            if action in ("pin", "unpin"):
+                if not args.name:
+                    print("skills %s needs a skill name" % action,
+                          file=sys.stderr)
+                    return 2
+                store.set_pinned(args.name, action == "pin")
+                print("Skill %s %s; the curator will %s it."
+                      % (args.name,
+                         "pinned" if action == "pin" else "unpinned",
+                         "skip" if action == "pin" else "age"))
+                return 0
+            if action == "restore":
+                if not args.name:
+                    print("skills restore needs a skill name",
+                          file=sys.stderr)
+                    return 2
+                result = store.restore_skill(args.name)
+                print("Restored skill %s to %s"
+                      % (result["name"], result["path"]))
+                return 0
+        except (ValueError, OSError) as exc:
+            print("Styx: %s" % exc, file=sys.stderr)
+            return 1
     engine = _build_context_engine(config)
     try:
         for warning in engine.warnings:
             print("Warning: %s" % warning, file=sys.stderr)
-        if args.action == "list":
-            if not engine.skills.skills:
+        if action == "list":
+            telemetry = store.telemetry()["skills"]
+            if not engine.skills.skills and not store.archived_skill_names():
                 print("no skills discovered")
                 return 0
             for name in engine.skills.names():
                 skill = engine.skills.skills[name]
-                print("%s  [%s] %s" % (name, skill.source,
-                                       skill.description[:120]))
+                record = telemetry.get(name, {})
+                state = record.get("state", "active")
+                pinned = " pinned" if record.get("pinned") else ""
+                print("%s  [%s] %s (state %s%s, invoked %d, "
+                      "success %d, failure %d)"
+                      % (name, skill.source,
+                         skill.description[:100], state, pinned,
+                         int(record.get("invoked", 0)),
+                         int(record.get("success", 0)),
+                         int(record.get("failure", 0))))
+            for name in store.archived_skill_names():
+                print("%s  [archived] restorable with: "
+                      "styx skills restore %s" % (name, name))
             return 0
-        if args.action == "show":
+        if action == "show":
             try:
                 print(engine.skills.invoke(args.name))
             except ValueError as exc:
@@ -813,6 +1013,269 @@ def cmd_skills(args) -> int:
         return 2
     finally:
         engine.close()
+
+
+def cmd_inbox(args) -> int:
+    config = load_config(args)
+    store = _learning_store(config)
+    from styx_harness.learning import render_inbox, render_proposal
+
+    try:
+        if args.action == "list":
+            print(render_inbox(store.pending()))
+            return 0
+        if not args.proposal_id:
+            print("inbox %s needs a proposal id" % args.action,
+                  file=sys.stderr)
+            return 2
+        if args.action == "show":
+            print(render_proposal(store.show_proposal(args.proposal_id)))
+            return 0
+        if args.action == "approve":
+            entry = store.approve(args.proposal_id)
+            print("Approved %s (%s %s)"
+                  % (entry["id"], entry.get("kind", ""),
+                     entry.get("action", "")))
+            if entry.get("applied_path"):
+                print("Applied to: %s" % entry["applied_path"])
+            if entry.get("ledger_id"):
+                print("Ledger: %s" % entry["ledger_id"])
+            return 0
+        if args.action == "reject":
+            entry = store.reject(args.proposal_id)
+            print("Rejected %s; no skill or memory file was touched."
+                  % entry["id"])
+            return 0
+    except ValueError as exc:
+        print("Styx: %s" % exc, file=sys.stderr)
+        return 1
+    print("unknown inbox action", file=sys.stderr)
+    return 2
+
+
+def cmd_search(args) -> int:
+    config = load_config(args)
+    from styx_harness.session_search import (
+        SessionSearch, render_search_result)
+
+    search = SessionSearch(
+        os.path.join(config.data_dir, "events.sqlite3"))
+    try:
+        mode = getattr(args, "mode", "discovery") or "discovery"
+        if mode == "discovery":
+            if not args.query:
+                print("search needs a query", file=sys.stderr)
+                return 2
+            result = search.discovery(
+                args.query, limit=args.limit,
+                session_id=getattr(args, "session", "") or "")
+        elif mode == "scroll":
+            result = search.scroll(
+                args.session, around_seq=args.around or 0,
+                around_event_id=getattr(args, "event", "") or "")
+        elif mode == "read":
+            result = search.read(args.session, limit=args.limit)
+        elif mode == "browse":
+            result = search.browse(limit=args.limit)
+        else:
+            print("unknown search mode", file=sys.stderr)
+            return 2
+    except ValueError as exc:
+        print("Styx: %s" % exc, file=sys.stderr)
+        return 1
+    finally:
+        search.close()
+    if getattr(args, "json", False):
+        print(json.dumps(result, indent=2, sort_keys=True, default=str))
+    else:
+        print(render_search_result(result))
+    return 0
+
+
+def cmd_journey(args) -> int:
+    config = load_config(args)
+    from styx_harness.learning import render_journey
+
+    store = _learning_store(config)
+    print(render_journey(store.journey(limit=args.limit)))
+    return 0
+
+
+def _learn_fetch_fn(config, approved: bool):
+    """URL learning through the web_fetch gate: exact approval first."""
+    def fetch(url: str) -> str:
+        from styx_harness.tools.web import (
+            WebFetchTool, web_options_from_config)
+
+        options = web_options_from_config(config)
+        if config.sandbox != "off" and not config.allow_network:
+            options.network_blocked_reason = (
+                "network is blocked by the sandbox dial (sandbox %s, "
+                "network off)" % config.sandbox)
+        if not approved:
+            verdict = cli_approval_callback(
+                "web_fetch %s" % url, os.path.abspath(config.workspace),
+                "medium", ["learn from URL: %s" % url])
+            if verdict is not True:
+                raise ValueError(
+                    "web_fetch not approved; nothing was fetched")
+        tool = WebFetchTool(options)
+        result = tool.execute({"url": url})
+        if not result.ok:
+            raise ValueError("web_fetch failed: %s" % result.error)
+        title = str(result.data.get("title") or "")
+        content = str(result.data.get("content") or "")
+        return ("# %s\n\n%s" % (title, content)) if title else content
+    return fetch
+
+
+def cmd_learn(args) -> int:
+    config = load_config(args)
+    from styx_harness.events.store import EventStore
+    from styx_harness.learning import learn_from_source
+
+    store = _learning_store(config)
+    event_store = EventStore(
+        os.path.join(config.data_dir, "events.sqlite3"))
+    try:
+        entry = learn_from_source(
+            store, args.source, name=getattr(args, "name", "") or "",
+            event_store=event_store,
+            fetch_fn=_learn_fetch_fn(
+                config, approved=bool(getattr(args, "yes", False))),
+            author="cli")
+    except (ValueError, OSError) as exc:
+        print("Styx: %s" % exc, file=sys.stderr)
+        return 1
+    finally:
+        event_store.close()
+    print("Staged skill proposal %s (create %s) from %s; review "
+          "with: styx inbox show %s"
+          % (entry["id"], entry["skill_name"], args.source,
+             entry["id"]))
+    return 0
+
+
+def cmd_reflect(args) -> int:
+    config = load_config(args)
+    from styx_harness.events.store import EventStore
+    from styx_harness.learning import run_reflection
+
+    mock_script = None
+    if getattr(args, "mock_script", ""):
+        with open(args.mock_script, "r", encoding="utf-8") as handle:
+            mock_script = json.load(handle)
+    if getattr(args, "reflection_model", ""):
+        config.model = args.reflection_model
+    try:
+        provider = build_provider(config, mock_script)
+    except ValueError as exc:
+        print("Styx: %s" % exc, file=sys.stderr)
+        return 2
+    store = _learning_store(config)
+    event_store = EventStore(
+        os.path.join(config.data_dir, "events.sqlite3"))
+    try:
+        record = run_reflection(store, event_store, args.session,
+                                provider, mode="manual")
+    except ValueError as exc:
+        print("Styx: %s" % exc, file=sys.stderr)
+        return 1
+    finally:
+        event_store.close()
+    print("Reflection on session %s: %d proposal(s) staged, %d "
+          "rejected, usage %s, cost %s"
+          % (args.session, len(record["proposals"]),
+             len(record["rejected"]), record["usage"],
+             ("USD %.6f" % record["cost_usd"])
+             if record["cost_known"] else "unknown"))
+    for item in record["proposals"]:
+        print("  proposal %s (%s %s -> %s)"
+              % (item["id"], item["kind"], item["action"],
+                 item["target"]))
+    for item in record["rejected"]:
+        print("  rejected %s: %s" % (item["tool"], item["error"]))
+    if record["proposals"]:
+        print("Review with: styx inbox list")
+    return 0
+
+
+def cmd_curator(args) -> int:
+    config = load_config(args)
+    store = _learning_store(config)
+    if args.action == "status":
+        telemetry = store.telemetry()["skills"]
+        if not telemetry and not store.user_skill_names():
+            print("no user skills tracked yet")
+            return 0
+        for name in sorted(set(store.user_skill_names())
+                           | set(telemetry)):
+            record = telemetry.get(name, {})
+            print("%s  state=%s pinned=%s references=%s loaded=%d "
+                  "invoked=%d success=%d failure=%d last_used=%s"
+                  % (name, record.get("state", "active"),
+                     bool(record.get("pinned")),
+                     ",".join(record.get("references") or []) or "-",
+                     int(record.get("loaded", 0)),
+                     int(record.get("invoked", 0)),
+                     int(record.get("success", 0)),
+                     int(record.get("failure", 0)),
+                     record.get("last_used_at") or "-"))
+        for name in store.archived_skill_names():
+            print("%s  state=archived (restorable: styx skills "
+                  "restore %s)" % (name, name))
+        print("Ledger entries: %d (%s)"
+              % (len(store.ledger_entries()), store.ledger_path))
+        return 0
+    if args.action == "run":
+        report = store.curator_run(
+            dry_run=bool(getattr(args, "dry_run", False)),
+            consolidate=bool(getattr(args, "consolidate", False)))
+        prefix = "Dry run: " if report["dry_run"] else ""
+        for label in ("stale", "archived", "skipped", "active"):
+            for item in report[label]:
+                detail = item.get("reason") or (
+                    "unused %.1f days" % item.get("age_days", 0))
+                print("%s%s: %s (%s)" % (prefix, label, item["name"],
+                                         detail))
+        for item in report["consolidation_proposals"]:
+            print("consolidation proposal %s: merge %s into %s "
+                  "(similarity %.2f); approve with: styx inbox "
+                  "approve %s"
+                  % (item["id"], ", ".join(item["sources"]),
+                     item["target"], item["similarity"], item["id"]))
+        if not any(report[label] for label in
+                   ("stale", "archived", "skipped", "active")):
+            print("no user skills to age")
+        return 0
+    print("unknown curator action", file=sys.stderr)
+    return 2
+
+
+def cmd_trajectory(args) -> int:
+    config = load_config(args)
+    if args.action != "export":
+        print("unknown trajectory action", file=sys.stderr)
+        return 2
+    if not args.out:
+        print("trajectory export needs --out <file>", file=sys.stderr)
+        return 2
+    from styx_harness.events.store import EventStore
+    from styx_harness.learning import export_trajectory
+
+    event_store = EventStore(
+        os.path.join(config.data_dir, "events.sqlite3"))
+    try:
+        result = export_trajectory(event_store, args.session, args.out)
+    except (ValueError, OSError) as exc:
+        print("Styx: %s" % exc, file=sys.stderr)
+        return 1
+    finally:
+        event_store.close()
+    print("Exported %d session(s), %d lines, format %s to %s"
+          % (len(result["sessions"]), result["lines"],
+             result["format"], result["out"]))
+    return 0
 
 
 def cmd_context(args) -> int:
@@ -1041,8 +1504,14 @@ SLASH_HELP = """Slash commands:
   /checkpoints   list checkpoints
   /rewind <id>   restore files to a checkpoint
   /context       context budget by category (estimates)
-  /skills        list skills (metadata only until invoked)
+  /skills        list skills; /skills <name> shows one body;
+                 /skills inbox lists skill proposals
   /memory        show bounded memory and pending proposals
+  /inbox         learning inbox; /inbox show|approve|reject <id>
+  /learn <src>   distil a file, URL, or session into a skill proposal
+  /journey       audit timeline of learnings
+  /search <q>    FTS5 search over past sessions
+  /reflect       reflect on this session into the inbox
   /compact       compact the conversation now, with re-injection
   /agents        list delegatable subagent profiles
   /background    list background sessions
@@ -1150,16 +1619,142 @@ def cmd_repl(args) -> int:
                 print(runtime.context_report(messages))
             elif command == "/skills":
                 engine = runtime.context_engine
-                if engine is None or not engine.skills.skills:
+                store = runtime.learning_store()
+                if rest == "inbox":
+                    from styx_harness.learning import render_inbox
+
+                    print(render_inbox([
+                        entry for entry in store.pending()
+                        if entry.get("kind") in ("skill",
+                                                 "consolidation")]))
+                elif rest:
+                    if engine is None:
+                        print("context engine disabled")
+                    else:
+                        try:
+                            print(engine.skills.invoke(rest))
+                        except ValueError as exc:
+                            print(exc)
+                elif engine is None or not engine.skills.skills:
                     print("no skills discovered")
                 else:
+                    telemetry = store.telemetry()["skills"]
                     for name in engine.skills.names():
                         skill = engine.skills.skills[name]
                         loaded = " (loaded)" if name in \
                             engine.skills.loaded_names else ""
-                        print("%s  [%s] %s%s"
+                        record = telemetry.get(name, {})
+                        print("%s  [%s] %s%s (state %s, invoked %d)"
                               % (name, skill.source,
-                                 skill.description[:120], loaded))
+                                 skill.description[:100], loaded,
+                                 record.get("state", "active"),
+                                 int(record.get("invoked", 0))))
+                    for name in store.archived_skill_names():
+                        print("%s  [archived] /skills restore via CLI: "
+                              "styx skills restore %s" % (name, name))
+            elif command == "/inbox":
+                from styx_harness.learning import (
+                    render_inbox, render_proposal)
+
+                store = runtime.learning_store()
+                parts_inbox = rest.split(maxsplit=1)
+                sub = parts_inbox[0] if parts_inbox else "list"
+                target = parts_inbox[1] if len(parts_inbox) > 1 else ""
+                try:
+                    if sub == "list" or not rest:
+                        print(render_inbox(store.pending()))
+                    elif sub == "show" and target:
+                        print(render_proposal(
+                            store.show_proposal(target)))
+                    elif sub == "approve" and target:
+                        entry = store.approve(target)
+                        print("Approved %s (%s %s)%s"
+                              % (entry["id"], entry.get("kind", ""),
+                                 entry.get("action", ""),
+                                 (" -> " + entry["applied_path"])
+                                 if entry.get("applied_path") else ""))
+                    elif sub == "reject" and target:
+                        entry = store.reject(target)
+                        print("Rejected %s; nothing was written."
+                              % entry["id"])
+                    else:
+                        print("usage: /inbox [show|approve|reject <id>]")
+                except ValueError as exc:
+                    print("inbox: %s" % exc)
+            elif command == "/journey":
+                from styx_harness.learning import render_journey
+
+                print(render_journey(
+                    runtime.learning_store().journey()))
+            elif command == "/search":
+                if not rest:
+                    print("usage: /search <query>")
+                else:
+                    from styx_harness.session_search import (
+                        SessionSearch, render_search_result)
+
+                    search = SessionSearch(runtime.event_log_path)
+                    try:
+                        print(render_search_result(
+                            search.discovery(rest)))
+                    except ValueError as exc:
+                        print("search: %s" % exc)
+                    finally:
+                        search.close()
+            elif command == "/learn":
+                if not rest:
+                    print("usage: /learn <file|url|session-id>")
+                else:
+                    from styx_harness.learning import learn_from_source
+
+                    def repl_fetch(url):
+                        # Same web_fetch gate as the tool: exact
+                        # approval showing the URL.
+                        verdict = cli_approval_callback(
+                            "web_fetch %s" % url,
+                            runtime.workspace.root, "medium",
+                            ["learn from URL: %s" % url])
+                        if verdict is not True:
+                            raise ValueError(
+                                "web_fetch not approved; nothing "
+                                "was fetched")
+                        tool = runtime.registry.get("web_fetch")
+                        result = tool.execute({"url": url})
+                        if not result.ok:
+                            raise ValueError(
+                                "web_fetch failed: %s" % result.error)
+                        title = str(result.data.get("title") or "")
+                        content = str(result.data.get("content") or "")
+                        return ("# %s\n\n%s" % (title, content)
+                                if title else content)
+
+                    try:
+                        entry = learn_from_source(
+                            runtime.learning_store(), rest,
+                            event_store=runtime.event_store,
+                            fetch_fn=repl_fetch, author="repl")
+                        print("Staged skill proposal %s (create %s); "
+                              "/inbox show %s to review"
+                              % (entry["id"], entry["skill_name"],
+                                 entry["id"]))
+                    except (ValueError, OSError) as exc:
+                        print("learn: %s" % exc)
+            elif command == "/reflect":
+                from styx_harness.learning import run_reflection
+
+                session_id = rest or runtime.session.get("id", "")
+                try:
+                    record = run_reflection(
+                        runtime.learning_store(), runtime.event_store,
+                        session_id, runtime.provider, mode="manual")
+                    print("Reflection: %d proposal(s) staged, %d "
+                          "rejected, cost %s. /inbox to review."
+                          % (len(record["proposals"]),
+                             len(record["rejected"]),
+                             ("USD %.6f" % record["cost_usd"])
+                             if record["cost_known"] else "unknown"))
+                except ValueError as exc:
+                    print("reflect: %s" % exc)
             elif command == "/memory":
                 engine = runtime.context_engine
                 if engine is None:
@@ -1243,7 +1838,8 @@ def build_parser() -> argparse.ArgumentParser:
     _add_global_args(mem_p, suppress=True)
     mem_p.add_argument("action", choices=["list", "add", "delete",
                                           "inbox", "propose", "approve",
-                                          "reject", "show"])
+                                          "reject", "show", "rollback",
+                                          "consolidate"])
     mem_p.add_argument("--kind", default="preference")
     mem_p.add_argument("--text", default="")
     mem_p.add_argument("entry_id", nargs="?", default="")
@@ -1254,11 +1850,94 @@ def build_parser() -> argparse.ArgumentParser:
     repomap_p.add_argument("--budget", type=int, default=1024)
     repomap_p.set_defaults(func=cmd_repomap)
 
-    skills_p = sub.add_parser("skills", help="List skills or show one body")
+    skills_p = sub.add_parser(
+        "skills", help="List, show, propose, approve, roll back skills")
     _add_global_args(skills_p, suppress=True)
-    skills_p.add_argument("action", choices=["list", "show"])
-    skills_p.add_argument("name", nargs="?", default="")
+    skills_p.add_argument(
+        "action",
+        choices=["list", "show", "propose", "inbox", "approve",
+                 "reject", "rollback", "pin", "unpin", "restore"])
+    skills_p.add_argument("name", nargs="?", default="",
+                          help="skill name or proposal id")
+    skills_p.add_argument("--action", dest="skill_action", default="",
+                          choices=["", "create", "patch", "edit",
+                                   "archive", "support_file"],
+                          help="proposal action for skills propose")
+    skills_p.add_argument("--description", default="")
+    skills_p.add_argument("--body", default="")
+    skills_p.add_argument("--body-file", default="")
+    skills_p.add_argument("--old-text", default="")
+    skills_p.add_argument("--new-text", default="")
+    skills_p.add_argument("--support-path", default="")
+    skills_p.add_argument("--support-content", default="")
+    skills_p.add_argument("--support-file", default="")
+    skills_p.add_argument("--rationale", default="")
+    skills_p.add_argument("--confidence", type=float, default=None)
     skills_p.set_defaults(func=cmd_skills)
+
+    inbox_p = sub.add_parser(
+        "inbox", help="Unified learning inbox: memory and skill proposals")
+    _add_global_args(inbox_p, suppress=True)
+    inbox_p.add_argument("action",
+                         choices=["list", "show", "approve", "reject"])
+    inbox_p.add_argument("proposal_id", nargs="?", default="")
+    inbox_p.set_defaults(func=cmd_inbox)
+
+    search_p = sub.add_parser(
+        "search", help="FTS5 keyword search over past sessions")
+    _add_global_args(search_p, suppress=True)
+    search_p.add_argument("query", nargs="?", default="")
+    search_p.add_argument("--mode", default="discovery",
+                          choices=["discovery", "scroll", "read",
+                                   "browse"])
+    search_p.add_argument("--session", default="")
+    search_p.add_argument("--around", type=int, default=0,
+                          help="event seq to scroll around")
+    search_p.add_argument("--event", default="",
+                          help="event id to scroll around")
+    search_p.add_argument("--limit", type=int, default=20)
+    search_p.add_argument("--json", action="store_true")
+    search_p.set_defaults(func=cmd_search)
+
+    journey_p = sub.add_parser(
+        "journey", help="Audit timeline of learnings")
+    _add_global_args(journey_p, suppress=True)
+    journey_p.add_argument("--limit", type=int, default=200)
+    journey_p.set_defaults(func=cmd_journey)
+
+    learn_p = sub.add_parser(
+        "learn", help="Distil a file, URL, or session into a skill proposal")
+    _add_global_args(learn_p, suppress=True)
+    learn_p.add_argument("source")
+    learn_p.add_argument("--name", default="")
+    learn_p.add_argument("--yes", action="store_true",
+                         help="approve the web_fetch for a URL source")
+    learn_p.set_defaults(func=cmd_learn)
+
+    reflect_p = sub.add_parser(
+        "reflect", help="Run reflection on a finished session into the inbox")
+    _add_global_args(reflect_p, suppress=True)
+    reflect_p.add_argument("--session", required=True)
+    reflect_p.add_argument("--mock-script", default="")
+    reflect_p.set_defaults(func=cmd_reflect)
+
+    curator_p = sub.add_parser(
+        "curator", help="Skill aging, telemetry, consolidation proposals")
+    _add_global_args(curator_p, suppress=True)
+    curator_p.add_argument("action", choices=["run", "status"])
+    curator_p.add_argument("--dry-run", action="store_true")
+    curator_p.add_argument("--consolidate", action="store_true",
+                           help="also propose merges for similar "
+                                "skills (inbox only, never auto-applied)")
+    curator_p.set_defaults(func=cmd_curator)
+
+    traj_p = sub.add_parser(
+        "trajectory", help="Export session trajectories as JSONL")
+    _add_global_args(traj_p, suppress=True)
+    traj_p.add_argument("action", choices=["export"])
+    traj_p.add_argument("session", help="session id or all")
+    traj_p.add_argument("--out", required=True)
+    traj_p.set_defaults(func=cmd_trajectory)
 
     context_p = sub.add_parser("context", help="Context budget by category")
     _add_global_args(context_p, suppress=True)
@@ -1330,7 +2009,9 @@ def _dispatch(args) -> int:
         args.schema_repair_retries = 2
     if args.command in ("config", "checkpoints", "trust", "repomap",
                         "skills", "context", "memory", "agents",
-                        "worktree", "background-worker"):
+                        "worktree", "background-worker", "inbox",
+                        "search", "journey", "learn", "reflect",
+                        "curator", "trajectory"):
         if not hasattr(args, "task"):
             args.task = ""
         if not hasattr(args, "mock_script"):

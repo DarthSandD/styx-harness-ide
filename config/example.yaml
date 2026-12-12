@@ -42,3 +42,13 @@ delegation_enabled: true
 max_delegation_depth: 2
 max_parallel_children: 4
 code_tool_enabled: true
+# Stage 4 learning plane. Reflection proposes memory and skill
+# updates into the approval inbox: off, manual (styx reflect), or
+# auto on session completion. Manual is the default.
+reflection_mode: manual
+reflection_model: ""
+reflection_min_tool_calls: 3
+# Curator aging for user skills: stale, then archived (never
+# deleted). Pinned and referenced skills are skipped.
+curator_stale_days: 14
+curator_archive_days: 30

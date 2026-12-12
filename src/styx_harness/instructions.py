@@ -203,6 +203,7 @@ class MemoryInbox:
 
     def __init__(self, data_dir, user_home=None):
         self.data_dir = os.path.abspath(os.path.expanduser(str(data_dir)))
+        self.user_home = user_home
         self.inbox_path = os.path.join(self.data_dir, "memory_inbox.jsonl")
         self.memory_dir = os.path.join(_home(user_home), ".styx", "memory")
 
@@ -288,8 +289,46 @@ class MemoryInbox:
         os.replace(tmp, self.inbox_path)
 
     def pending(self) -> list[dict]:
-        return [entry for entry in self._read_inbox()
-                if entry.get("status") == "pending"]
+        """Pending memory proposals from both inbox files.
+
+        Stage 4 proposals land in the unified learning inbox;
+        Stage 2 proposals live in memory_inbox.jsonl. Both are
+        pending memory proposals and both show here, in the
+        legacy entry shape.
+        """
+        entries = [entry for entry in self._read_inbox()
+                   if entry.get("status") == "pending"]
+        learning_path = os.path.join(self.data_dir,
+                                     "learning_inbox.jsonl")
+        try:
+            with open(learning_path, "r", encoding="utf-8") as handle:
+                for line in handle:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        entry = json.loads(line)
+                    except ValueError:
+                        continue
+                    if not isinstance(entry, dict):
+                        continue
+                    if entry.get("kind") != "memory" \
+                            or entry.get("status") != "pending":
+                        continue
+                    provenance = entry.get("provenance") or {}
+                    entries.append({
+                        "id": entry["id"],
+                        "kind": entry.get("memory_kind", "memory"),
+                        "text": entry.get("text", ""),
+                        "source": provenance.get("author", "model"),
+                        "session_id": provenance.get(
+                            "source_session", ""),
+                        "proposed_at": entry.get("created_at", ""),
+                        "status": "pending",
+                    })
+        except OSError:
+            pass
+        return entries
 
     def _resolve(self, proposal_id: str) -> tuple[list[dict], dict | None]:
         entries = self._read_inbox()
@@ -300,43 +339,41 @@ class MemoryInbox:
             return entries, None
         return entries, matches[0]
 
+    def _learning_store(self):
+        # Lazy import: learning imports this module.
+        from styx_harness.learning import LearningStore
+
+        return LearningStore(self.data_dir, user_home=self.user_home)
+
     def approve(self, proposal_id: str) -> dict:
         """Append a proposal to its bounded file. Human act only.
 
+        Delegates to the Stage 4 learning store so the curator
+        ledger records the mutation and the cap forces a visible
+        consolidation proposal instead of a silent failure.
         Raises ValueError when the proposal is unknown or the cap
         would be exceeded; nothing is written in either case.
         """
-        entries, entry = self._resolve(proposal_id)
-        if entry is None:
-            raise ValueError("no unique pending proposal matches %r"
-                             % proposal_id)
-        kind = entry["kind"]
-        current = self.read_memory(kind)
-        addition = ("- %s\n" % entry["text"].strip())
-        new_text = current
-        if new_text and not new_text.endswith("\n"):
-            new_text += "\n"
-        new_text += addition
-        if len(new_text) > MEMORY_CAPS[kind]:
+        store = self._learning_store()
+        found = store._resolve_pending(proposal_id)
+        if found.get("kind") != "memory":
             raise ValueError(
-                "approving would exceed the %s cap (%d > %d chars); "
-                "consolidate %s first, then approve"
-                % (kind, len(new_text), MEMORY_CAPS[kind],
-                   MEMORY_FILENAMES[kind]))
-        os.makedirs(self.memory_dir, exist_ok=True)
-        with open(self.memory_path(kind), "w", encoding="utf-8") as handle:
-            handle.write(new_text)
-        entry["status"] = "approved"
-        entry["resolved_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-        self._write_inbox(entries)
+                "proposal %s is a %s proposal; use styx inbox "
+                "approve" % (found["id"], found.get("kind")))
+        entry = store.approve(proposal_id)
+        # Legacy shape for existing callers: kind is memory or user.
+        entry = dict(entry)
+        entry["kind"] = entry.get("memory_kind") or entry.get("kind")
         return entry
 
     def reject(self, proposal_id: str) -> dict:
-        entries, entry = self._resolve(proposal_id)
-        if entry is None:
-            raise ValueError("no unique pending proposal matches %r"
-                             % proposal_id)
-        entry["status"] = "rejected"
-        entry["resolved_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-        self._write_inbox(entries)
+        store = self._learning_store()
+        found = store._resolve_pending(proposal_id)
+        if found.get("kind") != "memory":
+            raise ValueError(
+                "proposal %s is a %s proposal; use styx inbox "
+                "reject" % (found["id"], found.get("kind")))
+        entry = store.reject(proposal_id)
+        entry = dict(entry)
+        entry["kind"] = entry.get("memory_kind") or entry.get("kind")
         return entry

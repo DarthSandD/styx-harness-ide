@@ -27,6 +27,12 @@ UNTRUSTED_BLOCKED_KEYS = (
     # widen how deep or wide subagents run, or switch code on.
     "max_delegation_depth", "max_parallel_children",
     "delegation_enabled", "code_tool_enabled",
+    # Learning plane: an untrusted repo must not switch on auto
+    # reflection (token spend plus inbox proposals) or retune
+    # curator aging for the user's skills.
+    "reflection_mode", "reflection_model",
+    "reflection_min_tool_calls", "curator_stale_days",
+    "curator_archive_days",
 )
 
 

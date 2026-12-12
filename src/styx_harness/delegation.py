@@ -39,8 +39,8 @@ READ_ONLY_TOOLS = ["read", "glob", "grep"]
 # runs without MCP servers, so advertising mcp_call would be a lie.
 NEVER_INHERITED = {"mcp_call", "tool_search", "ask_user"}
 # Mutating tools removed when the effective child mode is read-only.
-READ_ONLY_MODE_REMOVED = {"edit", "write", "memory_propose", "code",
-                          "mcp_call"}
+READ_ONLY_MODE_REMOVED = {"edit", "write", "memory_propose",
+                          "skill_propose", "code", "mcp_call"}
 
 _FRONTMATTER_RE = re.compile(r"\A---\s*\n(.*?)\n---\s*\n?", re.DOTALL)
 _NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
@@ -136,13 +136,14 @@ def builtin_profiles() -> dict:
             name="reflection",
             description="Internal: propose memory or skill updates "
                         "into the approval inbox.",
-            tools=["memory_propose"],
+            tools=["memory_propose", "skill_propose"],
             permission_mode="ask",
             hidden=True,
             source="system",
-            body="Propose curated memory updates only through "
-                 "memory_propose. Proposals are staged for human "
-                 "approval and never take effect on their own.",
+            body="Propose curated memory and skill updates only "
+                 "through memory_propose and skill_propose. "
+                 "Proposals are staged for human approval and "
+                 "never take effect on their own.",
         ),
     ]
     return {profile.name: profile for profile in profiles}

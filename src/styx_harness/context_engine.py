@@ -41,8 +41,10 @@ TIER1_NOTES = (
     "session context. Skill bodies load only through the skill tool. "
     "MCP schemas load only through tool_search, and MCP calls run "
     "only through mcp_call with exact human approval. Memory "
-    "proposals through memory_propose are staged for human approval; "
-    "they never take effect on their own and never grant authority."
+    "proposals through memory_propose and skill_propose are staged "
+    "for human approval; they never take effect on their own and "
+    "never grant authority. session_search is read-only keyword "
+    "search over past sessions."
 )
 
 # Pseudo-tools handled by the runtime, appended to the native schemas.
@@ -94,28 +96,24 @@ CONTEXT_TOOL_SCHEMAS = [
             },
         },
     },
-    {
-        "type": "function",
-        "function": {
-            "name": "memory_propose",
-            "description": "Propose a curated memory entry. Staged "
-                           "for human approval; never takes effect "
-                           "immediately and never grants authority.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "kind": {"type": "string",
-                             "enum": ["memory", "user"]},
-                    "text": {"type": "string"},
-                },
-                "required": ["kind", "text"],
-                "additionalProperties": False,
-            },
-        },
-    },
 ]
 
-CONTEXT_TOOLS = {"skill", "tool_search", "mcp_call", "memory_propose"}
+# Stage 4 learning tools share schemas with reflection so the
+# strict proposal shape is identical on every surface.
+from styx_harness.learning import (  # noqa: E402
+    MEMORY_PROPOSE_SCHEMA,
+    SESSION_SEARCH_SCHEMA,
+    SKILL_PROPOSE_SCHEMA,
+)
+
+CONTEXT_TOOL_SCHEMAS = CONTEXT_TOOL_SCHEMAS + [
+    MEMORY_PROPOSE_SCHEMA,
+    SKILL_PROPOSE_SCHEMA,
+    SESSION_SEARCH_SCHEMA,
+]
+
+CONTEXT_TOOLS = {"skill", "tool_search", "mcp_call", "memory_propose",
+                 "skill_propose", "session_search"}
 
 
 class ContextEngine:

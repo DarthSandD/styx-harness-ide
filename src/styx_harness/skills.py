@@ -33,6 +33,9 @@ class Skill:
     description: str
     path: str
     source: str  # user, settings, project
+    # Tools declared in frontmatter. A declaration grants nothing:
+    # the runtime caps the effective set by parent permissions.
+    declared_tools: list = field(default_factory=list)
     _body: str | None = field(default=None, repr=False)
 
     @property
@@ -108,8 +111,13 @@ def _discover_in(root: str, source: str, into: dict, warnings: list) -> None:
             warnings.append(
                 "Skill %r from %s overrides the %s copy"
                 % (name, source, into[name].source))
+        raw_tools = fields.get("tools") or fields.get(
+            "allowed-tools") or fields.get("allowed_tools") or ""
+        declared = [item.strip().strip("[]\"'")
+                    for item in raw_tools.split(",") if item.strip()]
         into[name] = Skill(name=name, description=description,
-                           path=skill_md, source=source)
+                           path=skill_md, source=source,
+                           declared_tools=declared)
 
 
 class SkillLibrary:
