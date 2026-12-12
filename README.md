@@ -253,6 +253,52 @@ serves, without sending a key in that request.
   `/model`, `/exit`. Sessions continue with
   `styx sessions resume <id> --task "..."`.
 
+## Stage 2: context engine
+
+- Three-tier prompt: static system (tier 1, byte-identical every
+  turn so providers can cache the prefix), frozen session context
+  (tier 2: instructions, memory snapshot, skills index, MCP index,
+  repo-map), and the per-turn conversation (tier 3).
+- Instruction hierarchy: user `~/.styx/STYX.md`, project `STYX.md`
+  or `AGENTS.md`, local `STYX.local.md`, lowest precedence first,
+  capped per file and per chain. Project and local files load only
+  for trusted workspaces. Subdirectory instruction files load just
+  in time when a tool touches that directory, once per session.
+- Bounded auto-memory: `~/.styx/memory/MEMORY.md` (2,200 chars) and
+  `USER.md` (1,375 chars), frozen snapshot at session start. The
+  model can only propose entries through the `memory_propose` tool;
+  they stage in an inbox with provenance and take effect only when
+  a human runs `styx memory approve <id>`. Approval fails visibly
+  at the cap, forcing consolidation. Learning never grants
+  authority.
+- Repo-map: definitions and references across the workspace, files
+  ranked by PageRank over the reference graph, rendered within a
+  token budget (`--repomap-tokens`, default 1024; `styx repomap`
+  prints it). Python definitions come from the ast module; other
+  languages use conservative regexes. No tree-sitter dependency:
+  the core stays stdlib-only.
+- Skills: `SKILL.md` directories under `~/.styx/skills`, settings
+  `skills` paths, and `<workspace>/.styx/skills` for trusted
+  workspaces. Only name and description enter the prompt; the body
+  loads when the model invokes the `skill` tool. `styx skills list`
+  and `styx skills show <name>` inspect them.
+- MCP client basics: stdio JSON-RPC servers from settings
+  `mcpServers` (dropped for untrusted workspaces). Tool schemas are
+  deferred: the prompt lists names only, `tool_search` loads a
+  schema, and `mcp_call` runs only after that plus exact human
+  approval. A rule allow is the only pre-authorization.
+- Staged compaction: old tool results prune to stubs first, then
+  older turns collapse into a deterministic extractive summary,
+  with key state re-injected from disk (task, plan file, files
+  changed, commands, failures, loaded skills). Thresholds are
+  fractions of `--context-window-tokens` (default 200000).
+  `/compact` forces it in the REPL.
+- Context inspector: `styx context` and REPL `/context` show
+  estimated tokens by category against the window. Estimates are
+  labelled; provider usage is the truth.
+- REPL slash commands added: `/context`, `/skills`, `/memory`,
+  `/compact`.
+
 ## Permission modes
 
 - Observe: read, glob, and grep run; edit, write, and mutating bash

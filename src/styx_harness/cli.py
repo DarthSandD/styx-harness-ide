@@ -15,6 +15,11 @@ Usage:
   styx memory list
   styx memory add --kind preference --text "Use plain language"
   styx memory delete <id>
+  styx memory show | inbox | propose --kind memory --text "..."
+  styx memory approve <id> | reject <id>
+  styx repomap --workspace ./workspace --budget 1024
+  styx skills list | show <name>
+  styx context --workspace ./workspace
   styx version
 
 Settings scopes: ~/.styx/settings.json (user),
@@ -170,10 +175,20 @@ def make_runtime(config: StyxConfig, task: str, mock_script: list[dict] | None, 
         from styx_harness.checkpoints import CheckpointManager
 
         checkpoints = CheckpointManager(workspace.root, config.data_dir)
+    from styx_harness.context_engine import ContextEngine
+
+    context_engine = ContextEngine(
+        workspace.root, config.data_dir, trusted=loaded.trusted,
+        settings_values=loaded.values,
+        repomap_tokens=config.repomap_tokens,
+        window_tokens=config.context_window_tokens,
+        enable_skills=config.skills_enabled,
+        enable_mcp=config.mcp_enabled)
     runtime = AgentRuntime(config, provider, workspace, terminal, policy, sessions,
                            memory, audit, session, event_store=event_store,
                            rules=rules, hooks=hooks,
-                           checkpoints=checkpoints, settings=loaded)
+                           checkpoints=checkpoints, settings=loaded,
+                           context_engine=context_engine)
     if interactive:
         runtime.approval_callback = cli_approval_callback
     return runtime, sessions, memory
@@ -213,6 +228,10 @@ _ENV_FIELDS = {
     "STYX_SANDBOX_REQUIRED": "sandbox_required",
     "STYX_TRUST_WORKSPACE": "trust_workspace",
     "STYX_CHECKPOINTS": "checkpoints",
+    "STYX_CONTEXT_WINDOW_TOKENS": "context_window_tokens",
+    "STYX_REPOMAP_TOKENS": "repomap_tokens",
+    "STYX_SKILLS_ENABLED": "skills_enabled",
+    "STYX_MCP_ENABLED": "mcp_enabled",
     "STYX_DATA_DIR": "data_dir",
     "STYX_SESSION_ID": "session_id",
 }
@@ -417,6 +436,52 @@ def cmd_sessions(args) -> int:
 
 def cmd_memory(args) -> int:
     config = load_config(args)
+    # Stage 2 bounded auto-memory with staged inbox approval. The
+    # model can only propose; approve/reject here are the human acts.
+    if args.action in ("inbox", "propose", "approve", "reject", "show"):
+        from styx_harness.instructions import MEMORY_CAPS, MemoryInbox
+
+        inbox = MemoryInbox(config.data_dir)
+        if args.action == "show":
+            snapshot = inbox.snapshot()
+            for kind in ("memory", "user"):
+                print("%s (%d/%d chars):" % (kind, len(snapshot[kind]),
+                                             MEMORY_CAPS[kind]))
+                print(snapshot[kind].strip() or "(empty)")
+            return 0
+        if args.action == "inbox":
+            pending = inbox.pending()
+            if not pending:
+                print("memory inbox empty")
+                return 0
+            for entry in pending:
+                print("%s  [%s] %s  (from %s, %s)"
+                      % (entry["id"], entry["kind"], entry["text"],
+                         entry["source"], entry["proposed_at"]))
+            print("Approve with: styx memory approve <id>")
+            return 0
+        if args.action == "propose":
+            kind = args.kind if args.kind in MEMORY_CAPS else "memory"
+            try:
+                entry = inbox.propose(kind, args.text, source="cli")
+            except ValueError as exc:
+                print("Styx: %s" % exc, file=sys.stderr)
+                return 1
+            print("Staged proposal %s; approve with: "
+                  "styx memory approve %s" % (entry["id"], entry["id"]))
+            return 0
+        try:
+            if args.action == "approve":
+                entry = inbox.approve(args.entry_id)
+                print("Approved %s into %s memory"
+                      % (entry["id"], entry["kind"]))
+            else:
+                entry = inbox.reject(args.entry_id)
+                print("Rejected %s" % entry["id"])
+        except ValueError as exc:
+            print("Styx: %s" % exc, file=sys.stderr)
+            return 1
+        return 0
     memory = JsonMemoryStore(os.path.join(config.data_dir, "memory.json"))
     if args.action == "list":
         for entry in memory.list_entries(kind=args.kind or ""):
@@ -539,6 +604,77 @@ def cmd_checkpoints(args) -> int:
     return 2
 
 
+def _build_context_engine(config):
+    from styx_harness.context_engine import ContextEngine
+
+    loaded = getattr(config, "loaded_settings", None)
+    return ContextEngine(
+        os.path.abspath(config.workspace), config.data_dir,
+        trusted=bool(loaded.trusted) if loaded is not None else False,
+        settings_values=loaded.values if loaded is not None else {},
+        repomap_tokens=config.repomap_tokens,
+        window_tokens=config.context_window_tokens,
+        enable_skills=config.skills_enabled,
+        enable_mcp=config.mcp_enabled)
+
+
+def cmd_repomap(args) -> int:
+    config = load_config(args)
+    from styx_harness.repomap import render_repo_map
+
+    result = render_repo_map(os.path.abspath(config.workspace),
+                             token_budget=args.budget)
+    if not result["text"]:
+        print("no source files found in %s" % config.workspace)
+        return 0
+    print(result["text"])
+    print("\nRepo-map: %d files scanned, %d shown, about %d tokens "
+          "(budget %d)" % (result["files_total"], result["files_shown"],
+                           result["tokens"], args.budget))
+    return 0
+
+
+def cmd_skills(args) -> int:
+    config = load_config(args)
+    engine = _build_context_engine(config)
+    try:
+        for warning in engine.warnings:
+            print("Warning: %s" % warning, file=sys.stderr)
+        if args.action == "list":
+            if not engine.skills.skills:
+                print("no skills discovered")
+                return 0
+            for name in engine.skills.names():
+                skill = engine.skills.skills[name]
+                print("%s  [%s] %s" % (name, skill.source,
+                                       skill.description[:120]))
+            return 0
+        if args.action == "show":
+            try:
+                print(engine.skills.invoke(args.name))
+            except ValueError as exc:
+                print("Styx: %s" % exc, file=sys.stderr)
+                return 1
+            return 0
+        print("unknown skills action", file=sys.stderr)
+        return 2
+    finally:
+        engine.close()
+
+
+def cmd_context(args) -> int:
+    config = load_config(args)
+    engine = _build_context_engine(config)
+    try:
+        messages = engine.initial_messages("(context inspection)")
+        from styx_harness.context_engine import CONTEXT_TOOL_SCHEMAS
+
+        print(engine.render_report(messages, list(CONTEXT_TOOL_SCHEMAS)))
+        return 0
+    finally:
+        engine.close()
+
+
 SLASH_HELP = """Slash commands:
   /help          show this help
   /plan          toggle plan mode (read-only, plan file output)
@@ -546,6 +682,10 @@ SLASH_HELP = """Slash commands:
   /config        explain settings scopes and provenance
   /checkpoints   list checkpoints
   /rewind <id>   restore files to a checkpoint
+  /context       context budget by category (estimates)
+  /skills        list skills (metadata only until invoked)
+  /memory        show bounded memory and pending proposals
+  /compact       compact the conversation now, with re-injection
   /model         show provider and model
   /exit          leave the REPL
 Anything else is sent as a task. Approvals are exact, per command."""
@@ -630,6 +770,54 @@ def cmd_repl(args) -> int:
                 print("Provider: %s  Model: %s"
                       % (config.provider,
                          config.effective_model() or "not set"))
+            elif command == "/context":
+                print(runtime.context_report(messages))
+            elif command == "/skills":
+                engine = runtime.context_engine
+                if engine is None or not engine.skills.skills:
+                    print("no skills discovered")
+                else:
+                    for name in engine.skills.names():
+                        skill = engine.skills.skills[name]
+                        loaded = " (loaded)" if name in \
+                            engine.skills.loaded_names else ""
+                        print("%s  [%s] %s%s"
+                              % (name, skill.source,
+                                 skill.description[:120], loaded))
+            elif command == "/memory":
+                engine = runtime.context_engine
+                if engine is None:
+                    print("context engine disabled")
+                else:
+                    print(engine.memory.render_snapshot()
+                          or "bounded memory empty")
+                    pending = engine.memory.pending()
+                    if pending:
+                        print("Pending proposals (approve with "
+                              "`styx memory approve <id>`):")
+                        for entry in pending:
+                            print("  %s  [%s] %s"
+                                  % (entry["id"], entry["kind"],
+                                     entry["text"]))
+                    else:
+                        print("memory inbox empty")
+            elif command == "/compact":
+                if not messages:
+                    print("nothing to compact yet")
+                else:
+                    messages = runtime._maybe_compact(messages, force=True)
+                    if runtime.compactions:
+                        last = runtime.compactions[-1]
+                        print("Compacted (%s): about %d -> %d tokens, "
+                              "%d tool results pruned, %d messages "
+                              "summarized"
+                              % (last["stage"], last["tokens_before"],
+                                 last["tokens_after"],
+                                 last["pruned_tool_results"],
+                                 last["compacted_messages"]))
+                    else:
+                        print("conversation already small; nothing "
+                              "compacted")
             else:
                 print("unknown command %s; /help lists commands" % command)
             continue
@@ -671,11 +859,28 @@ def build_parser() -> argparse.ArgumentParser:
 
     mem_p = sub.add_parser("memory", help="Inspect or change persistent memory")
     _add_global_args(mem_p, suppress=True)
-    mem_p.add_argument("action", choices=["list", "add", "delete"])
+    mem_p.add_argument("action", choices=["list", "add", "delete",
+                                          "inbox", "propose", "approve",
+                                          "reject", "show"])
     mem_p.add_argument("--kind", default="preference")
     mem_p.add_argument("--text", default="")
     mem_p.add_argument("entry_id", nargs="?", default="")
     mem_p.set_defaults(func=cmd_memory)
+
+    repomap_p = sub.add_parser("repomap", help="Ranked repository map within a token budget")
+    _add_global_args(repomap_p, suppress=True)
+    repomap_p.add_argument("--budget", type=int, default=1024)
+    repomap_p.set_defaults(func=cmd_repomap)
+
+    skills_p = sub.add_parser("skills", help="List skills or show one body")
+    _add_global_args(skills_p, suppress=True)
+    skills_p.add_argument("action", choices=["list", "show"])
+    skills_p.add_argument("name", nargs="?", default="")
+    skills_p.set_defaults(func=cmd_skills)
+
+    context_p = sub.add_parser("context", help="Context budget by category")
+    _add_global_args(context_p, suppress=True)
+    context_p.set_defaults(func=cmd_context)
 
     repl_p = sub.add_parser("repl", help="Interactive session with slash commands")
     _add_global_args(repl_p, suppress=True)
@@ -705,7 +910,8 @@ def main(argv=None) -> int:
     if args.command == "demo":
         args.task = ""
         args.mock_script = ""
-    if args.command in ("config", "checkpoints", "trust"):
+    if args.command in ("config", "checkpoints", "trust", "repomap",
+                        "skills", "context", "memory"):
         args.task = ""
         args.mock_script = ""
     return args.func(args)

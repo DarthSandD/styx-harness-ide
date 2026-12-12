@@ -105,6 +105,14 @@ class StyxConfig:
     trust_workspace: bool = False
     # Shadow-git checkpoints before mutating tool batches.
     checkpoints: bool = True
+    # Stage 2 context engine. context_window_tokens drives staged
+    # compaction thresholds and the /context inspector; 0 disables
+    # automatic compaction. repomap_tokens is the repo-map budget in
+    # the session prompt; 0 disables the map.
+    context_window_tokens: int = 200000
+    repomap_tokens: int = 1024
+    skills_enabled: bool = True
+    mcp_enabled: bool = True
     data_dir: str = "./data"
     session_id: str = ""
 
@@ -154,6 +162,13 @@ class StyxConfig:
             sandbox_required=_env_bool("STYX_SANDBOX_REQUIRED", defaults.sandbox_required),
             trust_workspace=_env_bool("STYX_TRUST_WORKSPACE", defaults.trust_workspace),
             checkpoints=_env_bool("STYX_CHECKPOINTS", defaults.checkpoints),
+            context_window_tokens=_env_int(
+                "STYX_CONTEXT_WINDOW_TOKENS", defaults.context_window_tokens),
+            repomap_tokens=_env_int(
+                "STYX_REPOMAP_TOKENS", defaults.repomap_tokens),
+            skills_enabled=_env_bool(
+                "STYX_SKILLS_ENABLED", defaults.skills_enabled),
+            mcp_enabled=_env_bool("STYX_MCP_ENABLED", defaults.mcp_enabled),
             data_dir=os.environ.get("STYX_DATA_DIR", defaults.data_dir),
             session_id=os.environ.get("STYX_SESSION_ID", defaults.session_id),
         )

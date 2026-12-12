@@ -63,3 +63,17 @@ the harnesses listed above (Claude Code proprietary, concepts only;
 Hermes and OpenCode MIT). All Stage 1 code in this repository is an
 original implementation written for Styx; no third-party code,
 prompts, or assets were copied.
+
+## Stage 2 mechanisms, 2026-12-12
+
+Stage 2 took mechanisms, not code: a three-tier cache-stable prompt,
+a capped instruction hierarchy with just-in-time subdirectory
+files, bounded curated memory with a staged approval inbox
+(Hermes, MIT), a PageRank-ranked repo-map within a token budget
+(Aider, Apache-2.0; reimplemented with the Python ast module and
+regexes instead of tree-sitter, so the core stays stdlib-only),
+SKILL.md progressive disclosure, deferred MCP tool schemas with an
+on-demand schema search tool (OpenCode, MIT), and staged compaction
+with re-injection of key state from disk. All Stage 2 code in this
+repository is an original implementation written for Styx; no
+third-party code, prompts, or assets were copied.

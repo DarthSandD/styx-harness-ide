@@ -27,6 +27,26 @@ fails closed, untrusted repo cannot load hooks or allow rules, plan
 mode cannot edit, checkpoint restore files-only works, hook denial
 reaches the model with its reason.
 
+Stage 2 context engine built 2026-12-12: three-tier cache-stable
+prompt, instruction hierarchy with caps and trust gating plus
+just-in-time subdirectory instructions, bounded auto-memory
+(MEMORY.md 2,200 chars, USER.md 1,375 chars, frozen snapshot) with
+staged inbox approval, repo-map (ast plus regex definitions,
+PageRank ranking, token budget; no tree-sitter, core stays
+stdlib-only), SKILL.md progressive disclosure, MCP stdio client
+with deferred schemas and exact-approval calls, staged compaction
+(prune then extractive summarize) with re-injection from disk, and
+the /context inspector. Study acceptance checks are covered by
+tests: a long scripted task compacts mid-loop and continues,
+context budget by category is visible, a skill body loads only on
+invocation, and the repo-map fits its budget on this repository
+(225 files scanned, about 1,005 of 1,024 tokens). Live model run
+through Styx Router was not repeated: STYX_API_KEY is not set in
+this environment, so verification used the scripted provider
+through the exact CLI and runtime paths, as in Stage 1. Web
+fetch/search tools, listed under Stage 2 in the study, are not
+built yet and stay pending below.
+
 ## Claude Code CLI capabilities
 
 | Capability | Styx stage | Status |
@@ -38,23 +58,23 @@ reaches the model with its reason.
 | Permission modes and exact approval prompts | 0 ask/observe/trusted, 1 rules | done: observe, ask, trusted, plan, exact approvals |
 | Permission rules deny over ask over allow, with specifiers | 1 | done, with shell decomposition |
 | Sandbox separate from approvals | 1 | done: off, workspace-write, read-only; bubblewrap verified, sandbox-exec untested on macOS |
-| Slash commands | 1 core set, grows per stage | done core set: help, plan, permissions, config, checkpoints, rewind, model, exit |
+| Slash commands | 1 core set, grows per stage | done core set plus stage 2: context, skills, memory, compact |
 | Sessions, resume, continue | 0 event log + replay, 1 resume UX | done: list, show, replay, resume |
 | Headless/print mode, scriptable | 0 run, 3 schema-typed output | partial |
 | Model selection and switching | 0 provider/model flags, 2 roles | partial |
 | Subagents (Markdown definitions, fresh context, summary return) | 3 | pending |
-| Skills (SKILL.md, progressive disclosure) | 2 load, 4 manage | pending |
+| Skills (SKILL.md, progressive disclosure) | 2 load, 4 manage | done load: metadata index, body on invocation, trust-gated project skills; management stage 4 |
 | Hooks (deterministic, can deny) | 1 | done: Pre/PostToolUse, UserPromptSubmit, SessionStart/End, Stop |
 | Plan mode (permission state, plan file) | 1 | done |
-| MCP client (deferred schemas, trust approval) | 2 deferred, 5 full | pending |
-| Instruction hierarchy (project/user/local files) | 2 | pending |
-| Auto-memory | 4 (bounded, staged approval) | pending |
-| Compaction with re-injection from disk | 2 | pending |
+| MCP client (deferred schemas, trust approval) | 2 deferred, 5 full | done deferred: stdio client, names-only index, tool_search loads schema, mcp_call needs exact approval; full scopes/limits stage 5 |
+| Instruction hierarchy (project/user/local files) | 2 | done: capped chain, trust-gated project/local, just-in-time subdirectory files |
+| Auto-memory | 2 bounded + inbox, 4 reflection | partial: bounded MEMORY.md/USER.md frozen snapshot and staged inbox approval done; autonomous reflection and curator stage 4 |
+| Compaction with re-injection from disk | 2 | done: prune then extractive summarize, task/plan/files re-injected, event recorded |
 | Checkpoints and rewind | 1 | done: shadow git, files-only restore |
 | Settings scopes | 1 | done: user, project, local, trust gating, config explain |
 | Background sessions | 3 | pending |
 | Worktree isolation | 3 | pending |
-| Context inspector | 2 | pending |
+| Context inspector | 2 | done: styx context and /context, estimated tokens by category vs window |
 | Web fetch/search tools | 2 | pending |
 | Cost and usage reporting | 0 | done (unknown when provider hides cost) |
 | Budgets and stuck detection | 0 | done |
@@ -65,7 +85,7 @@ reaches the model with its reason.
 |---|---|---|
 | Interactive CLI session | 0 basic, 1 full | done: styx repl |
 | Tool use with approvals, hardline deny floor | 0, 1 rules | done: rules plus hard floor, git push hard-blocked |
-| Bounded curated memory (MEMORY.md, USER.md, frozen snapshot) | 4 | pending |
+| Bounded curated memory (MEMORY.md, USER.md, frozen snapshot) | 2 files + inbox, 4 learning | partial: bounded files, frozen snapshot, staged approval done; reflection/curator stage 4 |
 | Session search (SQLite FTS5) | 4 | pending |
 | Autonomous skill creation and patching | 4, staged inbox approval | pending |
 | Background reflection proposing memory/skill patches | 4 | pending |

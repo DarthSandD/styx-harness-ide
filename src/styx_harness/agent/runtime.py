@@ -80,7 +80,7 @@ class AgentRuntime:
                  terminal: TerminalTool, policy: PolicyEngine, sessions: SessionManager,
                  memory: JsonMemoryStore | None, audit: AuditLogger, session: dict,
                  event_store=None, stream_callback=None, rules=None, hooks=None,
-                 checkpoints=None, settings=None):
+                 checkpoints=None, settings=None, context_engine=None):
         self.config = config
         self.provider = provider
         self.workspace = workspace
@@ -123,6 +123,10 @@ class AgentRuntime:
         self.settings = settings
         self.checkpoint_ids: list[str] = []
         self.plan_path = ""
+        # Stage 2 context engine, optional so Stage 0/1 callers and
+        # tests keep the legacy two-message prompt unchanged.
+        self.context_engine = context_engine
+        self.compactions: list[dict] = []
 
     # -- event store and history ------------------------------------
 
@@ -183,9 +187,52 @@ class AgentRuntime:
 
     def _tool_schemas(self) -> list[dict]:
         try:
-            return self.registry.openai_schemas()
+            schemas = self.registry.openai_schemas()
         except Exception:
-            return []
+            schemas = []
+        if self.context_engine is not None:
+            from styx_harness.context_engine import CONTEXT_TOOL_SCHEMAS
+
+            schemas = schemas + list(CONTEXT_TOOL_SCHEMAS)
+        return schemas
+
+    def context_report(self, messages: list[dict] | None = None) -> str:
+        """The /context inspector text for the current conversation."""
+        if self.context_engine is None:
+            return "context engine disabled"
+        current = messages if messages is not None else self.state.messages
+        if not current:
+            current = self.context_engine.initial_messages(
+                self.state.task or "(no task yet)",
+                plan_mode=self._permission_mode() == "plan")
+        return self.context_engine.render_report(current, self._tool_schemas())
+
+    def _maybe_compact(self, messages: list[dict],
+                       force: bool = False) -> list[dict]:
+        if self.context_engine is None:
+            return messages
+        from styx_harness.compaction import maybe_compact, reinjection_block
+
+        reinjection = reinjection_block(
+            task=self.state.task,
+            plan_path=self.plan_path or self.session.get("plan_path", ""),
+            files_changed=self._files_changed(),
+            commands_run=self.state.commands_run,
+            failures=self.state.failures,
+            loaded_skills=self.context_engine.skills.loaded_names,
+            instruction_sources=self.context_engine.instruction_sources(),
+        )
+        compacted, report = maybe_compact(
+            messages,
+            window_tokens=int(getattr(self.config,
+                                      "context_window_tokens", 0) or 0),
+            reinjection=reinjection, force=force)
+        if report is not None:
+            self.compactions.append(report)
+            self._append_event("compaction", report)
+            self._record({"type": "compaction", **report})
+            self.state.messages = compacted
+        return compacted
 
     def _next_turn(self, messages: list[dict], ask_callback):
         """Return a normalized turn dict: text, calls, usage, model."""
@@ -573,6 +620,9 @@ class AgentRuntime:
                           "answer": redact_text(str(answer))})
             return {"ok": True, "data": {"answer": redact_text(str(answer))},
                     "error": "", "metadata": {}}, "ok"
+        if self.context_engine is not None and name in (
+                "skill", "tool_search", "mcp_call", "memory_propose"):
+            return self._execute_context_tool(call)
         if name not in KNOWN_TOOLS:
             return self._blocked_result("unknown tool: %s" % name), "error"
         if not isinstance(args, dict):
@@ -662,6 +712,118 @@ class AgentRuntime:
                 return self._blocked_result(
                     "approval rejected for %s" % key), "rejected"
         return self._run_tool(tool, args), "ok"
+
+    def _execute_context_tool(self, call: dict) -> tuple[dict, str]:
+        """Stage 2 tools: skill, tool_search, mcp_call, memory_propose.
+
+        Skill and tool_search are read-only (progressive disclosure).
+        memory_propose only stages an inbox proposal; it cannot write
+        memory or grant authority, and plan/observe modes block it.
+        mcp_call is an external action: schema must be loaded first,
+        then exact human approval bound to server, tool, and args.
+        Hooks and permission rules apply to all four.
+        """
+        name = call["name"]
+        args = call["arguments"]
+        if not isinstance(args, dict):
+            return self._blocked_result(
+                "tool arguments must be an object for %s" % name), "error"
+        hook = self._run_hooks("PreToolUse", {
+            "tool_name": name, "tool_input": args,
+            "tool_call_id": call["id"]})
+        if hook is not None and hook.decision == "deny":
+            reason = hook.reason or "denied by hook"
+            self._record({"type": "hook_denied", "tool": name,
+                          "error": redact_text(reason)})
+            return self._blocked_result("hook denied: %s" % reason), "blocked"
+        subject = str(args.get("name") or args.get("tool")
+                      or args.get("query") or args.get("kind") or "")
+        decision, rule = self._rule_decision(name, subject)
+        if decision == "deny":
+            return self._blocked_result(
+                "permission rule denied: %s" % rule), "blocked"
+        engine = self.context_engine
+        mode = self._permission_mode()
+        try:
+            if name == "skill":
+                body = engine.skills.invoke(str(args.get("name", "")))
+                return {"ok": True, "data": {"output": body},
+                        "error": "", "metadata": {}}, "ok"
+            if name == "tool_search":
+                matches = engine.mcp.search(str(args.get("query", "")))
+                if not matches:
+                    return {"ok": True,
+                            "data": {"output": "No MCP tools match. "
+                                               "Indexed tools: %s"
+                                     % (engine.mcp.render_index()
+                                        or "none")},
+                            "error": "", "metadata": {}}, "ok"
+                schemas = [engine.mcp.load_schema(server, tool)
+                           for server, tool in matches]
+                return {"ok": True, "data": {"output": "\n\n".join(schemas)},
+                        "error": "", "metadata": {}}, "ok"
+            if name == "memory_propose":
+                if mode in ("observe", "plan"):
+                    return self._blocked_result(
+                        "%s mode: memory proposals are blocked" % mode), "blocked"
+                entry = engine.memory.propose(
+                    str(args.get("kind", "")), str(args.get("text", "")),
+                    source="model", session_id=self.session.get("id", ""))
+                self._append_event("memory_proposed", {
+                    "proposal_id": entry["id"], "kind": entry["kind"]})
+                self._record({"type": "memory_proposed",
+                              "proposal_id": entry["id"],
+                              "kind": entry["kind"]})
+                return {"ok": True, "data": {"output":
+                        "Proposal %s staged in the memory inbox. It "
+                        "takes effect only if a human approves it with "
+                        "`styx memory approve %s`."
+                        % (entry["id"], entry["id"])},
+                        "error": "", "metadata": {}}, "ok"
+            # mcp_call
+            if mode in ("observe", "plan"):
+                return self._blocked_result(
+                    "%s mode: MCP calls are blocked" % mode), "blocked"
+            server = str(args.get("server", ""))
+            tool = str(args.get("tool", ""))
+            arguments = args.get("arguments") or {}
+            if not isinstance(arguments, dict):
+                return self._blocked_result(
+                    "mcp_call arguments must be an object"), "error"
+            if not engine.mcp.is_loaded(server, tool):
+                return self._blocked_result(
+                    "MCP tool %s/%s schema is not loaded; call "
+                    "tool_search first" % (server, tool)), "blocked"
+            key = "mcp_call %s/%s %s" % (
+                server, tool, _canonical_json(arguments))
+            if decision != "allow":
+                # External calls always need exact approval; the
+                # auto-approve-medium convenience for file edits must
+                # not wave an MCP call through. A permission rule
+                # allow is the only pre-authorization.
+                allowed, outcome = self._approve_exact(
+                    call, key, "medium", ["MCP tool call"], force=True)
+                if not allowed:
+                    if outcome == "cancel":
+                        return self._blocked_result("cancelled by user"), "cancel"
+                    if outcome == "rejected":
+                        return self._blocked_result(
+                            "approval rejected for %s" % key), "rejected"
+                    return self._blocked_result(
+                        "approval required for MCP call; no approval "
+                        "callback"), "blocked"
+            result = engine.mcp.call(server, tool, arguments)
+            self._append_event("mcp_call", {"server": server, "tool": tool})
+            return {"ok": not bool(result.get("isError")),
+                    "data": {"output": _canonical_json(result)},
+                    "error": "MCP tool reported an error"
+                             if result.get("isError") else "",
+                    "metadata": {}}, "ok"
+        except ValueError as exc:
+            return self._blocked_result(str(exc)), "error"
+        except Exception as exc:
+            return self._blocked_result(
+                "%s failed: %s" % (name, redact_text(str(exc)))), "error"
 
     def _file_approval_key(self, tool, name: str, args: dict) -> str:
         approval_key = getattr(tool, "approval_key", None)
@@ -905,18 +1067,25 @@ class AgentRuntime:
             self.state.task = task
         task = self.state.task
         if messages is None:
-            system = SYSTEM_PROMPT
-            if self._permission_mode() == "plan":
-                system += (
-                    " You are in plan mode: you may read, search, and "
-                    "inspect, but file changes and mutating commands "
-                    "are blocked by the permission system. Finish with "
-                    "a concrete step-by-step plan instead of making "
-                    "changes.")
-            messages = [
-                {"role": "system", "content": system},
-                {"role": "user", "content": task},
-            ]
+            if self.context_engine is not None:
+                messages = self.context_engine.initial_messages(
+                    task, plan_mode=self._permission_mode() == "plan")
+                for warning in self.context_engine.warnings:
+                    self._record({"type": "context_warning",
+                                  "warning": redact_text(warning)})
+            else:
+                system = SYSTEM_PROMPT
+                if self._permission_mode() == "plan":
+                    system += (
+                        " You are in plan mode: you may read, search, and "
+                        "inspect, but file changes and mutating commands "
+                        "are blocked by the permission system. Finish with "
+                        "a concrete step-by-step plan instead of making "
+                        "changes.")
+                messages = [
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": task},
+                ]
         else:
             messages = list(messages)
             messages.append({"role": "user", "content": task})
@@ -975,6 +1144,9 @@ class AgentRuntime:
             if budget:
                 return self._finish(budget, "stopped", "session_stopped", messages)
 
+            # Staged compaction before the provider call, so a long
+            # task compacts and continues instead of overflowing.
+            messages = self._maybe_compact(messages)
             self.state.iterations += 1
             try:
                 turn = self._next_turn(messages, ask_callback)
@@ -1041,6 +1213,25 @@ class AgentRuntime:
             budget = self._budget_exceeded()
             self._execute_batch(turn["calls"], messages, ask_callback,
                                 budget_reason=budget)
+            # Just-in-time subdirectory instructions: when a tool
+            # touched a path under a directory with its own
+            # instruction file, inject it once for the session.
+            if self.context_engine is not None:
+                for call in turn["calls"]:
+                    call_args = call["arguments"] \
+                        if isinstance(call["arguments"], dict) else {}
+                    path = str(call_args.get("path") or "")
+                    if not path:
+                        continue
+                    for item in self.context_engine.jit.for_path(path):
+                        note = ("[Just-in-time instructions from %s]\n%s"
+                                % (item.path, item.text.strip()))
+                        messages.append({"role": "system",
+                                         "content": note})
+                        self._append_event("jit_instructions",
+                                           {"path": item.path})
+                        self._record({"type": "jit_instructions",
+                                      "path": item.path})
             if budget and self._pending_stop is None:
                 self._pending_stop = (budget, "stopped", "session_stopped")
             self._sync_session(messages)
@@ -1144,6 +1335,10 @@ class AgentRuntime:
             "checkpoints": list(self.checkpoint_ids),
             "plan_path": self.plan_path,
             "permission_mode": self._permission_mode(),
+            "compactions": list(self.compactions),
+            "context": (self.context_engine.report(
+                messages, self._tool_schemas())
+                if self.context_engine is not None else None),
         }
 
     def _event_stats(self) -> tuple[int, str]:
