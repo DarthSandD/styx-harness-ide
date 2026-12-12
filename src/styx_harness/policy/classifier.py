@@ -53,6 +53,11 @@ HIGH_PATTERNS = [
 MEDIUM_PATTERNS = [
     (re.compile(r"\bpip\s+install\b|\bnpm\s+install\b|\bapt(-get)?\s+install\b"), "installing dependencies"),
     (re.compile(r"\bsed\s+-[^\s]*i\b"), "in-place file modification"),
+    (re.compile(r"\b(python\d*|py)\s+-c\b|\bnode\s+(-e|--eval)\b"
+                r"|\b(ruby|perl)\s+-e\b|\bphp\s+-r\b"
+                r"|\b(bash|sh|zsh)\s+-c\b"
+                r"|\b(powershell|pwsh)\b[^;|&]*-(Command|EncodedCommand)\b",
+                re.IGNORECASE), "inline code execution"),
     (re.compile(r"\bpython\d*\s+-m\s+http\.server\b"), "starting a local service"),
     (re.compile(r"\bnode\b[^;|&]*server"), "starting a local service"),
     (re.compile(r"\bnohup\b|\b&\s*$"), "background service or process"),

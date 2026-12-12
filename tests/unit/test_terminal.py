@@ -62,7 +62,8 @@ class TestTerminal(unittest.TestCase):
             result2 = tool.execute("cd ../..")
             self.assertNotEqual(result2.exit_code, 0)
             # cwd must not have escaped the workspace
-            self.assertTrue(tool.current_dir.startswith(os.path.join(tmp, "ws")))
+            self.assertTrue(os.path.realpath(tool.current_dir).startswith(
+                os.path.realpath(os.path.join(tmp, "ws"))))
 
     def test_result_shape(self):
         with tempfile.TemporaryDirectory() as tmp:

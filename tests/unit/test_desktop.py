@@ -89,7 +89,7 @@ class TestDesktop(unittest.TestCase):
                     time.sleep(0.2)
                 # Approval: medium command must wait, then execute exactly once after approve.
                 http_request("POST", base + "/task/start", {"task": "Approval test", "provider": "mock", "permission_mode": "ask",
-                                                           "mock_script": [{"type": "terminal", "command": "sed -i 's/Hello/Goodbye/' hello.txt"}, {"type": "finish", "summary": "done"}]})
+                                                           "mock_script": [{"type": "terminal", "command": ("%s -c \"open('hello.txt','w').write('Goodbye from Styx\\n')\"" % ("python" if os.name == "nt" else "python3"))}, {"type": "finish", "summary": "done"}]})
                 approval_id = ""
                 for _ in range(30):
                     events = http_request("GET", base + "/events?since=0")["events"]

@@ -52,6 +52,8 @@ import re
 import time
 from datetime import datetime, timedelta, timezone
 
+from styx_harness.procutil import pid_alive
+
 JOB_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 OVERLAP_POLICIES = ("skip", "queue")
 MISSED_POLICIES = ("skip", "run_once")
@@ -700,15 +702,7 @@ class DaemonLock:
 
 
 def _pid_alive(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except OSError:
-        return False
-    return True
+    return pid_alive(pid)
 
 
 def daemon_loop(store: CronStore, runner, deliver_fn=None,

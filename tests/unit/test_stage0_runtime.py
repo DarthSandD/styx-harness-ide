@@ -156,7 +156,9 @@ class TestStage0Runtime(unittest.TestCase):
 
     def test_exact_bash_approval_blocks_then_approves(self):
         with tempfile.TemporaryDirectory() as tmp:
-            command = "sed -i 's/Hello/Goodbye/' hello.txt"
+            py = "python" if os.name == "nt" else "python3"
+            command = ("%s -c \"open('hello.txt','w')"
+                       ".write('Goodbye\\n')\"" % py)
             provider = FakeNativeProvider([
                 turn("", [call("b1", "bash", command=command)]),
                 turn("", [call("b2", "bash", command=command)]),

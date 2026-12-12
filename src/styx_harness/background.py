@@ -23,6 +23,8 @@ import time
 import uuid
 from datetime import datetime, timezone
 
+from styx_harness.procutil import pid_alive, terminate_pid
+
 DEFAULT_STALL_SECONDS = 120.0
 
 
@@ -63,17 +65,16 @@ def save_state(data_dir: str, state: dict) -> None:
 
 
 def _pid_alive(pid) -> bool:
-    if not pid:
-        return False
-    try:
-        os.kill(int(pid), 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except (OSError, ValueError):
-        return False
-    return True
+    return pid_alive(pid)
+
+
+def _detach_kwargs() -> dict:
+    """Detach the worker from this process, per platform."""
+    if os.name == "nt":
+        return {"creationflags": (
+            subprocess.CREATE_NEW_PROCESS_GROUP
+            | subprocess.DETACHED_PROCESS)}
+    return {"start_new_session": True}
 
 
 def refresh_status(data_dir: str, state: dict,
@@ -164,8 +165,8 @@ def start_background(data_dir: str, inner_argv: list,
              "background-worker", background_id,
              "--data-dir", os.path.abspath(data_dir)],
             stdout=log_handle, stderr=subprocess.STDOUT,
-            stdin=subprocess.DEVNULL, env=env,
-            start_new_session=True, close_fds=True)
+            stdin=subprocess.DEVNULL, env=env, close_fds=True,
+            **_detach_kwargs())
     finally:
         log_handle.close()
     state["pid"] = process.pid
@@ -188,13 +189,7 @@ def cancel_background(data_dir: str, background_id: str) -> dict:
     state["status"] = "cancelled"
     state["finished_at"] = _now()
     save_state(data_dir, state)
-    try:
-        os.killpg(os.getpgid(pid), signal.SIGTERM)
-    except (ProcessLookupError, PermissionError, OSError):
-        try:
-            os.kill(pid, signal.SIGTERM)
-        except OSError:
-            pass
+    terminate_pid(pid)
     return {"ok": True, "state": refresh_status(data_dir, state),
             "error": ""}
 

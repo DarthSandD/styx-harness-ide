@@ -22,7 +22,7 @@ jobs:
         with:
           node-version: "20"
       - name: Unit suite (offline, scripted providers)
-        run: python -m unittest discover -s tests
+        run: python -m unittest discover -s tests -v
       - name: JavaScript syntax checks
         run: |
           node --check bin/styx.js
@@ -39,7 +39,7 @@ jobs:
           TARBALL="$(ls styx-harness-*.tgz)"
           echo "tarball: $TARBALL"
           tar -tzf "$TARBALL" | sort
-          if tar -tzf "$TARBALL" | grep -E 'data/|tests/|\.env|desktop/'; then
+          if tar -tzf "$TARBALL" | grep -E '^package/(data|tests|desktop)/|\.env'; then
             echo "tarball contains forbidden paths" >&2
             exit 1
           fi

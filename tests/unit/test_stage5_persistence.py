@@ -950,7 +950,7 @@ class McpFullTests(unittest.TestCase):
             registry = McpRegistry.from_scopes(
                 {"user": {"fake": self._spec(
                     deny_tools=["danger"],
-                    max_output_chars=80,
+                    max_output_chars=400,
                     rate_limit_per_minute=2,
                     env_allowlist=["MY_DECLARED"])}},
                 self.tmp.name, trusted=True)
@@ -964,7 +964,7 @@ class McpFullTests(unittest.TestCase):
                 self.assertIn("MY_DECLARED", env_text)
                 registry.load_schema("fake", "echo_text")
                 result = registry.call(
-                    "fake", "echo_text", {"text": "hello"})
+                    "fake", "echo_text", {"text": "hello" * 200})
                 self.assertTrue(result.get("truncated"))
                 with self.assertRaises(Exception):
                     registry.call("fake", "echo_text",

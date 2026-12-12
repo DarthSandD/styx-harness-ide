@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import subprocess
 import time
 from dataclasses import dataclass, field
@@ -23,6 +24,31 @@ from styx_harness.logging.audit import redact_text
 from styx_harness.workspace.manager import WorkspaceManager, WorkspaceError
 
 _CD_RE = re.compile(r"^\s*cd\s+(.+?)\s*$")
+
+
+def shell_argv(command: str) -> list:
+    """Argv that runs one command string in a shell, per platform.
+
+    POSIX uses sh. Windows has no sh on PATH by default, so look for
+    the Git for Windows shell first (same POSIX semantics), and fall
+    back to PowerShell when Git is not installed.
+    """
+    if os.name != "nt":
+        return ["sh", "-c", command]
+    candidates = [shutil.which("sh")]
+    for root in (os.environ.get("ProgramFiles", ""),
+                 os.environ.get("ProgramFiles(x86)", "")):
+        if root:
+            candidates.append(os.path.join(
+                root, "Git", "bin", "sh.exe"))
+            candidates.append(os.path.join(
+                root, "Git", "usr", "bin", "sh.exe"))
+    for candidate in candidates:
+        if candidate and os.path.isfile(candidate):
+            return [candidate, "-c", command]
+    powershell = shutil.which("powershell") or "powershell"
+    return [powershell, "-NoProfile", "-NonInteractive",
+            "-Command", command]
 
 
 @dataclass
@@ -102,7 +128,7 @@ class TerminalTool:
         timeout = self.timeout_seconds if timeout_seconds is None else timeout_seconds
         start = time.monotonic()
         try:
-            argv = ["sh", "-c", command]
+            argv = shell_argv(command)
             sandbox_label = ""
             if self.backend is not None and \
                     getattr(self.backend, "kind", "local") != "local":
