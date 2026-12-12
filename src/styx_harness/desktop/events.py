@@ -24,6 +24,8 @@ EVENT_TYPES = {
     "test.started", "test.completed",
     "memory.created", "memory.deleted",
     "task.started", "task.updated", "task.completed", "task.failed", "task.cancelled",
+    "checkpoint.restored", "inbox.approve", "inbox.reject",
+    "profile.switched",
 }
 
 

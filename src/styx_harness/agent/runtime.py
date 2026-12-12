@@ -67,7 +67,9 @@ tests. Secrets are redacted in events, history, and tool results.
 from __future__ import annotations
 
 import copy
+import difflib
 import hashlib
+import inspect
 import json
 import os
 import re
@@ -608,6 +610,53 @@ class AgentRuntime:
         mode = str(getattr(self.config, "permission_mode", "ask") or "ask").lower()
         return mode if mode in ("observe", "ask", "trusted", "plan") else "ask"
 
+    def approval_detail(self, call: dict) -> dict:
+        """Human-facing exact detail for an approval card.
+
+        For edit and write this is a unified diff of the precise
+        change being approved (capped and redacted), so the human
+        approves content, not a hash. Other tools show their exact
+        arguments. The detail is presentation only; the approval
+        itself stays bound to the exact key.
+        """
+        name = call.get("name", "")
+        args = call.get("arguments") or {}
+        detail = {"tool": name, "diff": "", "path": ""}
+        if not isinstance(args, dict):
+            return detail
+        cap = 6000
+        try:
+            if name == "edit":
+                path = str(args.get("path", ""))
+                detail["path"] = path
+                diff = "".join(difflib.unified_diff(
+                    str(args.get("old_text", "")).splitlines(keepends=True),
+                    str(args.get("new_text", "")).splitlines(keepends=True),
+                    fromfile="a/" + path, tofile="b/" + path))
+                detail["diff"] = redact_text(diff)[:cap]
+            elif name == "write":
+                path = str(args.get("path", ""))
+                detail["path"] = path
+                before = ""
+                try:
+                    target = self.workspace.resolve(path)
+                    if os.path.isfile(target) and os.path.getsize(target) <= 200000:
+                        with open(target, "r", encoding="utf-8",
+                                  errors="replace") as handle:
+                            before = handle.read()
+                except Exception:
+                    before = ""
+                diff = "".join(difflib.unified_diff(
+                    before.splitlines(keepends=True),
+                    str(args.get("content", "")).splitlines(keepends=True),
+                    fromfile="a/" + path, tofile="b/" + path))
+                detail["diff"] = redact_text(diff)[:cap]
+            elif name == "bash":
+                detail["diff"] = "$ " + str(args.get("command", ""))[:cap]
+        except Exception:
+            detail["diff"] = ""
+        return detail
+
     def _ask_approval(self, call: dict, key: str, risk: str, reasons: list[str]):
         """Return True, False, or the string cancel."""
         self.state.approval_requests += 1
@@ -627,8 +676,22 @@ class AgentRuntime:
             # interleave on the terminal.
             try:
                 with self._approval_lock:
-                    verdict = self.approval_callback(
-                        key, self.terminal.current_dir, risk, list(reasons))
+                    detail = self.approval_detail(call)
+                    try:
+                        params = inspect.signature(
+                            self.approval_callback).parameters
+                        wants_detail = len(params) >= 5 or any(
+                            p.kind == inspect.Parameter.VAR_POSITIONAL
+                            for p in params.values())
+                    except (TypeError, ValueError):
+                        wants_detail = False
+                    if wants_detail:
+                        verdict = self.approval_callback(
+                            key, self.terminal.current_dir, risk,
+                            list(reasons), detail)
+                    else:
+                        verdict = self.approval_callback(
+                            key, self.terminal.current_dir, risk, list(reasons))
             except Exception:
                 verdict = False
         if verdict == "cancel":
@@ -1141,6 +1204,12 @@ class AgentRuntime:
         child_tools = intersect_tools(
             sorted(inheritable), profile, envelope["allowed_tools"],
             effective_mode, envelope["allowed_paths"])
+        parent_mcp = getattr(self.context_engine, "mcp", None) \
+            if self.context_engine is not None else None
+        if parent_mcp is None or not parent_mcp.servers:
+            # No MCP servers configured: do not advertise mcp tools.
+            child_tools = [name for name in child_tools
+                           if name not in ("mcp_call", "tool_search")]
         if self.depth + 1 >= self._max_depth():
             child_tools = [name for name in child_tools
                            if name != "delegate"]
@@ -1246,7 +1315,10 @@ class AgentRuntime:
                 or getattr(self.config, "styx_home", None) or None,
                 repomap_tokens=0,
                 window_tokens=self.config.context_window_tokens,
-                enable_skills=True, enable_mcp=False)
+                enable_skills=True, enable_mcp=False,
+                mcp_registry=(parent_mcp.child_view()
+                              if parent_mcp is not None
+                              and parent_mcp.servers else None))
             for skill_name in profile.skills:
                 try:
                     skill_bodies.append(
@@ -1311,13 +1383,22 @@ class AgentRuntime:
             identity = "[subagent %s %s depth %d] " % (
                 profile.name, child_id, self.depth + 1)
 
-            def child_approval(key, cwd, risk, reasons,
+            def child_approval(key, cwd, risk, reasons, detail=None,
                                _callback=parent_callback,
                                _identity=identity):
-                return _callback(
-                    _identity + key, cwd, risk,
-                    [_identity.strip() + ": approval requested inside "
-                     "child"] + list(reasons))
+                detail = dict(detail or {})
+                detail["subagent"] = _identity.strip()
+                try:
+                    params = inspect.signature(_callback).parameters
+                    wants = len(params) >= 5 or any(
+                        p.kind == inspect.Parameter.VAR_POSITIONAL
+                        for p in params.values())
+                except (TypeError, ValueError):
+                    wants = False
+                args = (_identity + key, cwd, risk,
+                        [_identity.strip() + ": approval requested inside "
+                         "child"] + list(reasons))
+                return _callback(*(args + (detail,))) if wants else _callback(*args)
 
             child.approval_callback = child_approval
         if self.cancelled:

@@ -1,0 +1,35 @@
+{
+  "name": "styx-harness",
+  "version": "0.1.0",
+  "description": "Styx: a local-first AI coding harness with exact approvals, staged learning, and a desktop IDE on one runtime. Node wrapper around a stdlib-only Python core (Python >= 3.10 required).",
+  "license": "MIT",
+  "author": "Darren Labs",
+  "bin": {
+    "styx": "bin/styx.js"
+  },
+  "files": [
+    "bin/styx.js",
+    "src/**/*.py",
+    "docs/*.md",
+    "examples/*.md",
+    "examples/*.yaml",
+    "README.md",
+    "CHANGELOG.md",
+    "SECURITY.md",
+    "THIRD_PARTY_NOTICES.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "keywords": [
+    "ai",
+    "agent",
+    "coding",
+    "cli",
+    "harness"
+  ],
+  "scripts": {
+    "test": "python3 -m unittest discover -s tests"
+  }
+}

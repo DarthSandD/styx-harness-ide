@@ -125,7 +125,7 @@ class ContextEngine:
                  window_tokens: int = 200000,
                  enable_skills: bool = True, enable_mcp: bool = True,
                  styx_home=None, mcp_scopes=None,
-                 workspace_trusted_for_mcp=None):
+                 workspace_trusted_for_mcp=None, mcp_registry=None):
         self.workspace = workspace
         self.data_dir = data_dir
         self.trusted = trusted
@@ -154,7 +154,11 @@ class ContextEngine:
         else:
             self.skills = SkillLibrary({}, [])
 
-        if enable_mcp and mcp_scopes is not None:
+        if mcp_registry is not None:
+            # Inherited registry (subagent child view of the parent
+            # servers). Trust was decided when the parent loaded it.
+            self.mcp = mcp_registry
+        elif enable_mcp and mcp_scopes is not None:
             self.mcp = McpRegistry.from_scopes(
                 mcp_scopes, workspace, trusted=trusted)
         elif enable_mcp:

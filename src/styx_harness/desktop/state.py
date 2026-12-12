@@ -84,6 +84,11 @@ class AppState:
         self.pending_approvals: dict[str, dict] = {}
         self._approval_counter = 0
         self.settings = self._load_settings()
+        # Local API auth token. serve() always sets one (from
+        # STYX_DESKTOP_TOKEN or generated); empty means an embedding
+        # process explicitly opted into unauthenticated loopback dev.
+        self.token = os.environ.get("STYX_DESKTOP_TOKEN", "")
+        self.profile_name = os.environ.get("STYX_PROFILE", "") or "default"
 
     def _load_settings(self) -> dict:
         path = os.path.join(self.data_dir, "settings.json")
@@ -97,7 +102,10 @@ class AppState:
                 with open(path, "r", encoding="utf-8") as handle:
                     saved = json.load(handle)
                 if isinstance(saved, dict):
-                    defaults.update({k: v for k, v in saved.items() if k != "api_key"})
+                    defaults.update({k: v for k, v in saved.items()
+                                 if "key" not in k.lower()
+                                 and "token" not in k.lower()
+                                 and "secret" not in k.lower()})
             except Exception:
                 pass
         return defaults

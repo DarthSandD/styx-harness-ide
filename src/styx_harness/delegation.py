@@ -35,9 +35,12 @@ _MODE_RANK = {"trusted": 0, "ask": 1, "plan": 2, "observe": 3}
 
 READ_ONLY_TOOLS = ["read", "glob", "grep"]
 # Tools a child may never receive, whatever a profile asks for.
-# MCP calls are not inherited in Stage 3: the child context engine
-# runs without MCP servers, so advertising mcp_call would be a lie.
-NEVER_INHERITED = {"mcp_call", "tool_search", "ask_user"}
+# ask_user stays parent-only: a child question would bypass the
+# delegate envelope. MCP tools are inherited when the parent has
+# servers configured (child view, schemas deferred again, exact
+# approval routed to the parent human); the runtime drops them
+# when the parent has no MCP servers.
+NEVER_INHERITED = {"ask_user"}
 # Mutating tools removed when the effective child mode is read-only.
 READ_ONLY_MODE_REMOVED = {"edit", "write", "memory_propose",
                           "skill_propose", "code", "mcp_call"}

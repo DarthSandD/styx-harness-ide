@@ -536,10 +536,25 @@ class McpRegistry:
     loaded, so the model always sees the contract before calling.
     """
 
-    def __init__(self, servers: dict, warnings: list):
+    def __init__(self, servers: dict, warnings: list, owned: bool = True):
         self.servers = servers
         self.warnings = warnings
         self.loaded: set[tuple[str, str]] = set()
+        # A child view shares the parent server processes but does
+        # not own them: closing the child must not stop servers the
+        # parent still uses.
+        self.owned = owned
+
+    def child_view(self) -> "McpRegistry":
+        """Same servers, fresh deferred-schema state, not owned.
+
+        Subagents inherit MCP access through this view: schemas are
+        deferred again for the child, so it must tool_search before
+        mcp_call, and every call still needs exact approval routed
+        to the parent human.
+        """
+        return McpRegistry(dict(self.servers), list(self.warnings),
+                           owned=False)
 
     @classmethod
     def from_settings(cls, values: dict, workspace: str,
@@ -667,5 +682,7 @@ class McpRegistry:
         return rows
 
     def stop_all(self) -> None:
+        if not self.owned:
+            return
         for server in self.servers.values():
             server.stop()

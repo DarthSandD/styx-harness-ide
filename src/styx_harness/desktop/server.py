@@ -6,15 +6,35 @@ access. Every path, command, and file operation is re-validated here
 by the workspace manager and policy engine, even if the renderer
 asks for it, so a compromised renderer cannot bypass policy.
 
+The desktop drives the same session service as the CLI: tasks run
+through styx_harness.cli.make_runtime, so settings scopes, hooks,
+delegation, learning, checkpoints, and exact approvals behave
+identically on both surfaces. There is no forked desktop logic.
+
+Auth: serve() always sets a per-launch token (STYX_DESKTOP_TOKEN or
+generated). Every /api request must send it as
+"Authorization: Bearer <token>" (or X-Styx-Token). The Electron
+main process generates the token, passes it to this server through
+the environment, and hands it to the renderer in the page query.
+Provider keys are never accepted or stored here; they come from
+the environment only. First run is local-only: the default
+provider is the offline mock.
+
 Endpoints, all JSON unless noted:
-  GET  /api/status, /api/workspace, /api/file, /api/diff, /api/changes,
-       /api/search, /api/events, /api/sessions, /api/sessions/<id>,
-       /api/memory, /api/audit, /api/settings, /api/terminal/<id>
-  POST /api/workspace/open, /api/workspace/create, /api/file, /api/file/delete,
-       /api/file/rename, /api/file/revert, /api/task/start, /api/task/cancel,
-       /api/approvals/<id>, /api/memory, /api/settings,
-       /api/terminal/create, /api/terminal/input, /api/terminal/stop,
-       /api/providers/test
+  GET  /, /index.html, /style.css, /app.js, /xterm-init.js (static UI)
+  GET  /api/status, /api/overview, /api/workspace, /api/file,
+       /api/diff, /api/changes, /api/search, /api/events,
+       /api/sessions, /api/sessions/<id>, /api/memory,
+       /api/memory/bounded, /api/audit, /api/settings,
+       /api/checkpoints, /api/inbox, /api/journey, /api/context,
+       /api/skills, /api/profiles, /api/cron, /api/gateway,
+       /api/terminal/<id>
+  POST /api/workspace/open, /api/workspace/create, /api/file,
+       /api/file/delete, /api/file/rename, /api/file/revert,
+       /api/task/start, /api/task/cancel, /api/approvals/<id>,
+       /api/memory, /api/settings, /api/checkpoints/restore,
+       /api/inbox/<id>, /api/profiles/use, /api/terminal/create,
+       /api/terminal/input, /api/terminal/stop, /api/providers/test
   DELETE /api/memory/<id>
 """
 from __future__ import annotations
@@ -22,11 +42,13 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import hmac
 import queue
+import secrets
 import threading
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 from styx_harness import __version__
 from styx_harness.agent.runtime import AgentRuntime
@@ -66,6 +88,43 @@ def _send(handler, data, code=200):
     handler.wfile.write(body)
 
 
+def _profile(state):
+    from styx_harness.profiles import ProfileStore
+
+    return ProfileStore().resolve(state.profile_name or "default")
+
+
+def _data_dir(state) -> str:
+    profile = _profile(state)
+    return state.data_dir if profile.is_default else profile.data_dir
+
+
+def _learning_store(state):
+    from styx_harness.learning import LearningStore
+
+    profile = _profile(state)
+    return LearningStore(_data_dir(state), styx_home=profile.home,
+                         workspace=state.workspace.root)
+
+
+def _desktop_dir() -> str:
+    override = os.environ.get("STYX_DESKTOP_DIR", "")
+    if override:
+        return override
+    here = os.path.dirname(os.path.abspath(__file__))
+    # src/styx_harness/desktop -> repo root/desktop; packaged
+    # Electron layout keeps desktop files beside main.js instead.
+    candidate = os.path.normpath(os.path.join(here, "..", "..", "..", "desktop"))
+    return candidate
+
+
+_STATIC_TYPES = {".html": "text/html; charset=utf-8",
+                 ".css": "text/css; charset=utf-8",
+                 ".js": "text/javascript; charset=utf-8",
+                 ".mjs": "text/javascript; charset=utf-8",
+                 ".json": "application/json"}
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
@@ -75,91 +134,98 @@ class Handler(BaseHTTPRequestHandler):
         assert STATE is not None
         return STATE
 
+    def _authorized(self) -> bool:
+        token = getattr(self._state(), "token", "") or ""
+        if not token:
+            return True  # explicit unauthenticated loopback embedding
+        header = self.headers.get("Authorization", "")
+        presented = header[7:] if header.startswith("Bearer ") else \
+            self.headers.get("X-Styx-Token", "")
+        return bool(presented) and hmac.compare_digest(presented, token)
+
+    def _serve_static(self, path: str, query: dict) -> bool:
+        """Serve the desktop UI files. Returns True when handled."""
+        if path in ("/", "/index.html"):
+            rel = "index.html"
+        else:
+            rel = unquote(path.lstrip("/"))
+        if rel.startswith("api/") or ".." in rel.split("/"):
+            return False
+        ext = os.path.splitext(rel)[1].lower()
+        if ext not in _STATIC_TYPES:
+            return False
+        root = os.path.abspath(_desktop_dir())
+        target = os.path.abspath(os.path.join(root, rel))
+        if not target.startswith(root + os.sep) or not os.path.isfile(target):
+            return False
+        with open(target, "rb") as handle:
+            body = handle.read()
+        if rel == "index.html":
+            # Inject the token only for a request that already
+            # proved it knows the token (the printed local URL).
+            token = getattr(self._state(), "token", "") or ""
+            presented = query.get("token", [""])[0]
+            inject = token if (token and presented and
+                               hmac.compare_digest(presented, token)) else ""
+            body = body.replace(b"__STYX_TOKEN__", inject.encode("utf-8"))
+        self.send_response(200)
+        self.send_header("Content-Type", _STATIC_TYPES[ext])
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+        return True
+
     def _task_runner(self, task: str, provider_name: str, permission_mode: str, mock_script=None):
         state = self._state()
-        # Settings supply the desktop choices; environment config
-        # supplies budgets, cost rates, and provider defaults. The
-        # default route is the local Styx Router, with native
-        # Anthropic and OpenAI-compatible routes also available.
+        # Same session service as the CLI: config resolution and
+        # make_runtime are shared, so settings scopes, trust,
+        # hooks, plugins, delegation, learning, checkpoints, and
+        # exact approvals cannot drift between surfaces. Desktop
+        # settings only choose provider, model, mode, and budgets.
+        # Provider keys come from the environment only.
+        from styx_harness.cli import make_runtime
+
         env_config = StyxConfig.from_env()
-        config = StyxConfig(
-            workspace=state.workspace.root,
-            data_dir=state.data_dir,
-            provider=provider_name,
-            model=state.settings.get("model", "") or env_config.model,
-            base_url=state.settings.get("base_url", "") or env_config.base_url or DEFAULT_BASE_URL,
-            anthropic_base_url=env_config.anthropic_base_url,
-            max_tokens=env_config.max_tokens,
-            stream=env_config.stream,
-            max_iterations=int(state.settings.get("max_iterations", 20)),
-            command_timeout_seconds=float(state.settings.get("command_timeout", 30)),
-            max_output_chars=int(state.settings.get("max_output_chars", 20000)),
-            max_tool_calls=env_config.max_tool_calls,
-            max_total_tokens=env_config.max_total_tokens,
-            max_cost_usd=env_config.max_cost_usd,
-            stuck_repeat_limit=env_config.stuck_repeat_limit,
-            input_cost_per_million_usd=env_config.input_cost_per_million_usd,
-            output_cost_per_million_usd=env_config.output_cost_per_million_usd,
-            auto_approve_low=True,
-            # Trusted auto-approves medium risk only. High risk still
-            # asks, and observe blocks mutations in the runtime.
-            auto_approve_medium=(permission_mode == "trusted"),
-            auto_approve_high=False,
-            permission_mode=permission_mode,
-        )
-        workspace = WorkspaceManager(config.workspace)
-        terminal = TerminalTool(workspace, timeout_seconds=config.command_timeout_seconds,
-                                max_output_chars=config.max_output_chars)
-        approvals = ApprovalManager(auto_approve_low=True,
-                                    auto_approve_medium=config.auto_approve_medium,
-                                    auto_approve_high=False, interactive=False)
-        policy = PolicyEngine(workspace.root, approvals)
-        sessions = SessionManager(config.data_dir)
-        session = sessions.new_session(task)
-        memory = JsonMemoryStore(os.path.join(config.data_dir, "memory.json"))
-        audit = AuditLogger(os.path.join(config.data_dir, "audit.jsonl"))
-        try:
-            if provider_name == "mock":
-                if mock_script:
-                    provider = MockProvider(mock_script)
-                elif task.strip().lower().startswith("create hello"):
-                    provider = MockProvider(list(DEMO_SCRIPT))
-                else:
-                    provider = MockProvider([{"type": "finish", "summary": "Mock provider: no scripted actions for this task in demo mode."}])
-            elif provider_name == "anthropic":
-                from styx_harness.models.anthropic import AnthropicProvider
-
-                provider = AnthropicProvider(
-                    model=config.model,
-                    api_key=config.anthropic_api_key(),
-                    base_url=config.anthropic_base_url,
-                    stream=config.stream,
-                    max_tokens=config.max_tokens,
-                    input_cost_per_million=config.input_cost_per_million_usd,
-                    output_cost_per_million=config.output_cost_per_million_usd,
-                )
+        profile = _profile(state)
+        config = env_config
+        config.workspace = state.workspace.root
+        config.data_dir = _data_dir(state)
+        config.provider = provider_name
+        config.model = state.settings.get("model", "") or env_config.model
+        config.base_url = (state.settings.get("base_url", "")
+                           or env_config.base_url or DEFAULT_BASE_URL)
+        config.max_iterations = int(state.settings.get("max_iterations", 20))
+        config.command_timeout_seconds = float(
+            state.settings.get("command_timeout", 30))
+        config.max_output_chars = int(
+            state.settings.get("max_output_chars", 20000))
+        config.auto_approve_low = True
+        # Trusted auto-approves medium risk only. High risk still
+        # asks, and observe and plan block mutations in the runtime.
+        config.auto_approve_medium = (permission_mode == "trusted")
+        config.auto_approve_high = False
+        config.permission_mode = permission_mode
+        config.profile = profile.name
+        config.styx_home = profile.home
+        if provider_name == "mock" and not mock_script:
+            if task.strip().lower().startswith("create hello"):
+                mock_script = list(DEMO_SCRIPT)
             else:
-                # styx_router and openai_compatible share the native
-                # OpenAI-compatible tool-calling provider.
-                provider = OpenAICompatibleProvider(
-                    base_url=config.base_url or DEFAULT_BASE_URL,
-                    model=config.effective_model(),
-                    api_key=config.api_key(),
-                    stream=config.stream,
-                    input_cost_per_million=config.input_cost_per_million_usd,
-                    output_cost_per_million=config.output_cost_per_million_usd,
-                )
-            from styx_harness.events.store import EventStore
-
-            event_store = EventStore(os.path.join(config.data_dir, "events.sqlite3"))
+                mock_script = [{"type": "finish", "summary":
+                                "Mock provider: no scripted actions "
+                                "for this task in demo mode."}]
+        try:
+            runtime, _sessions, _memory = make_runtime(
+                config, task, mock_script, interactive=False)
         except Exception as exc:
-            state.current_task = {"status": "failed", "session_id": session["id"],
-                                  "task": task, "summary": redact_text(str(exc))}
-            state.bus.emit("task.failed", session_id=session["id"],
+            state.current_task = {"status": "failed", "session_id": "",
+                                  "task": task,
+                                  "summary": redact_text(str(exc))}
+            state.bus.emit("task.failed",
                            payload={"error": redact_text(str(exc))})
             return
-        runtime = AgentRuntime(config, provider, workspace, terminal, policy, sessions,
-                               memory, audit, session, event_store=event_store)
+        session = runtime.session
         state.task_runtime = runtime
         state.current_task = {"status": "running", "session_id": session["id"], "task": task}
         state.bus.emit("task.started", session_id=session["id"], payload={"task": task})
@@ -200,14 +266,24 @@ class Handler(BaseHTTPRequestHandler):
                 if path:
                     state.bus.emit("file.updated", session_id=session["id"], payload={"path": path})
 
-        def on_approval(command: str, cwd: str, risk: str, reasons: list[str]):
+        def on_approval(command: str, cwd: str, risk: str, reasons: list[str], detail=None):
             state._approval_counter += 1
             approval_id = "appr-%d" % state._approval_counter
             result_queue: queue.Queue = queue.Queue()
-            state.pending_approvals[approval_id] = {"id": approval_id, "command": command, "cwd": cwd,
-                                                    "risk": risk, "reasons": reasons, "queue": result_queue}
+            detail = detail or {}
+            state.pending_approvals[approval_id] = {
+                "id": approval_id, "command": command, "cwd": cwd,
+                "risk": risk, "reasons": reasons, "queue": result_queue,
+                "tool": detail.get("tool", ""), "path": detail.get("path", ""),
+                "diff": detail.get("diff", ""),
+                "subagent": detail.get("subagent", "")}
             state.bus.emit("approval.requested", session_id=session["id"],
-                           payload={"approval_id": approval_id, "command": command, "cwd": cwd, "risk": risk, "reasons": reasons})
+                           payload={"approval_id": approval_id, "command": command,
+                                    "cwd": cwd, "risk": risk, "reasons": reasons,
+                                    "tool": detail.get("tool", ""),
+                                    "path": detail.get("path", ""),
+                                    "diff": detail.get("diff", ""),
+                                    "subagent": detail.get("subagent", "")})
             try:
                 verdict = result_queue.get(timeout=600)
             except queue.Empty:
@@ -235,18 +311,182 @@ class Handler(BaseHTTPRequestHandler):
                        session_id=session["id"], payload={"summary": result.get("summary", "")})
         state.bus.emit("session.completed", session_id=session["id"], payload={"summary": result.get("summary", "")})
 
+    # -- overview helpers ---------------------------------------------
+    def _overview(self, state) -> dict:
+        """Status-line data plus learning and ops summaries."""
+        profile = _profile(state)
+        runtime = state.task_runtime
+        context = {"total_tokens": None, "window_tokens": None,
+                   "fraction": None}
+        cost = {"known": False, "usd": None}
+        if runtime is not None:
+            try:
+                engine = runtime.context_engine
+                if engine is not None:
+                    messages = runtime.state.messages or \
+                        engine.initial_messages("status")
+                    report = engine.report(messages,
+                                           runtime._tool_schemas())
+                    context = {"total_tokens": report["total_tokens"],
+                               "window_tokens": report["window_tokens"],
+                               "fraction": report["fraction"],
+                               "categories": report["categories"]}
+            except Exception:
+                pass
+            if getattr(runtime.state, "cost_known", False):
+                cost = {"known": True, "usd": runtime.state.cost_usd}
+        store = _learning_store(state)
+        from styx_harness.cronjobs import CronStore
+        from styx_harness.gateway import TelegramAdapter, WhatsAppAdapter
+
+        jobs = CronStore(profile.cron_dir).load_jobs()
+        return {
+            "app": "Styx", "version": __version__, "runtime": "ready",
+            "workspace": state.workspace.root,
+            "provider": state.settings.get("provider", "mock"),
+            "model": state.settings.get("model", ""),
+            "permission_mode": state.settings.get("permission_mode", "ask"),
+            "profile": state.profile_name,
+            "task": state.current_task,
+            "context": context, "cost": cost,
+            "inbox_pending": len(store.pending()),
+            "cron": {"jobs": len(jobs),
+                     "enabled": sum(1 for j in jobs if j.get("enabled"))},
+            "gateway": {"telegram": TelegramAdapter().status(),
+                        "whatsapp": WhatsAppAdapter().status()},
+            "first_run_local_only": True,
+            "key_source": "environment only",
+        }
+
+    def _context(self, state) -> dict:
+        runtime = state.task_runtime
+        if runtime is not None and runtime.context_engine is not None:
+            engine = runtime.context_engine
+            messages = runtime.state.messages or \
+                engine.initial_messages("status")
+            report = engine.report(messages, runtime._tool_schemas())
+            report["text"] = engine.render_report(
+                messages, runtime._tool_schemas())
+            return report
+        from styx_harness.context_engine import ContextEngine
+
+        engine = ContextEngine(state.workspace.root, _data_dir(state),
+                               trusted=False, enable_mcp=False,
+                               styx_home=_profile(state).home)
+        try:
+            messages = engine.initial_messages("status")
+            report = engine.report(messages, [])
+            report["text"] = engine.render_report(messages, [])
+            return report
+        finally:
+            engine.close()
+
+    def _skills(self, state) -> dict:
+        from styx_harness.skills import SkillLibrary
+
+        store = _learning_store(state)
+        library = SkillLibrary.discover(
+            state.workspace.root, trusted=False,
+            styx_home=_profile(state).home)
+        telemetry = store.telemetry().get("skills", {})
+        skills = []
+        for name in library.names():
+            skill = library.skills[name]
+            record = telemetry.get(name, {})
+            skills.append({
+                "name": name, "source": skill.source,
+                "description": skill.description,
+                "state": record.get("state", "active"),
+                "invoked": int(record.get("invoked", 0) or 0),
+                "pinned": bool(record.get("pinned", False)),
+                "last_used_at": record.get("last_used_at", ""),
+            })
+        return {"skills": skills,
+                "archived": store.archived_skill_names(),
+                "warnings": library.warnings}
+
     # -- routing -----------------------------------------------------
     def do_GET(self):
         state = self._state()
         parsed = urlparse(self.path)
         path = parsed.path
         query = parse_qs(parsed.query)
+        if not path.startswith("/api/"):
+            if self._serve_static(path, query):
+                return
+            return _send(self, {"error": "not found"}, 404)
+        if not self._authorized():
+            return _send(self, {"error": "unauthorized: send the "
+                                "per-launch token as Authorization: "
+                                "Bearer <token>"}, 401)
         try:
             if path == "/api/status":
                 return _send(self, {"app": "Styx", "version": __version__, "runtime": "ready",
                                     "workspace": state.workspace.root, "provider": state.settings.get("provider"),
                                     "permission_mode": state.settings.get("permission_mode"),
                                     "task": state.current_task})
+            if path == "/api/overview":
+                return _send(self, self._overview(state))
+            if path == "/api/checkpoints":
+                from styx_harness.checkpoints import CheckpointManager
+
+                manager = CheckpointManager(state.workspace.root,
+                                            _data_dir(state))
+                return _send(self, {"available": manager.available(),
+                                    "checkpoints": [
+                                        {"id": item.id,
+                                         "created_at": item.created_at,
+                                         "label": item.label,
+                                         "files": item.files}
+                                        for item in manager.list()]})
+            if path == "/api/inbox":
+                store = _learning_store(state)
+                return _send(self, {"pending": store.pending()})
+            if path == "/api/journey":
+                store = _learning_store(state)
+                return _send(self, {"journey": store.journey()})
+            if path == "/api/context":
+                return _send(self, self._context(state))
+            if path == "/api/memory/bounded":
+                from styx_harness.instructions import (
+                    MEMORY_CAPS, MEMORY_FILENAMES, MemoryInbox)
+
+                inbox = MemoryInbox(_data_dir(state),
+                                    styx_home=_profile(state).home)
+                files = {}
+                for kind, filename in MEMORY_FILENAMES.items():
+                    text = inbox.read_memory(kind)
+                    files[kind] = {"filename": filename, "text": text,
+                                   "chars": len(text),
+                                   "cap": MEMORY_CAPS[kind]}
+                return _send(self, {"files": files,
+                                    "pending": inbox.pending()})
+            if path == "/api/skills":
+                return _send(self, self._skills(state))
+            if path == "/api/profiles":
+                from styx_harness.profiles import ProfileStore
+
+                store = ProfileStore()
+                return _send(self, {
+                    "current": state.profile_name,
+                    "profiles": [item.to_dict()
+                                 for item in store.list_profiles()]})
+            if path == "/api/cron":
+                from styx_harness.cronjobs import CronStore
+
+                store = CronStore(_profile(state).cron_dir)
+                return _send(self, {"jobs": store.load_jobs(),
+                                    "history": store.history(limit=20)})
+            if path == "/api/gateway":
+                from styx_harness.gateway import (
+                    GatewayStore, TelegramAdapter, WhatsAppAdapter)
+
+                store = GatewayStore(_profile(state).gateway_dir)
+                return _send(self, {
+                    "telegram": TelegramAdapter().status(),
+                    "whatsapp": WhatsAppAdapter().status(),
+                    "principals": [item.to_dict()
+                                   for item in store.principals()]})
             if path == "/api/workspace":
                 return _send(self, {"root": state.workspace.root, "files": state.list_tree()})
             if path == "/api/changes":
@@ -284,16 +524,16 @@ class Handler(BaseHTTPRequestHandler):
                 since = int(query.get("since", ["0"])[0])
                 return _send(self, {"events": state.bus.after(since)})
             if path == "/api/sessions":
-                sessions = SessionManager(state.data_dir)
+                sessions = SessionManager(_data_dir(state))
                 return _send(self, {"sessions": sessions.list_sessions()})
             if path.startswith("/api/sessions/"):
-                sessions = SessionManager(state.data_dir)
+                sessions = SessionManager(_data_dir(state))
                 return _send(self, sessions.load(path.rsplit("/", 1)[-1]))
             if path == "/api/memory":
-                store = JsonMemoryStore(os.path.join(state.data_dir, "memory.json"))
+                store = JsonMemoryStore(os.path.join(_data_dir(state), "memory.json"))
                 return _send(self, {"entries": [e.__dict__ for e in store.list_entries()]})
             if path == "/api/audit":
-                audit = AuditLogger(os.path.join(state.data_dir, "audit.jsonl"))
+                audit = AuditLogger(os.path.join(_data_dir(state), "audit.jsonl"))
                 events = audit.read_all()[-200:]
                 return _send(self, {"events": events})
             if path == "/api/settings":
@@ -329,8 +569,70 @@ class Handler(BaseHTTPRequestHandler):
         state = self._state()
         parsed = urlparse(self.path)
         path = parsed.path
+        if not self._authorized():
+            return _send(self, {"error": "unauthorized"}, 401)
         data = _read_json(self)
         try:
+            if path == "/api/checkpoints/restore":
+                if data.get("confirm") is not True:
+                    return _send(self, {"error": "restore requires "
+                                        "confirm true; it rewrites "
+                                        "workspace files"}, 400)
+                from styx_harness.checkpoints import (
+                    CheckpointError, CheckpointManager)
+
+                manager = CheckpointManager(state.workspace.root,
+                                            _data_dir(state))
+                target = str(data.get("id", ""))
+                matches = [item.id for item in manager.list()
+                           if item.id.startswith(target) and target]
+                if len(matches) == 1:
+                    target = matches[0]
+                try:
+                    result = manager.restore(target)
+                except CheckpointError as exc:
+                    return _send(self, {"error": str(exc)}, 400)
+                state.take_baseline()
+                state.bus.emit("checkpoint.restored",
+                               payload={"id": result.get("restored", "")})
+                return _send(self, result)
+            if path.startswith("/api/inbox/"):
+                proposal_id = path.rsplit("/", 1)[-1]
+                decision = data.get("decision", "")
+                if decision not in ("approve", "reject"):
+                    return _send(self, {"error": "decision must be "
+                                        "approve or reject"}, 400)
+                store = _learning_store(state)
+                try:
+                    entry = (store.approve(proposal_id)
+                             if decision == "approve"
+                             else store.reject(proposal_id))
+                except ValueError as exc:
+                    return _send(self, {"error": str(exc)}, 400)
+                state.bus.emit("inbox." + decision,
+                               payload={"id": entry.get("id", "")})
+                return _send(self, {"resolved": entry.get("id", ""),
+                                    "decision": decision,
+                                    "entry": entry})
+            if path == "/api/profiles/use":
+                if state.current_task.get("status") == "running":
+                    return _send(self, {"error": "cannot switch "
+                                        "profile while a task runs"}, 409)
+                from styx_harness.profiles import ProfileStore
+
+                name = str(data.get("name", "")).strip()
+                try:
+                    profile = ProfileStore().resolve(name)
+                except ValueError as exc:
+                    return _send(self, {"error": str(exc)}, 400)
+                if not profile.exists:
+                    return _send(self, {"error": "profile %r does not "
+                                        "exist; create it with "
+                                        "styx profile create" % name}, 404)
+                state.profile_name = profile.name
+                state.bus.emit("profile.switched",
+                               payload={"profile": profile.name})
+                return _send(self, {"profile": profile.to_dict()})
             if path == "/api/workspace/open":
                 new_root = data.get("path", "")
                 if not new_root or not os.path.isdir(new_root):
@@ -413,7 +715,7 @@ class Handler(BaseHTTPRequestHandler):
                 del state.pending_approvals[approval_id]
                 return _send(self, {"resolved": approval_id, "decision": verdict})
             if path == "/api/memory":
-                store = JsonMemoryStore(os.path.join(state.data_dir, "memory.json"))
+                store = JsonMemoryStore(os.path.join(_data_dir(state), "memory.json"))
                 entry = store.add(data.get("kind", "note"), data.get("text", ""), source="desktop")
                 state.bus.emit("memory.created", payload={"id": entry.id})
                 return _send(self, entry.__dict__)
@@ -453,10 +755,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_DELETE(self):
         state = self._state()
+        if not self._authorized():
+            return _send(self, {"error": "unauthorized"}, 401)
         parsed = urlparse(self.path)
         if parsed.path.startswith("/api/memory/"):
             entry_id = parsed.path.rsplit("/", 1)[-1]
-            store = JsonMemoryStore(os.path.join(state.data_dir, "memory.json"))
+            store = JsonMemoryStore(os.path.join(_data_dir(state), "memory.json"))
             if store.delete(entry_id):
                 state.bus.emit("memory.deleted", payload={"id": entry_id})
                 return _send(self, {"deleted": entry_id})
@@ -464,13 +768,21 @@ class Handler(BaseHTTPRequestHandler):
         return _send(self, {"error": "unknown api"}, 404)
 
 
-def serve(port: int = 18766, workspace: str = "./workspace", data_dir: str = "./data"):
+def serve(port: int = 18766, workspace: str = "./workspace",
+          data_dir: str = "./data", token: str = ""):
     global STATE
     STATE = AppState(workspace, data_dir)
+    # Per-launch auth token: from the environment (Electron passes
+    # one it generated) or generated here. Never written to disk.
+    STATE.token = token or os.environ.get("STYX_DESKTOP_TOKEN", "") \
+        or secrets.token_urlsafe(24)
     STATE.bus.emit("runtime.ready", payload={"workspace": STATE.workspace.root, "version": __version__})
     server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
     print("Styx runtime server at http://127.0.0.1:%d (localhost only)" % port)
+    print("Desktop UI: http://127.0.0.1:%d/?token=%s" % (port, STATE.token))
     print("Workspace: %s" % STATE.workspace.root)
+    print("First run is local-only: default provider is the offline "
+          "mock; provider keys come from the environment only.")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
@@ -482,8 +794,11 @@ def main():
     parser.add_argument("--port", type=int, default=18766)
     parser.add_argument("--workspace", default="./workspace")
     parser.add_argument("--data-dir", default="./data")
+    parser.add_argument("--token", default="",
+                        help="per-launch API token (default: "
+                             "STYX_DESKTOP_TOKEN or generated)")
     args = parser.parse_args()
-    serve(port=args.port, workspace=args.workspace, data_dir=args.data_dir)
+    serve(port=args.port, workspace=args.workspace, data_dir=args.data_dir, token=args.token)
 
 
 if __name__ == "__main__":

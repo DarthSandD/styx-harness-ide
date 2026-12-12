@@ -191,13 +191,65 @@ def build_provider(config: StyxConfig, mock_script: list[dict] | None = None):
         % config.provider)
 
 
-def cli_approval_callback(command_or_key: str, cwd: str, risk: str, reasons: list[str]):
-    print("\nApproval required (%s risk)." % risk)
-    print("Exact command or key: %s" % command_or_key)
-    print("Working directory: %s" % cwd)
+def format_status_line(config, runtime, messages=None) -> str:
+    """One-line status: model, mode, context estimate, cost.
+
+    Cost is shown only when the provider reported it or local rates
+    are configured; otherwise it says unknown, never invented.
+    """
+    model = config.effective_model() or "not set"
+    context = "context ?"
+    engine = getattr(runtime, "context_engine", None)
+    if engine is not None:
+        try:
+            current = messages or runtime.state.messages or \
+                engine.initial_messages("status",
+                                        plan_mode=config.permission_mode == "plan")
+            report = engine.report(current, runtime._tool_schemas())
+            if report["window_tokens"]:
+                context = "context ~%d/%d (%.1f%%)" % (
+                    report["total_tokens"], report["window_tokens"],
+                    report["fraction"] * 100)
+            else:
+                context = "context ~%d" % report["total_tokens"]
+        except Exception:
+            context = "context ?"
+    state = getattr(runtime, "state", None)
+    if state is not None and getattr(state, "cost_known", False):
+        cost = "cost USD %.6f" % state.cost_usd
+    else:
+        cost = "cost unknown"
+    tokens = ""
+    if state is not None and getattr(state, "usage", None):
+        total = int(state.usage.get("total_tokens", 0) or 0)
+        if total:
+            tokens = " tokens %d" % total
+    return "[styx] %s/%s mode=%s %s %s%s profile=%s" % (
+        config.provider, model, config.permission_mode, context,
+        cost, tokens, getattr(config, "profile", "default"))
+
+
+def cli_approval_callback(command_or_key: str, cwd: str, risk: str,
+                          reasons: list[str], detail: dict | None = None):
+    print("\n+-- Approval required (%s risk) ----------------" % risk)
+    if detail and detail.get("subagent"):
+        print("| From: %s" % detail["subagent"])
+    if detail and detail.get("tool"):
+        print("| Tool: %s%s" % (detail["tool"],
+              ("  " + detail["path"]) if detail.get("path") else ""))
+    print("| Exact command or key: %s" % command_or_key)
+    print("| Working directory: %s" % cwd)
     if reasons:
-        print("Why: %s" % "; ".join(reasons))
-    print("Approving covers this exact command or key only.")
+        print("| Why: %s" % "; ".join(reasons))
+    if detail and detail.get("diff"):
+        print("| --- exact change ---")
+        for line in detail["diff"].splitlines()[:60]:
+            print("| " + line)
+        if len(detail["diff"].splitlines()) > 60:
+            print("| ... diff truncated for display; the key above "
+                  "binds the full exact content")
+    print("| Approving covers this exact command or key only.")
+    print("+------------------------------------------------")
     answer = input("Approve? [yes/no/cancel]: ").strip().lower()
     if answer in ("yes", "y"):
         return True
@@ -809,6 +861,7 @@ def cmd_sessions(args) -> int:
         print(result["summary"])
         print("Session: %s  Status: %s"
               % (result["session_id"], result["status"]))
+        print(format_status_line(config, runtime, messages))
         return 0 if result.get("status") == "finished" else 1
     if args.action == "replay":
         if not args.session_id:
@@ -1770,11 +1823,43 @@ SLASH_HELP = """Slash commands:
   /gateway       gateway status (telegram, whatsapp seam)
   /plugins       list code plugins and refusals
   /mcp           list MCP servers and deferred tools
-  /model         show provider and model
+  /model [name]  show provider and model, or switch model mid-session
+  /status        status line: model, mode, context, cost
+  /commands      slash command palette (all commands)
   /exit          leave the REPL
+Typing a partial slash command (for example /mem) lists matches.
 Anything else is sent as a task. Approvals are exact, per command.
 Web tools (web_fetch, web_search) ask for exact approval showing
 the URL or query, unless a WebFetch/WebSearch allow rule covers it."""
+
+
+SLASH_COMMANDS = [
+    ("/help", "show slash help"), ("/commands", "slash command palette"),
+    ("/status", "model, mode, context, cost"),
+    ("/model", "show or switch model mid-session"),
+    ("/plan", "toggle plan mode"), ("/permissions", "mode and rules"),
+    ("/config", "settings scopes"), ("/checkpoints", "list checkpoints"),
+    ("/rewind", "restore files to a checkpoint"),
+    ("/context", "context budget by category"),
+    ("/skills", "skill library and curator state"),
+    ("/memory", "bounded memory and proposals"),
+    ("/inbox", "learning inbox approvals"), ("/learn", "distil into a proposal"),
+    ("/journey", "learning audit timeline"), ("/search", "search past sessions"),
+    ("/reflect", "reflect into the inbox"), ("/compact", "compact conversation"),
+    ("/agents", "subagent profiles"), ("/background", "background sessions"),
+    ("/profile", "active isolated profile"), ("/cron", "cron jobs"),
+    ("/recipes", "recipes"), ("/gateway", "gateway status"),
+    ("/plugins", "code plugins"), ("/mcp", "MCP servers and tools"),
+    ("/exit", "leave the REPL"),
+]
+
+
+def render_slash_palette(prefix: str = "") -> str:
+    rows = [(name, desc) for name, desc in SLASH_COMMANDS
+            if name.startswith(prefix)]
+    if not rows:
+        return "no slash command matches %s; /commands lists all" % prefix
+    return "\n".join("  %-14s %s" % row for row in rows)
 
 
 def cmd_repl(args) -> int:
@@ -1795,6 +1880,7 @@ def cmd_repl(args) -> int:
              config.permission_mode))
     if runtime.terminal.sandbox is not None:
         print(runtime.terminal.sandbox.describe())
+    print(format_status_line(config, runtime))
     print("Type /help for commands, /exit to leave.")
     messages = None
     while True:
@@ -1941,10 +2027,39 @@ def cmd_repl(args) -> int:
                             row["name"], row["scope"],
                             row["transport"],
                             ", ".join(row["tools"]) or "none"))
+            elif command == "/status":
+                print(format_status_line(config, runtime, messages))
+            elif command == "/commands":
+                print("Slash commands:")
+                print(render_slash_palette(rest.strip()))
             elif command == "/model":
-                print("Provider: %s  Model: %s"
-                      % (config.provider,
-                         config.effective_model() or "not set"))
+                if not rest.strip():
+                    print("Provider: %s  Model: %s"
+                          % (config.provider,
+                             config.effective_model() or "not set"))
+                    print("Switch mid-session with /model <name>. "
+                          "The conversation and approvals carry over; "
+                          "only the provider model changes.")
+                else:
+                    new_model = rest.strip()
+                    old_model = config.model
+                    config.model = new_model
+                    try:
+                        if config.provider.strip().lower() == "mock":
+                            # Keep the scripted sequence; the label
+                            # is the switch for the mock provider.
+                            pass
+                        else:
+                            runtime.provider = build_provider(config, None)
+                    except Exception as exc:
+                        config.model = old_model
+                        print("model switch failed, kept %s: %s"
+                              % (old_model or "not set", exc))
+                    else:
+                        print("Model switched to %s (provider %s). "
+                              "Conversation kept."
+                              % (config.effective_model(), config.provider))
+                        print(format_status_line(config, runtime, messages))
             elif command == "/context":
                 print(runtime.context_report(messages))
             elif command == "/skills":
@@ -2120,7 +2235,12 @@ def cmd_repl(args) -> int:
                         print("conversation already small; nothing "
                               "compacted")
             else:
-                print("unknown command %s; /help lists commands" % command)
+                matches = render_slash_palette(command)
+                if "no slash command matches" not in matches:
+                    print("Slash commands matching %s:" % command)
+                    print(matches)
+                else:
+                    print("unknown command %s; /help lists commands" % command)
             continue
         result = runtime.run(
             ask_callback=lambda q: input("Styx asks: %s\nYour answer: " % q),

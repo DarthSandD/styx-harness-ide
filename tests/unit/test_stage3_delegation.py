@@ -198,7 +198,10 @@ class ProfileTests(unittest.TestCase):
         tools = intersect_tools(
             ["read", "write", "bash", "code", "mcp_call"], general,
             None, "ask", ["src"])
-        self.assertEqual(tools, ["read", "write"])
+        # Stage 6: mcp_call is inherited (runtime drops it when the
+        # parent has no MCP servers); bash and code still drop under
+        # allowed_paths.
+        self.assertEqual(tools, ["mcp_call", "read", "write"])
 
 
 class AcceptanceTests(unittest.TestCase):

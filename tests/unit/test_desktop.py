@@ -79,6 +79,14 @@ class TestDesktop(unittest.TestCase):
                     time.sleep(0.2)
                 with open(os.path.join(ws, "hello.txt")) as handle:
                     self.assertEqual(handle.read().strip(), "Hello from Styx")
+                # The desktop now runs the shared CLI session service
+                # (checkpoints included), so wait for the task to
+                # finish before starting the next one.
+                for _ in range(50):
+                    if http_request("GET", base + "/status")["task"].get(
+                            "status") != "running":
+                        break
+                    time.sleep(0.2)
                 # Approval: medium command must wait, then execute exactly once after approve.
                 http_request("POST", base + "/task/start", {"task": "Approval test", "provider": "mock", "permission_mode": "ask",
                                                            "mock_script": [{"type": "terminal", "command": "sed -i 's/Hello/Goodbye/' hello.txt"}, {"type": "finish", "summary": "done"}]})
