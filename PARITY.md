@@ -64,6 +64,34 @@ any approval prompt. Evidence: 25 new stub-server tests (no live
 network) plus a scripted-provider CLI exercise in a scratch
 workspace; full suite 241 tests green.
 
+Stage 3 delegation built 2026-12-12: delegate tool with a
+structured envelope and summary-plus-metadata return, Markdown
+agent profiles (explore, plan, general, plus hidden system agents
+with deny-all or narrow policies) with trust-gated project
+profiles, permission intersection (child never exceeds parent,
+exact approvals routed to the parent callback with child
+identity), depth cap 2 and parallel cap 4 by default, budget caps
+(iterations, tokens, time, cost), cancellation propagation,
+worktree isolation (real git worktree at HEAD, labelled copy
+fallback for non-git workspaces, explicit merge-back with
+conflict refusal), background sessions as detached subprocesses
+with durable state, heartbeat and stall detection, schema-typed
+headless runs (JSON Schema subset validator, bounded repair,
+exit 3 on schema failure, JSON envelope), and tool-RPC code
+execution (Python script, tools.* over JSON lines through the
+same gates, intermediate data out of context). Study acceptance
+is covered by tests: three parallel read-only explorations return
+summaries only with the parent context small, a child is denied
+what the parent is denied and cannot use non-allowlisted tools,
+and depth, concurrency, budget, and cancellation caps hold. Live
+model run through Styx Router was not repeated: STYX_API_KEY is
+not set in this environment, so verification used scripted
+providers through the real runtime and CLI paths. Known limits:
+MCP tools are not inherited by children, a provider call in
+flight cannot be interrupted by cancellation, git worktrees do
+not include uncommitted parent changes, and code scripts with
+the sandbox off are bounded by exact approval like bash.
+
 ## Claude Code CLI capabilities
 
 | Capability | Styx stage | Status |
@@ -77,9 +105,9 @@ workspace; full suite 241 tests green.
 | Sandbox separate from approvals | 1 | done: off, workspace-write, read-only; bubblewrap verified, sandbox-exec untested on macOS |
 | Slash commands | 1 core set, grows per stage | done core set plus stage 2: context, skills, memory, compact |
 | Sessions, resume, continue | 0 event log + replay, 1 resume UX | done: list, show, replay, resume |
-| Headless/print mode, scriptable | 0 run, 3 schema-typed output | partial |
-| Model selection and switching | 0 provider/model flags, 2 roles | partial |
-| Subagents (Markdown definitions, fresh context, summary return) | 3 | pending |
+| Headless/print mode, scriptable | 0 run, 3 schema-typed output | done: styx run text and JSON envelope, --output-schema with bounded repair, exit 0 finished, 1 stopped, 3 schema-invalid |
+| Model selection and switching | 0 provider/model flags, 2 roles, 3 profile models | partial: provider/model flags and per-profile model for subagents (own provider instance, mock reuses parent); mid-session switching not built |
+| Subagents (Markdown definitions, fresh context, summary return) | 3 | done: delegate envelope, explore/plan/general plus user and trusted project profiles, hidden system agents, permission intersection, depth and parallel caps, budget caps, cancellation |
 | Skills (SKILL.md, progressive disclosure) | 2 load, 4 manage | done load: metadata index, body on invocation, trust-gated project skills; management stage 4 |
 | Hooks (deterministic, can deny) | 1 | done: Pre/PostToolUse, UserPromptSubmit, SessionStart/End, Stop |
 | Plan mode (permission state, plan file) | 1 | done |
@@ -89,8 +117,8 @@ workspace; full suite 241 tests green.
 | Compaction with re-injection from disk | 2 | done: prune then extractive summarize, task/plan/files re-injected, event recorded |
 | Checkpoints and rewind | 1 | done: shadow git, files-only restore |
 | Settings scopes | 1 | done: user, project, local, trust gating, config explain |
-| Background sessions | 3 | pending |
-| Worktree isolation | 3 | pending |
+| Background sessions | 3 | done: detached subprocess supervisor, durable state, heartbeat, stall detection, list/status/output/cancel, completion event |
+| Worktree isolation | 3 | done: git worktree at HEAD or labelled copy fallback, diff summary, explicit merge-back with conflict refusal, cleanup when unchanged |
 | Context inspector | 2 | done: styx context and /context, estimated tokens by category vs window |
 | Web fetch/search tools | 2 | done: web_fetch readable text with SSRF guard, web_search API provider plus keyless HTML fallback with honest failure, WebFetch(domain)/WebSearch(pattern) rules, exact approval by default, sandbox network-off fails closed |
 | Cost and usage reporting | 0 | done (unknown when provider hides cost) |
@@ -111,8 +139,8 @@ workspace; full suite 241 tests green.
 | Messaging gateway (Telegram, WhatsApp, in-chat approvals) | 5 | pending |
 | Isolated profiles | 5 | pending |
 | Durable cron jobs | 5 | pending |
-| Delegation to subagents | 3 | pending |
-| Tool-RPC code execution | 3 | pending |
+| Delegation to subagents | 3 | done: same delegate tool, envelope, caps, and permission intersection as the Claude Code row |
+| Tool-RPC code execution | 3 | done: code tool, Python script with tools.read/grep/glob/edit/write/bash over JSON lines through the same gates, stdout and result only into context |
 | Recipes and workflow DAG | 5 | pending |
 | Plugins and hooks | 1 hooks, 5 code plugins | hooks done, code plugins pending stage 5 |
 | Terminal backends (local, Docker, SSH) | 1 sandbox dial, later backends | sandbox dial done, Docker and SSH backends later |

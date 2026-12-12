@@ -37,3 +37,8 @@ auto_approve_medium: false
 auto_approve_high: false
 allow_network: false
 permission_mode: ask
+# Stage 3 delegation caps. Depth counts child levels below the root.
+delegation_enabled: true
+max_delegation_depth: 2
+max_parallel_children: 4
+code_tool_enabled: true

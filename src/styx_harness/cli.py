@@ -20,7 +20,26 @@ Usage:
   styx repomap --workspace ./workspace --budget 1024
   styx skills list | show <name>
   styx context --workspace ./workspace
+  styx agents list | show <name>
+  styx background start --task "..." --workspace ./workspace
+  styx background list | status <id> | output <id> | cancel <id>
+  styx worktree list | merge <id> [--force] | discard <id>
+  styx run --task "..." --output-format json
+  styx run --task "..." --output-schema schema.json
   styx version
+
+Delegation: the delegate tool runs subagent profiles (explore,
+plan, general, plus ~/.styx/agents/*.md and, in a trusted
+workspace, <workspace>/.styx/agents/*.md) with fresh context and
+permissions intersected with the parent. Only a summary plus
+metadata return. isolation=worktree edits land in an isolated
+checkout and merge back only through `styx worktree merge`.
+Background sessions are detached subprocesses with durable state
+under the data dir; they survive this CLI exiting. The code tool
+runs a Python script whose tools.* calls return over RPC through
+the same approval gates. Headless runs exit 0 only when finished,
+1 when stopped, 3 when the output schema is not satisfied after
+bounded repair retries.
 
 Settings scopes: ~/.styx/settings.json (user),
 <workspace>/.styx/settings.json (project), and
@@ -189,11 +208,28 @@ def make_runtime(config: StyxConfig, task: str, mock_script: list[dict] | None, 
         window_tokens=config.context_window_tokens,
         enable_skills=config.skills_enabled,
         enable_mcp=config.mcp_enabled)
+    from styx_harness.delegation import ProfileLibrary
+
+    profiles = ProfileLibrary.discover(
+        workspace.root, trusted=bool(loaded.trusted))
+    for warning in profiles.warnings:
+        print("Agents warning: %s" % warning, file=sys.stderr)
+
+    def provider_factory(child_config, profile):
+        # A profile model gets its own provider instance; the mock
+        # script is one shared sequence, so mock children reuse the
+        # parent provider instead of replaying the script.
+        if (child_config.provider or "").strip().lower() == "mock":
+            return None
+        return build_provider(child_config, None)
+
     runtime = AgentRuntime(config, provider, workspace, terminal, policy, sessions,
                            memory, audit, session, event_store=event_store,
                            rules=rules, hooks=hooks,
                            checkpoints=checkpoints, settings=loaded,
-                           context_engine=context_engine)
+                           context_engine=context_engine,
+                           profiles=profiles,
+                           provider_factory=provider_factory)
     if interactive:
         runtime.approval_callback = cli_approval_callback
     return runtime, sessions, memory
@@ -243,6 +279,10 @@ _ENV_FIELDS = {
     "STYX_SEARCH_URL_TEMPLATE": "search_url_template",
     "STYX_DATA_DIR": "data_dir",
     "STYX_SESSION_ID": "session_id",
+    "STYX_DELEGATION_ENABLED": "delegation_enabled",
+    "STYX_MAX_DELEGATION_DEPTH": "max_delegation_depth",
+    "STYX_MAX_PARALLEL_CHILDREN": "max_parallel_children",
+    "STYX_CODE_TOOL_ENABLED": "code_tool_enabled",
 }
 
 
@@ -318,11 +358,33 @@ def load_config(args) -> StyxConfig:
         config.web_allow_private = True
     if getattr(args, "search_api_url", ""):
         config.search_api_url = args.search_api_url
+    if getattr(args, "max_delegation_depth", None) is not None:
+        config.max_delegation_depth = args.max_delegation_depth
+    if getattr(args, "max_parallel_children", None) is not None:
+        config.max_parallel_children = args.max_parallel_children
+    if getattr(args, "no_delegation", False):
+        config.delegation_enabled = False
+    if getattr(args, "no_code_tool", False):
+        config.code_tool_enabled = False
     return config
 
 
 def cmd_run(args) -> int:
     config = load_config(args)
+    output_format = getattr(args, "output_format", "text") or "text"
+    output_schema = None
+    if getattr(args, "output_schema", ""):
+        try:
+            with open(args.output_schema, "r", encoding="utf-8") as handle:
+                output_schema = json.load(handle)
+        except (OSError, ValueError) as exc:
+            print("Styx: cannot load output schema: %s" % exc,
+                  file=sys.stderr)
+            return 2
+        if not isinstance(output_schema, dict):
+            print("Styx: output schema must be a JSON object",
+                  file=sys.stderr)
+            return 2
     mock_script = None
     if args.mock_script:
         with open(args.mock_script, "r", encoding="utf-8") as handle:
@@ -333,13 +395,14 @@ def cmd_run(args) -> int:
     except ValueError as exc:
         print("Styx: %s" % exc, file=sys.stderr)
         return 2
-    print("Styx: task: %s" % args.task)
-    print("Workspace: %s" % runtime.workspace.root)
-    print("Provider: %s" % config.provider)
-    print("Model: %s" % (config.effective_model() or "not set"))
-    print("Permission mode: %s" % config.permission_mode)
-    if runtime.terminal.sandbox is not None:
-        print(runtime.terminal.sandbox.describe())
+    if output_format != "json":
+        print("Styx: task: %s" % args.task)
+        print("Workspace: %s" % runtime.workspace.root)
+        print("Provider: %s" % config.provider)
+        print("Model: %s" % (config.effective_model() or "not set"))
+        print("Permission mode: %s" % config.permission_mode)
+        if runtime.terminal.sandbox is not None:
+            print(runtime.terminal.sandbox.describe())
     loaded = getattr(config, "loaded_settings", None)
     if loaded is not None:
         for warning in loaded.warnings:
@@ -351,28 +414,86 @@ def cmd_run(args) -> int:
         sys.stdout.write(delta)
         sys.stdout.flush()
 
-    if args.interactive or config.stream:
+    if output_format != "json" and (args.interactive or config.stream):
         runtime.stream_callback = on_delta
     result = runtime.run(
         ask_callback=(lambda q: input("Styx asks: %s\nYour answer: " % q))
         if args.interactive else None)
+    # Schema-typed headless output: validate the final answer and
+    # repair with bounded retries in the same session. Invalid
+    # after retries is an honest failure (exit 3), never a pass.
+    schema_errors: list = []
+    parsed_result = None
+    repairs = 0
+    if output_schema is not None:
+        from styx_harness.schema_output import check_answer, repair_prompt
+
+        parsed_result, schema_errors = check_answer(
+            result.get("summary", ""), output_schema)
+        max_repairs = int(getattr(args, "schema_repair_retries", 2) or 0)
+        while schema_errors and repairs < max_repairs \
+                and result.get("status") == "finished":
+            repairs += 1
+            result = runtime.run(
+                task=repair_prompt(output_schema, schema_errors),
+                messages=result.get("messages"))
+            parsed_result, schema_errors = check_answer(
+                result.get("summary", ""), output_schema)
     if streamed["any"]:
         print()
-    print("\n" + result["report"])
-    usage = result.get("usage", {})
-    print("Usage: %d input, %d output, %d total tokens" % (
-        usage.get("input_tokens", 0), usage.get("output_tokens", 0),
-        usage.get("total_tokens", 0)))
-    if result.get("cost_known"):
-        print("Cost: USD %.6f" % result.get("cost_usd", 0.0))
+    status = result.get("status", "stopped")
+    if output_schema is not None and schema_errors:
+        status = "schema_invalid"
+    if output_format == "json":
+        usage = result.get("usage", {})
+        envelope = {
+            "status": status,
+            "result": parsed_result if output_schema is not None
+                      and not schema_errors else result.get("summary", ""),
+            "summary": result.get("summary", ""),
+            "usage": usage,
+            "cost_usd": result.get("cost_usd")
+                        if result.get("cost_known") else None,
+            "cost_known": bool(result.get("cost_known")),
+            "session_id": result.get("session_id", ""),
+            "event_log_path": result.get("event_log_path", ""),
+            "tool_calls": result.get("tool_calls", 0),
+            "tools_used": result.get("tools_used", {}),
+            "iterations": result.get("iterations", 0),
+            "failures": result.get("failures", []),
+            "schema_valid": (not schema_errors)
+                            if output_schema is not None else None,
+            "schema_errors": schema_errors,
+            "schema_repairs": repairs,
+        }
+        print(json.dumps(envelope, indent=2, sort_keys=True))
     else:
-        print("Cost: unknown")
-    print("Session: %s" % result["session_id"])
-    print("Event log: %s" % result.get("event_log_path", ""))
-    # Scriptable contract: only a finished session exits 0. A stopped
-    # session (provider error, budget, stuck, cancelled) exits 1 so
-    # headless callers and CI can tell failure from success.
-    return 0 if result.get("status") == "finished" else 1
+        print("\n" + result["report"])
+        usage = result.get("usage", {})
+        print("Usage: %d input, %d output, %d total tokens" % (
+            usage.get("input_tokens", 0), usage.get("output_tokens", 0),
+            usage.get("total_tokens", 0)))
+        if result.get("cost_known"):
+            print("Cost: USD %.6f" % result.get("cost_usd", 0.0))
+        else:
+            print("Cost: unknown")
+        print("Session: %s" % result["session_id"])
+        print("Event log: %s" % result.get("event_log_path", ""))
+        if output_schema is not None:
+            if schema_errors:
+                print("Output schema: invalid after %d repair "
+                      "attempt(s): %s"
+                      % (repairs, "; ".join(schema_errors)),
+                      file=sys.stderr)
+            else:
+                print("Output schema: valid (%d repair attempt(s))"
+                      % repairs)
+    # Scriptable contract: only a finished, schema-valid session
+    # exits 0. Stopped exits 1, schema-invalid exits 3, usage
+    # errors exit 2, so headless callers can tell them apart.
+    if status == "schema_invalid":
+        return 3
+    return 0 if status == "finished" else 1
 
 
 def cmd_demo(args) -> int:
@@ -552,6 +673,16 @@ def _add_global_args(target, suppress: bool) -> None:
                         help="allow web_fetch to private/loopback addresses (local development only)")
     target.add_argument("--search-api-url", default=default,
                         help="search API endpoint for web_search (key from STYX_SEARCH_API_KEY)")
+    target.add_argument("--max-delegation-depth", type=int,
+                        default=None if not suppress else argparse.SUPPRESS,
+                        help="subagent depth cap (default 2)")
+    target.add_argument("--max-parallel-children", type=int,
+                        default=None if not suppress else argparse.SUPPRESS,
+                        help="parallel subagent cap per parent (default 4)")
+    target.add_argument("--no-delegation", action="store_true",
+                        default=argparse.SUPPRESS if suppress else False)
+    target.add_argument("--no-code-tool", action="store_true",
+                        default=argparse.SUPPRESS if suppress else False)
 
 
 
@@ -697,6 +828,211 @@ def cmd_context(args) -> int:
         engine.close()
 
 
+def cmd_agents(args) -> int:
+    config = load_config(args)
+    loaded = getattr(config, "loaded_settings", None)
+    from styx_harness.delegation import ProfileLibrary
+
+    library = ProfileLibrary.discover(
+        os.path.abspath(config.workspace),
+        trusted=bool(loaded.trusted) if loaded is not None else False)
+    for warning in library.warnings:
+        print("Warning: %s" % warning, file=sys.stderr)
+    if args.action == "list":
+        for profile in library.delegatable():
+            print("%s  [%s] %s" % (profile.name, profile.source,
+                                   profile.description[:120]))
+        for name in sorted(library.profiles):
+            profile = library.profiles[name]
+            if profile.hidden:
+                print("%s  [system, hidden, not delegatable] %s"
+                      % (profile.name, profile.description[:100]))
+        return 0
+    if args.action == "show":
+        profile = library.get(args.name)
+        if profile is None:
+            print("Styx: unknown agent profile %r" % args.name,
+                  file=sys.stderr)
+            return 1
+        print("name: %s" % profile.name)
+        print("description: %s" % profile.description)
+        print("source: %s%s" % (profile.source,
+                                " (%s)" % profile.path
+                                if profile.path else ""))
+        print("model: %s" % (profile.model or "(parent model)"))
+        print("tools: %s" % (", ".join(profile.tools)
+                             if profile.tools is not None
+                             else "(inherit parent, intersected)"))
+        print("permission_mode: %s"
+              % (profile.permission_mode or "(inherit parent)"))
+        print("skills: %s" % (", ".join(profile.skills) or "none"))
+        print("isolation: %s" % (profile.isolation or "none"))
+        print("hidden: %s" % ("yes" if profile.hidden else "no"))
+        if profile.body:
+            print("\n%s" % profile.body)
+        return 0
+    print("unknown agents action", file=sys.stderr)
+    return 2
+
+
+def _background_inner_argv(args, config) -> list:
+    argv = ["run", "--task", args.task,
+            "--workspace", os.path.abspath(config.workspace),
+            "--data-dir", os.path.abspath(config.data_dir),
+            "--provider", config.provider,
+            "--permission-mode", config.permission_mode,
+            "--sandbox", config.sandbox]
+    if config.model:
+        argv += ["--model", config.model]
+    if config.base_url:
+        argv += ["--base-url", config.base_url]
+    if getattr(args, "mock_script", ""):
+        argv += ["--mock-script",
+                 os.path.abspath(args.mock_script)]
+    if config.auto_approve_medium:
+        argv.append("--auto-approve-medium")
+    if config.auto_approve_high:
+        argv.append("--auto-approve-high")
+    if config.allow_network:
+        argv.append("--allow-network")
+    if config.trust_workspace:
+        argv.append("--trust-workspace")
+    if config.sandbox_required:
+        argv.append("--sandbox-required")
+    if getattr(args, "output_format", "text") == "json":
+        argv += ["--output-format", "json"]
+    if getattr(args, "output_schema", ""):
+        argv += ["--output-schema",
+                 os.path.abspath(args.output_schema)]
+    return argv
+
+
+def cmd_background(args) -> int:
+    config = load_config(args)
+    from styx_harness.background import (
+        DEFAULT_STALL_SECONDS, cancel_background, list_states,
+        load_state, read_output, refresh_status, start_background)
+
+    stall = getattr(args, "stall_seconds", None) \
+        or DEFAULT_STALL_SECONDS
+    if args.action == "start":
+        if not getattr(args, "task", ""):
+            print("background start needs --task", file=sys.stderr)
+            return 2
+        state = start_background(
+            config.data_dir,
+            _background_inner_argv(args, config), task=args.task)
+        print("Background session %s started (pid %s)."
+              % (state["id"], state["pid"]))
+        print("Status: styx background status %s" % state["id"])
+        print("Output: styx background output %s" % state["id"])
+        return 0
+    if args.action == "list":
+        states = list_states(config.data_dir, stall_seconds=stall)
+        if not states:
+            print("no background sessions")
+            return 0
+        for state in states:
+            print("%s  %s  %s" % (state["id"], state["status"],
+                                  state.get("task", "")[:80]))
+        return 0
+    if not getattr(args, "background_id", ""):
+        print("background %s needs a session id" % args.action,
+              file=sys.stderr)
+        return 2
+    try:
+        if args.action == "status":
+            view = refresh_status(
+                config.data_dir,
+                load_state(config.data_dir, args.background_id),
+                stall_seconds=stall)
+            print(json.dumps(view, indent=2, sort_keys=True,
+                             default=str))
+            return 0
+        if args.action == "output":
+            sys.stdout.write(read_output(config.data_dir,
+                                         args.background_id))
+            return 0
+        if args.action == "cancel":
+            result = cancel_background(config.data_dir,
+                                       args.background_id)
+            if result["ok"]:
+                print("Background session %s cancelled."
+                      % args.background_id)
+                return 0
+            print("Styx: %s" % result["error"], file=sys.stderr)
+            return 1
+    except (OSError, ValueError) as exc:
+        print("Styx: background session not found: %s" % exc,
+              file=sys.stderr)
+        return 1
+    print("unknown background action", file=sys.stderr)
+    return 2
+
+
+def cmd_background_worker(args) -> int:
+    """Detached worker entry; not a user-facing command."""
+    config = load_config(args)
+    from styx_harness.background import run_worker
+
+    def run_inner(argv):
+        inner_args = build_parser().parse_args(argv)
+        return _dispatch(inner_args)
+
+    return run_worker(config.data_dir, args.background_id, run_inner)
+
+
+def cmd_worktree(args) -> int:
+    config = load_config(args)
+    from styx_harness.worktree import (
+        cleanup, diff_summary, list_records, load_record, merge_back)
+
+    if args.action == "list":
+        records = list_records(config.data_dir)
+        if not records:
+            print("no isolated worktrees")
+            return 0
+        for record in records:
+            diff = diff_summary(record) \
+                if os.path.isdir(record.get("path", "")) else \
+                {"summary": "checkout missing"}
+            print("%s  %s  %s  %s" % (
+                record["id"], record["kind"], record["status"],
+                diff["summary"]))
+            print("  path: %s" % record["path"])
+        return 0
+    if not getattr(args, "worktree_id", ""):
+        print("worktree %s needs an id" % args.action,
+              file=sys.stderr)
+        return 2
+    try:
+        if args.action == "merge":
+            result = merge_back(config.data_dir, args.worktree_id,
+                                force=bool(getattr(args, "force", False)))
+            if not result["ok"]:
+                print("Styx: %s" % result["error"], file=sys.stderr)
+                return 1
+            print("Merged worktree %s into %s"
+                  % (args.worktree_id, config.workspace))
+            for item in result["applied"]:
+                print("  %s" % item)
+            if not result["applied"]:
+                print("  no file changes to apply")
+            return 0
+        if args.action == "discard":
+            record = load_record(config.data_dir, args.worktree_id)
+            removed = cleanup(config.data_dir, record)
+            print("Discarded worktree %s (%s)"
+                  % (args.worktree_id,
+                     "removed" if removed else "already gone"))
+            return 0
+    except (OSError, ValueError) as exc:
+        print("Styx: worktree not found: %s" % exc, file=sys.stderr)
+        return 1
+    print("unknown worktree action", file=sys.stderr)
+    return 2
+
+
 SLASH_HELP = """Slash commands:
   /help          show this help
   /plan          toggle plan mode (read-only, plan file output)
@@ -708,6 +1044,8 @@ SLASH_HELP = """Slash commands:
   /skills        list skills (metadata only until invoked)
   /memory        show bounded memory and pending proposals
   /compact       compact the conversation now, with re-injection
+  /agents        list delegatable subagent profiles
+  /background    list background sessions
   /model         show provider and model
   /exit          leave the REPL
 Anything else is sent as a task. Approvals are exact, per command.
@@ -790,6 +1128,20 @@ def cmd_repl(args) -> int:
                         print("Restored %s" % result["restored"][:12])
                     except Exception as exc:
                         print("rewind failed: %s" % exc)
+            elif command == "/agents":
+                for profile in runtime.profiles.delegatable():
+                    print("%s  [%s] %s" % (profile.name,
+                                           profile.source,
+                                           profile.description[:100]))
+            elif command == "/background":
+                from styx_harness.background import list_states
+
+                states = list_states(config.data_dir)
+                if not states:
+                    print("no background sessions")
+                for state in states:
+                    print("%s  %s  %s" % (state["id"], state["status"],
+                                          state.get("task", "")[:80]))
             elif command == "/model":
                 print("Provider: %s  Model: %s"
                       % (config.provider,
@@ -867,6 +1219,12 @@ def build_parser() -> argparse.ArgumentParser:
     _add_global_args(run_p, suppress=True)
     run_p.add_argument("--task", required=True)
     run_p.add_argument("--mock-script", default="")
+    run_p.add_argument("--output-format", choices=["text", "json"],
+                       default="text",
+                       help="json prints one envelope object for scripting")
+    run_p.add_argument("--output-schema", default="",
+                       help="JSON Schema file the final answer must match")
+    run_p.add_argument("--schema-repair-retries", type=int, default=2)
     run_p.set_defaults(func=cmd_run)
 
     demo_p = sub.add_parser("demo", help="Run the safe mock demo")
@@ -922,23 +1280,67 @@ def build_parser() -> argparse.ArgumentParser:
     ckpt_p.add_argument("checkpoint_id", nargs="?", default="")
     ckpt_p.set_defaults(func=cmd_checkpoints)
 
+    agents_p = sub.add_parser("agents", help="List or show subagent profiles")
+    _add_global_args(agents_p, suppress=True)
+    agents_p.add_argument("action", choices=["list", "show"])
+    agents_p.add_argument("name", nargs="?", default="")
+    agents_p.set_defaults(func=cmd_agents)
+
+    bg_p = sub.add_parser("background", help="Background sessions: start, list, status, output, cancel")
+    _add_global_args(bg_p, suppress=True)
+    bg_p.add_argument("action",
+                      choices=["start", "list", "status", "output",
+                               "cancel"])
+    bg_p.add_argument("background_id", nargs="?", default="")
+    bg_p.add_argument("--task", default="")
+    bg_p.add_argument("--mock-script", default="")
+    bg_p.add_argument("--output-format", choices=["text", "json"],
+                      default="text")
+    bg_p.add_argument("--output-schema", default="")
+    bg_p.add_argument("--stall-seconds", type=float, default=None)
+    bg_p.set_defaults(func=cmd_background)
+
+    worker_p = sub.add_parser("background-worker",
+                              help=argparse.SUPPRESS)
+    _add_global_args(worker_p, suppress=True)
+    worker_p.add_argument("background_id")
+    worker_p.set_defaults(func=cmd_background_worker)
+
+    wt_p = sub.add_parser("worktree", help="Isolated child checkouts: list, merge, discard")
+    _add_global_args(wt_p, suppress=True)
+    wt_p.add_argument("action", choices=["list", "merge", "discard"])
+    wt_p.add_argument("worktree_id", nargs="?", default="")
+    wt_p.add_argument("--force", action="store_true",
+                      help="merge even when the parent changed since baseline")
+    wt_p.set_defaults(func=cmd_worktree)
+
     trust_p = sub.add_parser("trust", help="Trust this workspace for project hooks and allow rules")
     _add_global_args(trust_p, suppress=True)
     trust_p.set_defaults(func=cmd_trust)
     return parser
 
 
-def main(argv=None) -> int:
-    args = build_parser().parse_args(argv)
+def _dispatch(args) -> int:
     # demo needs task/mock_script attributes that cmd_run reads
     if args.command == "demo":
         args.task = ""
         args.mock_script = ""
+        args.output_format = "text"
+        args.output_schema = ""
+        args.schema_repair_retries = 2
     if args.command in ("config", "checkpoints", "trust", "repomap",
-                        "skills", "context", "memory"):
-        args.task = ""
-        args.mock_script = ""
+                        "skills", "context", "memory", "agents",
+                        "worktree", "background-worker"):
+        if not hasattr(args, "task"):
+            args.task = ""
+        if not hasattr(args, "mock_script"):
+            args.mock_script = ""
     return args.func(args)
+
+
+def main(argv=None) -> int:
+    args = build_parser().parse_args(argv)
+    return _dispatch(args)
 
 
 if __name__ == "__main__":

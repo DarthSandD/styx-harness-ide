@@ -331,6 +331,91 @@ serves, without sending a key in that request.
   blocks, challenges, or returns no parseable results, the tool
   returns a structured error. Results are never invented.
 
+## Stage 3: delegation
+
+- Subagent tool: `delegate` takes a structured envelope (objective,
+  context, profile, allowed tools, allowed paths, budget of
+  iterations/tokens/time/cost, isolation, optional output schema,
+  verification requirement). The child runs with fresh context; only
+  its final summary (capped) plus metadata (status, tokens, cost,
+  duration, tools used, child session id) return to the parent. The
+  child transcript never enters parent context, and child usage
+  counts against the parent budget and report.
+- Agent profiles are Markdown files with frontmatter (name,
+  description, model, tools allowlist, permission mode, skills,
+  isolation) in `~/.styx/agents/*.md`, plus
+  `<workspace>/.styx/agents/*.md` only when the workspace is trusted.
+  Built-ins: `explore` (read-only), `plan` (read-only plus a plan
+  file), `general` (parent tools, intersected). Hidden system
+  agents (`compaction`, `title`, `reflection`) carry deny-all or
+  narrow tool policies and are never offered to the model.
+  `styx agents list|show <name>` and REPL `/agents` inspect them;
+  the parent prompt lists delegatable name plus description only.
+- Permission inheritance is intersection, never union: child mode is
+  the stricter of parent and profile, child tools are parent tools
+  intersect profile allowlist intersect envelope allowlist, and
+  `allowed_paths` additionally removes bash and code (a shell can
+  read any path). Exact approvals inside a child route to the parent
+  approval callback with the child identity shown; approvals are
+  fresh, not inherited hashes. The hard floor (for example `git
+  push` blocked, secret redaction) applies unchanged. Depth cap
+  (default 2, `--max-delegation-depth`) and parallel cap (default
+  4 per parent, `--max-parallel-children`) are enforced by the
+  harness; several `delegate` calls in one turn run concurrently
+  and results come back in call order. One child failing does not
+  kill its siblings. Cancellation propagates to active children;
+  a provider call already in flight cannot be interrupted, and a
+  time-budget expiry cancels the child and reports honestly even
+  if the provider ignores it. MCP tools are not inherited by
+  children in Stage 3.
+- Worktree isolation: `isolation: "worktree"` gives the child a
+  real `git worktree` at HEAD when the workspace is a git root
+  (uncommitted parent changes are not included, and the metadata
+  says so), or a plain directory copy, labelled `copy`, otherwise.
+  The parent gets a diff summary and the checkout path. Merge-back
+  is explicit only: `styx worktree list|merge <id> [--force]|discard
+  <id>`. A merge refuses when the parent changed the same file
+  since the baseline, listing conflicts instead of overwriting.
+  Checkouts with no changes are cleaned up automatically; changed
+  ones are kept for merge.
+- Background sessions: `styx background start --task "..."` spawns
+  a detached subprocess running the same CLI, with durable state,
+  an output log, and a heartbeat under `<data-dir>/background/`.
+  It survives the starting CLI exiting. `styx background list`,
+  `status <id>`, `output <id>`, and `cancel <id>` supervise it;
+  status reports `stalled` when the process is alive but the
+  heartbeat is stale, and completion is recorded in the state file
+  and as an event-store event. REPL `/background` lists them.
+  Approvals in a background session have no terminal: use allow
+  rules or auto-approve flags, or the gated action is blocked and
+  recorded, never waved through.
+- Schema-typed headless runs: `styx run --output-format json`
+  prints one envelope (status, result, summary, usage, cost,
+  session id, tools used, failures) for scripting.
+  `--output-schema schema.json` validates the final answer against
+  a JSON Schema subset (type, properties, required, enum, const,
+  items, additionalProperties, bounds, pattern) with bounded repair
+  retries (`--schema-repair-retries`, default 2). Exit codes: 0
+  finished and schema-valid, 1 stopped, 2 usage error, 3 schema
+  invalid after repairs. The same schema validation and repair
+  apply to a delegate envelope `output_schema`.
+- Tool-RPC code execution: the `code` tool runs one Python script
+  in a subprocess; `tools.read/grep/glob/edit/write/bash` inside
+  the script call back over stdin/stdout JSON lines and pass the
+  same rule, hook, and exact-approval gates as direct calls.
+  Intermediate data stays in the script; only printed stdout and an
+  optional JSON-serializable `result` variable enter context. The
+  script itself needs exact approval bound to its hash (unless a
+  `Code` rule allows it), is blocked in plan and observe modes,
+  runs under the sandbox dial when configured, and does not
+  receive provider API keys in its environment. With the sandbox
+  off, direct file access from the script is bounded by that
+  approval, exactly like an approved bash command.
+- Switches: `--no-delegation`, `--no-code-tool`, or the matching
+  `STYX_DELEGATION_ENABLED` / `STYX_CODE_TOOL_ENABLED` environment
+  variables. An untrusted workspace cannot raise the delegation
+  caps or switch these on through settings.
+
 ## Permission modes
 
 - Observe: read, glob, and grep run; edit, write, and mutating bash

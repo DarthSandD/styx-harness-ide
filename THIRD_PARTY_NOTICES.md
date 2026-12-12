@@ -82,3 +82,17 @@ search parsing are original stdlib-only implementations. All
 Stage 2 code in this repository is an original implementation
 written for Styx; no third-party code, prompts, or assets were
 copied.
+
+## Stage 3 mechanisms, 2026-12-12
+
+Stage 3 took mechanisms, not code: subagent delegation with fresh
+context and summary return, agent profiles as Markdown with
+frontmatter (prompt plus model plus tool allowlist plus permission
+mode), hidden system agents with narrow tool policies, worktree
+isolation with explicit merge-back, background sessions with a
+supervisor, schema-typed headless output with repair retries, and
+tool-RPC code execution where a script calls harness tools through
+a gated channel (Hermes, MIT; OpenCode, MIT; OpenHands, MIT;
+Claude Code proprietary, concepts only). All Stage 3 code in this
+repository is an original implementation written for Styx; no
+third-party code, prompts, or assets were copied.
