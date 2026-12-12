@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import uuid
 from datetime import datetime, timezone
 
@@ -44,7 +45,10 @@ class SessionManager:
     def save(self, session: dict) -> dict:
         session["updated_at"] = datetime.now(timezone.utc).isoformat()
         path = self.path_for(session["id"])
-        tmp = path + ".tmp"
+        # Parallel subagents save sessions concurrently; a shared
+        # tmp name races on rename.
+        tmp = "%s.tmp.%d.%d" % (path, os.getpid(),
+                                threading.get_ident())
         with open(tmp, "w", encoding="utf-8") as handle:
             json.dump(session, handle, indent=2, sort_keys=True)
             handle.write("\n")

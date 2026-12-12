@@ -129,6 +129,8 @@ class ContextEngine:
         self.workspace = workspace
         self.data_dir = data_dir
         self.trusted = trusted
+        self.user_home = user_home
+        self.settings_values = settings_values or {}
         self.window_tokens = int(window_tokens or 0)
         self.warnings: list[str] = []
 

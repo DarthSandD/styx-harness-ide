@@ -201,6 +201,10 @@ class EventStore:
                 system_prompt = payload.get("system_prompt")
                 if system_prompt:
                     messages.append({"role": "system", "content": system_prompt})
+                system_extra = payload.get("system_extra")
+                if system_extra:
+                    messages.append({"role": "system",
+                                     "content": system_extra})
                 task = payload.get("task")
                 if task:
                     messages.append({"role": "user", "content": task})

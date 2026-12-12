@@ -124,6 +124,14 @@ class StyxConfig:
     search_url_template: str = ""
     data_dir: str = "./data"
     session_id: str = ""
+    # Stage 3 delegation. Depth counts child levels below the root
+    # session (root 0, its children 1); a child at the cap cannot
+    # delegate further. Parallel children caps how many delegate
+    # calls from one parent run at once; the rest queue in order.
+    delegation_enabled: bool = True
+    max_delegation_depth: int = 2
+    max_parallel_children: int = 4
+    code_tool_enabled: bool = True
 
     @classmethod
     def from_env(cls) -> "StyxConfig":
@@ -188,6 +196,14 @@ class StyxConfig:
                 "STYX_SEARCH_URL_TEMPLATE", defaults.search_url_template),
             data_dir=os.environ.get("STYX_DATA_DIR", defaults.data_dir),
             session_id=os.environ.get("STYX_SESSION_ID", defaults.session_id),
+            delegation_enabled=_env_bool(
+                "STYX_DELEGATION_ENABLED", defaults.delegation_enabled),
+            max_delegation_depth=_env_int(
+                "STYX_MAX_DELEGATION_DEPTH", defaults.max_delegation_depth),
+            max_parallel_children=_env_int(
+                "STYX_MAX_PARALLEL_CHILDREN", defaults.max_parallel_children),
+            code_tool_enabled=_env_bool(
+                "STYX_CODE_TOOL_ENABLED", defaults.code_tool_enabled),
         )
 
     def effective_model(self) -> str:

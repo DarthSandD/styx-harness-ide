@@ -23,6 +23,10 @@ UNTRUSTED_BLOCKED_KEYS = (
     # at its own endpoint or switch off the SSRF guard.
     "web_allow_private", "search_api_url", "search_url_template",
     "search_api_key_env",
+    # Delegation caps and the code tool: an untrusted repo must not
+    # widen how deep or wide subagents run, or switch code on.
+    "max_delegation_depth", "max_parallel_children",
+    "delegation_enabled", "code_tool_enabled",
 )
 
 

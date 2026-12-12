@@ -40,17 +40,30 @@ read-only tools only, edits and mutating commands blocked, and the
 final plan is written to a plan file. Checkpoints snapshot the
 workspace before mutating tool batches so files can be rewound.
 
+Stage 3 delegation: the delegate tool runs a child runtime with
+fresh context, permissions intersected with the parent (mode and
+tool allowlist can only narrow), depth and parallel caps, budget
+caps, and optional worktree isolation. Only the child summary plus
+metadata return to the parent; the child transcript never enters
+parent context. Exact approvals inside a child route to the parent
+approval callback with the child identity shown. The code tool
+runs a Python script whose tools.* calls come back over JSON-lines
+RPC through the same gates as direct tool calls.
+
 Every step is appended to the event store when one is available, and
 the legacy session history is kept for the desktop and existing
 tests. Secrets are redacted in events, history, and tool results.
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import os
 import re
+import threading
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 
 from styx_harness.agent.prompts import FINISH_TEMPLATE, SYSTEM_PROMPT
@@ -67,7 +80,12 @@ from styx_harness.workspace.manager import WorkspaceManager
 READ_ONLY_TOOLS = {"read", "glob", "grep"}
 FILE_TOOLS = {"read", "edit", "write", "glob", "grep"}
 WEB_TOOLS = {"web_fetch", "web_search"}
-KNOWN_TOOLS = FILE_TOOLS | {"bash"} | WEB_TOOLS
+DELEGATION_TOOLS = {"delegate", "code"}
+KNOWN_TOOLS = FILE_TOOLS | {"bash"} | WEB_TOOLS | DELEGATION_TOOLS
+CONTEXT_TOOL_NAMES = {"skill", "tool_search", "mcp_call",
+                      "memory_propose"}
+# Cap on the summary a child may return into parent context.
+MAX_CHILD_SUMMARY_CHARS = 8000
 
 # Bash commands that are plainly read-only in observe mode. Anything
 # with redirection, chaining, or a mutating verb is blocked there.
@@ -91,7 +109,11 @@ class AgentRuntime:
                  terminal: TerminalTool, policy: PolicyEngine, sessions: SessionManager,
                  memory: JsonMemoryStore | None, audit: AuditLogger, session: dict,
                  event_store=None, stream_callback=None, rules=None, hooks=None,
-                 checkpoints=None, settings=None, context_engine=None):
+                 checkpoints=None, settings=None, context_engine=None,
+                 profiles=None, depth=0, allowed_tools=None,
+                 allowed_paths=None, system_extra="",
+                 provider_factory=None, approval_lock=None,
+                 parent_session_id=""):
         self.config = config
         self.provider = provider
         self.workspace = workspace
@@ -143,6 +165,48 @@ class AgentRuntime:
         # tests keep the legacy two-message prompt unchanged.
         self.context_engine = context_engine
         self.compactions: list[dict] = []
+        # Stage 3 delegation state. profiles defaults to the
+        # built-in library; the CLI discovers user and trusted
+        # project profiles and passes the library in. allowed_tools
+        # None means every tool this runtime offers; a child gets an
+        # explicit intersected list. allowed_paths restricts file
+        # tools to those workspace-relative prefixes.
+        if profiles is None:
+            from styx_harness.delegation import ProfileLibrary, builtin_profiles
+
+            profiles = ProfileLibrary(builtin_profiles(), [])
+        self.profiles = profiles
+        self.depth = int(depth or 0)
+        self.allowed_tools = (list(allowed_tools)
+                              if allowed_tools is not None else None)
+        self.allowed_paths = list(allowed_paths or [])
+        self.provider_factory = provider_factory
+        self.parent_session_id = parent_session_id
+        self._approval_lock = approval_lock or threading.Lock()
+        self._record_lock = threading.Lock()
+        self._children_lock = threading.Lock()
+        self._active_children: set = set()
+        self._usage_lock = threading.Lock()
+        self.tools_used: dict = {}
+        if system_extra:
+            self.system_extra = system_extra
+        elif self.depth == 0 and getattr(config, "delegation_enabled", True):
+            self.system_extra = self.profiles.render_index()
+        else:
+            self.system_extra = ""
+
+    def cancel(self) -> None:
+        """Cancel this run and propagate to active children.
+
+        Cancellation is checked between iterations and before tool
+        batches; a provider call already in flight cannot be
+        interrupted, so a child may finish its current turn first.
+        """
+        self.cancelled = True
+        with self._children_lock:
+            children = list(self._active_children)
+        for child in children:
+            child.cancel()
 
     def _sandbox_network_block(self) -> str:
         """Reason string when the sandbox dial blocks network, else "".
@@ -199,9 +263,13 @@ class AgentRuntime:
 
     def _record(self, entry: dict) -> None:
         entry = redact_value(entry)
-        self.session.setdefault("history", []).append(entry)
-        self.sessions.save(self.session)
-        self.audit.log(entry.get("type", "history"), session_id=self.session["id"], **entry)
+        # Delegate bookkeeping records from child threads land on
+        # the parent runtime; serialize history append and save.
+        with self._record_lock:
+            self.session.setdefault("history", []).append(entry)
+            self.sessions.save(self.session)
+            self.audit.log(entry.get("type", "history"),
+                           session_id=self.session["id"], **entry)
         self._emit(entry)
 
     def _emit(self, entry: dict) -> None:
@@ -223,15 +291,45 @@ class AgentRuntime:
 
     # -- provider turn handling --------------------------------------
 
+    def _max_depth(self) -> int:
+        return int(getattr(self.config, "max_delegation_depth", 2) or 0)
+
+    def _available_tools(self) -> list:
+        """Tool names this runtime offers, before allowlist filtering."""
+        names = list(self.registry.names())
+        if self.context_engine is not None:
+            names += sorted(CONTEXT_TOOL_NAMES)
+        if getattr(self.config, "delegation_enabled", True) \
+                and self.depth < self._max_depth():
+            names.append("delegate")
+        if getattr(self.config, "code_tool_enabled", True):
+            names.append("code")
+        if self.allowed_tools is not None:
+            allowed = set(self.allowed_tools)
+            names = [name for name in names if name in allowed]
+        return names
+
     def _tool_schemas(self) -> list[dict]:
+        available = set(self._available_tools())
         try:
-            schemas = self.registry.openai_schemas()
+            schemas = [schema for schema in self.registry.openai_schemas()
+                       if schema["function"]["name"] in available]
         except Exception:
             schemas = []
         if self.context_engine is not None:
             from styx_harness.context_engine import CONTEXT_TOOL_SCHEMAS
 
-            schemas = schemas + list(CONTEXT_TOOL_SCHEMAS)
+            schemas = schemas + [
+                schema for schema in CONTEXT_TOOL_SCHEMAS
+                if schema["function"]["name"] in available]
+        if "delegate" in available:
+            from styx_harness.delegation import DELEGATE_SCHEMA
+
+            schemas.append(copy.deepcopy(DELEGATE_SCHEMA))
+        if "code" in available:
+            from styx_harness.tools.rpc_code import CODE_SCHEMA
+
+            schemas.append(copy.deepcopy(CODE_SCHEMA))
         return schemas
 
     def context_report(self, messages: list[dict] | None = None) -> str:
@@ -456,9 +554,13 @@ class AgentRuntime:
         if self.approval_callback is None:
             verdict = False
         else:
+            # Parallel children share the parent approval callback;
+            # serialize prompts so two exact approvals never
+            # interleave on the terminal.
             try:
-                verdict = self.approval_callback(
-                    key, self.terminal.current_dir, risk, list(reasons))
+                with self._approval_lock:
+                    verdict = self.approval_callback(
+                        key, self.terminal.current_dir, risk, list(reasons))
             except Exception:
                 verdict = False
         if verdict == "cancel":
@@ -634,6 +736,39 @@ class AgentRuntime:
         self._record(entry)
         self.session["checkpoints"] = list(self.checkpoint_ids)
 
+    def _path_restriction_error(self, name: str, args: dict) -> str:
+        """allowed_paths enforcement for file tools.
+
+        Bash and code are removed from the child allowlist when
+        allowed_paths is set, because a shell can read any path.
+        """
+        if not self.allowed_paths:
+            return ""
+        raw = str(args.get("path") or "")
+        if name == "grep" and not raw:
+            return ("allowed_paths is set (%s); grep needs an "
+                    "explicit path inside the allowed prefixes"
+                    % ", ".join(self.allowed_paths))
+        if name == "glob" and not raw:
+            raw = str(args.get("pattern") or "")
+        # For glob patterns, check the literal directory prefix.
+        candidate = raw.split("*")[0].rstrip("/")
+        if not candidate or candidate == ".":
+            return ("allowed_paths is set (%s); path %r is outside "
+                    "the allowed prefixes"
+                    % (", ".join(self.allowed_paths), raw))
+        normalized = os.path.normpath(candidate).replace(os.sep, "/")
+        if normalized.startswith("../") or normalized == ".." \
+                or os.path.isabs(candidate):
+            return "path %r is outside the workspace" % raw
+        for prefix in self.allowed_paths:
+            clean = prefix.strip("/")
+            if normalized == clean \
+                    or normalized.startswith(clean + "/"):
+                return ""
+        return ("path %r is outside this subagent's allowed_paths "
+                "(%s)" % (raw, ", ".join(self.allowed_paths)))
+
     def _execute_call(self, call: dict, ask_callback) -> tuple[dict, str]:
         """Execute one call. Returns (normalized result, outcome).
 
@@ -643,6 +778,21 @@ class AgentRuntime:
         """
         name = call["name"]
         args = call["arguments"]
+        if name == "delegate" and self.depth >= self._max_depth():
+            return self._blocked_result(
+                "delegation depth cap reached (depth %d, cap %d); "
+                "this subagent cannot delegate further"
+                % (self.depth, self._max_depth())), "blocked"
+        if self.allowed_tools is not None \
+                and name not in self.allowed_tools:
+            return self._blocked_result(
+                "tool %s is not in this subagent's allowlist "
+                "(allowed: %s)"
+                % (name, ", ".join(sorted(self.allowed_tools)) or "none")), "blocked"
+        if name in FILE_TOOLS and isinstance(args, dict):
+            path_error = self._path_restriction_error(name, args)
+            if path_error:
+                return self._blocked_result(path_error), "blocked"
         if name == "ask_user":
             question = str(args.get("question", "")) if isinstance(args, dict) else ""
             if ask_callback is None:
@@ -658,6 +808,10 @@ class AgentRuntime:
                           "answer": redact_text(str(answer))})
             return {"ok": True, "data": {"answer": redact_text(str(answer))},
                     "error": "", "metadata": {}}, "ok"
+        if name == "delegate":
+            return self._execute_delegate(call)
+        if name == "code":
+            return self._execute_code(call)
         if self.context_engine is not None and name in (
                 "skill", "tool_search", "mcp_call", "memory_propose"):
             return self._execute_context_tool(call)
@@ -805,6 +959,578 @@ class AgentRuntime:
                     % key), "blocked"
         result = self._run_tool(tool, args)
         return result, "ok" if result["ok"] else "error"
+
+    # -- Stage 3 delegation -------------------------------------------
+
+    def _execute_delegate(self, call: dict) -> tuple[dict, str]:
+        from styx_harness.delegation import normalize_envelope
+
+        args = call["arguments"]
+        if not isinstance(args, dict):
+            return self._blocked_result(
+                "delegate arguments must be an object"), "error"
+        if not getattr(self.config, "delegation_enabled", True):
+            return self._blocked_result(
+                "delegation is disabled by configuration"), "blocked"
+        if self.depth >= self._max_depth():
+            return self._blocked_result(
+                "delegation depth cap reached (depth %d, cap %d); "
+                "this subagent cannot delegate further"
+                % (self.depth, self._max_depth())), "blocked"
+        try:
+            envelope = normalize_envelope(args)
+        except ValueError as exc:
+            return self._blocked_result(str(exc)), "error"
+        if envelope["depth"] is not None \
+                and envelope["depth"] != self.depth + 1:
+            return self._blocked_result(
+                "depth is assigned by the harness: this child would "
+                "run at depth %d, not %d"
+                % (self.depth + 1, envelope["depth"])), "error"
+        profile = self.profiles.get(envelope["profile"])
+        if profile is None:
+            return self._blocked_result(
+                "unknown agent profile %r; delegatable profiles: %s"
+                % (envelope["profile"], ", ".join(
+                    p.name for p in self.profiles.delegatable()))), "error"
+        if profile.hidden:
+            return self._blocked_result(
+                "agent profile %r is a hidden system agent and is "
+                "not delegatable" % profile.name), "blocked"
+        # Child allowed_paths must narrow the parent's, never widen.
+        if self.allowed_paths:
+            if not envelope["allowed_paths"]:
+                envelope["allowed_paths"] = list(self.allowed_paths)
+            else:
+                for path in envelope["allowed_paths"]:
+                    if not any(path == prefix
+                               or path.startswith(prefix + "/")
+                               for prefix in self.allowed_paths):
+                        return self._blocked_result(
+                            "allowed_paths %r widens the parent "
+                            "restriction (%s); a child cannot exceed "
+                            "its parent"
+                            % (path, ", ".join(self.allowed_paths))), "blocked"
+        hook = self._run_hooks("PreToolUse", {
+            "tool_name": "delegate", "tool_input": args,
+            "tool_call_id": call["id"]})
+        if hook is not None and hook.decision == "deny":
+            reason = hook.reason or "denied by hook"
+            self._record({"type": "hook_denied", "tool": "delegate",
+                          "error": redact_text(reason)})
+            return self._blocked_result("hook denied: %s" % reason), "blocked"
+        decision, rule = self._rule_decision("delegate", profile.name)
+        if decision == "deny":
+            return self._blocked_result(
+                "permission rule denied: %s" % rule), "blocked"
+        if decision == "ask":
+            key = "delegate %s: %s" % (
+                profile.name, envelope["objective"][:200])
+            allowed, outcome = self._approve_exact(
+                call, key, "medium", ["permission rule ask"], force=True)
+            if not allowed:
+                if outcome == "cancel":
+                    return self._blocked_result("cancelled by user"), "cancel"
+                return self._blocked_result(
+                    "approval rejected for %s" % key), "rejected"
+        return self._run_child(envelope, profile)
+
+    def _run_child(self, envelope: dict, profile) -> tuple[dict, str]:
+        from dataclasses import replace as _replace
+
+        from styx_harness.delegation import intersect_mode, intersect_tools
+        from styx_harness.policy.approvals import ApprovalManager
+        from styx_harness.sandbox import Sandbox
+
+        started = time.monotonic()
+        child_id = uuid.uuid4().hex[:12]
+        isolation = envelope["isolation"] or profile.isolation or "none"
+        worktree_record = None
+        child_root = self.workspace.root
+        if isolation == "worktree":
+            from styx_harness.worktree import create_isolation
+
+            try:
+                worktree_record = create_isolation(
+                    self.workspace.root, self.config.data_dir,
+                    child_id=child_id)
+            except Exception as exc:
+                return self._blocked_result(
+                    "worktree isolation failed: %s"
+                    % redact_text(str(exc))), "error"
+            child_root = worktree_record["path"]
+        effective_mode = intersect_mode(
+            self._permission_mode(), profile.permission_mode)
+        parent_tools = self._available_tools()
+        # Respect subagent_inheritable on registry definitions.
+        inheritable = set(parent_tools)
+        for definition in self.registry.definitions():
+            if not definition.subagent_inheritable:
+                inheritable.discard(definition.name)
+        child_tools = intersect_tools(
+            sorted(inheritable), profile, envelope["allowed_tools"],
+            effective_mode, envelope["allowed_paths"])
+        if self.depth + 1 >= self._max_depth():
+            child_tools = [name for name in child_tools
+                           if name != "delegate"]
+        budget = envelope["budget"]
+        parent_token_cap = int(
+            getattr(self.config, "max_total_tokens", 0) or 0)
+        child_token_cap = budget["tokens"] or parent_token_cap
+        if parent_token_cap and child_token_cap:
+            child_token_cap = min(child_token_cap, parent_token_cap)
+        parent_cost_cap = float(
+            getattr(self.config, "max_cost_usd", 0) or 0)
+        child_cost_cap = budget["cost_usd"] or parent_cost_cap
+        if parent_cost_cap and child_cost_cap:
+            child_cost_cap = min(child_cost_cap, parent_cost_cap)
+        child_time_cap = budget["time_seconds"] or float(
+            self.config.max_session_seconds or 600.0)
+        child_config = _replace(
+            self.config,
+            workspace=child_root,
+            permission_mode=effective_mode,
+            session_id="",
+            max_iterations=(budget["iterations"]
+                            or int(self.config.max_iterations or 20)),
+            max_total_tokens=child_token_cap,
+            max_cost_usd=child_cost_cap,
+            max_session_seconds=child_time_cap,
+        )
+        if profile.model:
+            child_config.model = profile.model
+        provider = self.provider
+        model_note = ""
+        if profile.model and profile.model != self.config.model:
+            if self.provider_factory is not None:
+                try:
+                    made = self.provider_factory(child_config, profile)
+                except Exception as exc:
+                    made = None
+                    model_note = ("profile model %s unavailable (%s); "
+                                  "used parent provider"
+                                  % (profile.model, redact_text(str(exc))))
+                if made is not None:
+                    provider = made
+                elif not model_note:
+                    model_note = ("profile model %s requested; parent "
+                                  "provider reused" % profile.model)
+            else:
+                model_note = ("profile model %s requested; no provider "
+                              "factory, parent provider reused"
+                              % profile.model)
+        child_workspace = WorkspaceManager(child_root)
+        parent_sandbox = getattr(self.terminal, "sandbox", None)
+        sandbox = Sandbox(
+            mode=(getattr(parent_sandbox, "mode", None)
+                  or self.config.sandbox or "off"),
+            workspace=child_root,
+            allow_network=bool(getattr(
+                parent_sandbox, "allow_network",
+                self.config.allow_network)),
+            required=bool(getattr(
+                parent_sandbox, "required",
+                self.config.sandbox_required)))
+        child_terminal = TerminalTool(
+            child_workspace,
+            timeout_seconds=self.config.command_timeout_seconds,
+            max_output_chars=self.config.max_output_chars,
+            sandbox=sandbox)
+        # Fresh approvals: the child inherits auto-approve settings
+        # but not the parent's exact approval hashes.
+        parent_auto = getattr(self.policy.approvals, "auto_approve", {})
+        child_approvals = ApprovalManager(
+            auto_approve_low=bool(parent_auto.get("low", True)),
+            auto_approve_medium=bool(parent_auto.get("medium", False)),
+            auto_approve_high=bool(parent_auto.get("high", False)),
+            interactive=False)
+        child_policy = PolicyEngine(
+            child_root, child_approvals,
+            allow_network=self.config.allow_network)
+        child_session = self.sessions.new_session(
+            envelope["objective"], session_id=child_id)
+        child_session["parent_session_id"] = self.session.get("id", "")
+        child_session["profile"] = profile.name
+        child_session["depth"] = self.depth + 1
+        self.sessions.save(child_session)
+
+        child_engine = None
+        skill_bodies = []
+        skill_warnings = []
+        if self.context_engine is not None:
+            from styx_harness.context_engine import ContextEngine
+
+            child_engine = ContextEngine(
+                child_root, self.config.data_dir,
+                trusted=bool(getattr(self.context_engine, "trusted",
+                                     False)),
+                settings_values={},
+                user_home=getattr(self.context_engine, "user_home", None),
+                repomap_tokens=0,
+                window_tokens=self.config.context_window_tokens,
+                enable_skills=True, enable_mcp=False)
+            for skill_name in profile.skills:
+                try:
+                    skill_bodies.append(
+                        child_engine.skills.invoke(skill_name))
+                except ValueError as exc:
+                    skill_warnings.append(str(exc))
+        contract = [
+            profile.body,
+            "Delegation contract: you are depth %d of at most %d. "
+            "Your tools are exactly: %s. Your permission mode is "
+            "%s, intersected from the parent; approvals route to "
+            "the parent human with your identity shown."
+            % (self.depth + 1, self._max_depth(),
+               ", ".join(child_tools) or "none", effective_mode),
+        ]
+        if envelope["allowed_paths"]:
+            contract.append(
+                "Allowed paths: %s. File tools outside these "
+                "prefixes are blocked."
+                % ", ".join(envelope["allowed_paths"]))
+        if isolation == "worktree":
+            contract.append(
+                "You are working in an isolated %s at %s. Edits "
+                "land there, not in the parent workspace; merge-back "
+                "is explicit and done by a human."
+                % (worktree_record["kind"], child_root))
+        if envelope["verification"]:
+            contract.append(
+                "Verification requirement: %s. State the evidence "
+                "in your final summary." % envelope["verification"])
+        if envelope["output_schema"] is not None:
+            contract.append(
+                "Your final answer must be only a JSON value "
+                "matching this schema:\n%s"
+                % _canonical_json(envelope["output_schema"]))
+        contract.extend(skill_bodies)
+        if "delegate" in child_tools:
+            contract.append(self.profiles.render_index())
+        system_extra = "\n\n".join(part for part in contract if part)
+
+        task_parts = ["Objective: %s" % envelope["objective"]]
+        if envelope["context"]:
+            task_parts.append("Context from parent:\n%s"
+                              % envelope["context"])
+        child_task = "\n\n".join(task_parts)
+
+        child = AgentRuntime(
+            child_config, provider, child_workspace, child_terminal,
+            child_policy, self.sessions, self.memory, self.audit,
+            child_session, event_store=self.event_store,
+            rules=self.rules, hooks=self.hooks, checkpoints=None,
+            settings=self.settings, context_engine=child_engine,
+            profiles=self.profiles, depth=self.depth + 1,
+            allowed_tools=child_tools,
+            allowed_paths=envelope["allowed_paths"],
+            system_extra=system_extra,
+            provider_factory=self.provider_factory,
+            approval_lock=self._approval_lock,
+            parent_session_id=self.session.get("id", ""))
+        if self.approval_callback is not None:
+            parent_callback = self.approval_callback
+            identity = "[subagent %s %s depth %d] " % (
+                profile.name, child_id, self.depth + 1)
+
+            def child_approval(key, cwd, risk, reasons,
+                               _callback=parent_callback,
+                               _identity=identity):
+                return _callback(
+                    _identity + key, cwd, risk,
+                    [_identity.strip() + ": approval requested inside "
+                     "child"] + list(reasons))
+
+            child.approval_callback = child_approval
+        if self.cancelled:
+            child.cancel()
+        self._append_event("delegate_started", {
+            "child_session_id": child_id, "profile": profile.name,
+            "depth": self.depth + 1, "objective": envelope["objective"],
+            "isolation": isolation, "tools": child_tools,
+            "permission_mode": effective_mode,
+        })
+        self._record({"type": "delegate_started",
+                      "child_session_id": child_id,
+                      "profile": profile.name,
+                      "depth": self.depth + 1})
+        with self._children_lock:
+            self._active_children.add(child)
+        result = None
+        schema_errors: list = []
+        parsed_output = None
+        timed_out = False
+        try:
+            deadline = started + child_time_cap \
+                if budget["time_seconds"] else None
+            result, timed_out = self._run_child_once(
+                child, child_task, None, deadline)
+            if envelope["output_schema"] is not None \
+                    and result is not None \
+                    and result.get("status") == "finished":
+                from styx_harness.schema_output import (
+                    check_answer, repair_prompt)
+
+                parsed_output, schema_errors = check_answer(
+                    result["summary"], envelope["output_schema"])
+                repairs = 0
+                while schema_errors and repairs < 2 \
+                        and not child.cancelled:
+                    repairs += 1
+                    result, timed_out = self._run_child_once(
+                        child,
+                        repair_prompt(envelope["output_schema"],
+                                      schema_errors),
+                        result.get("messages"), deadline)
+                    if result is None \
+                            or result.get("status") != "finished":
+                        break
+                    parsed_output, schema_errors = check_answer(
+                        result["summary"], envelope["output_schema"])
+        finally:
+            with self._children_lock:
+                self._active_children.discard(child)
+            if child_engine is not None:
+                child_engine.close()
+        duration = round(time.monotonic() - started, 3)
+        if result is None:
+            status = "stopped"
+            summary = ("child stopped: time budget exceeded "
+                       "(%.1f seconds)" % child_time_cap) if timed_out \
+                else "child stopped before producing a result"
+            usage = dict(child.state.usage)
+            cost_usd = child.state.cost_usd
+            cost_known = child.state.cost_known
+            failures = list(child.state.failures)
+            iterations = child.state.iterations
+            plan_path = child.plan_path
+        else:
+            status = result.get("status", "stopped")
+            summary = result.get("summary", "")
+            usage = dict(result.get("usage") or child.state.usage)
+            cost_usd = result.get("cost_usd", child.state.cost_usd)
+            cost_known = result.get("cost_known", child.state.cost_known)
+            failures = list(result.get("failures") or [])
+            iterations = result.get("iterations", child.state.iterations)
+            plan_path = result.get("plan_path", "")
+        if schema_errors:
+            status = "schema_invalid"
+            failures = failures + ["output schema: %s" % error
+                                   for error in schema_errors]
+        if len(summary) > MAX_CHILD_SUMMARY_CHARS:
+            summary = summary[:MAX_CHILD_SUMMARY_CHARS] + \
+                "\n[child summary truncated at %d chars]" \
+                % MAX_CHILD_SUMMARY_CHARS
+        # Child usage counts against the parent budget and report.
+        with self._usage_lock:
+            for key in ("input_tokens", "output_tokens",
+                        "cached_input_tokens", "reasoning_tokens",
+                        "total_tokens"):
+                self.state.usage[key] = self.state.usage.get(key, 0) \
+                    + int(usage.get(key, 0) or 0)
+            if cost_known:
+                self.state.cost_usd += float(cost_usd or 0.0)
+                self.state.cost_known = True
+        worktree_info = None
+        if worktree_record is not None:
+            from styx_harness.worktree import cleanup, diff_summary
+
+            diff = diff_summary(worktree_record)
+            keep = bool(envelope["keep_worktree"] or diff["has_changes"]
+                        or result is None)
+            worktree_info = {
+                "id": worktree_record["id"],
+                "kind": worktree_record["kind"],
+                "path": worktree_record["path"],
+                "note": worktree_record["note"],
+                "diff": diff["summary"],
+                "created": diff["created"],
+                "changed": diff["changed"],
+                "deleted": diff["deleted"],
+                "kept": keep,
+                "merge_hint": (
+                    "merge explicitly with: styx worktree merge %s"
+                    % worktree_record["id"]) if keep else "",
+            }
+            if not keep:
+                cleanup(self.config.data_dir, worktree_record)
+                worktree_info["path"] = ""
+        data = {
+            "status": status,
+            "summary": summary,
+            "profile": profile.name,
+            "child_session_id": child_id,
+            "depth": self.depth + 1,
+            "permission_mode": effective_mode,
+            "tools_allowed": child_tools,
+            "tools_used": dict(child.tools_used),
+            "usage": usage,
+            "cost_usd": cost_usd if cost_known else None,
+            "cost_known": bool(cost_known),
+            "duration_seconds": duration,
+            "iterations": iterations,
+            "isolation": isolation,
+            "worktree": worktree_info,
+            "plan_path": plan_path,
+            "verification": envelope["verification"],
+            "output": parsed_output if not schema_errors else None,
+            "schema_errors": schema_errors,
+            "failures": failures,
+        }
+        if model_note:
+            data["model_note"] = model_note
+        if skill_warnings:
+            data["skill_warnings"] = skill_warnings
+        self._append_event("delegate_finished", {
+            "child_session_id": child_id, "profile": profile.name,
+            "status": status, "duration_seconds": duration,
+            "usage": usage, "tools_used": dict(child.tools_used),
+        })
+        self._record({"type": "delegate_finished",
+                      "child_session_id": child_id,
+                      "profile": profile.name, "status": status})
+        ok = status == "finished"
+        error = "" if ok else "child %s: %s" % (status, summary[:500])
+        return {"ok": ok, "data": data, "error": error,
+                "metadata": {"child_session_id": child_id}}, \
+            ("ok" if ok else "error")
+
+    def _run_child_once(self, child, task, messages, deadline):
+        """Run one child turn in a daemon thread.
+
+        Returns (result or None, timed_out). Parent cancellation
+        propagates while waiting; a time budget cancels the child
+        and reports honestly even if a provider call ignores it.
+        """
+        outcome: dict = {}
+
+        def target():
+            try:
+                outcome["result"] = child.run(task=task,
+                                              messages=messages)
+            except Exception as exc:
+                outcome["error"] = redact_text(str(exc))
+
+        thread = threading.Thread(target=target, daemon=True,
+                                  name="styx-child-%s"
+                                       % child.session.get("id", ""))
+        thread.start()
+        timed_out = False
+        while thread.is_alive():
+            wait = 0.2
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    timed_out = True
+                    child.cancel()
+                    # Brief grace for a cooperative child; a
+                    # provider call that ignores cancellation runs
+                    # on in a daemon thread and its late result is
+                    # discarded, which the timeout result states.
+                    thread.join(timeout=0.5)
+                    break
+                wait = min(wait, max(0.05, remaining))
+            thread.join(timeout=wait)
+            if self.cancelled and not child.cancelled:
+                child.cancel()
+        if "error" in outcome:
+            return {
+                "status": "stopped",
+                "summary": "child failed: %s" % outcome["error"],
+                "usage": dict(child.state.usage),
+                "cost_usd": child.state.cost_usd,
+                "cost_known": child.state.cost_known,
+                "failures": list(child.state.failures)
+                            + [outcome["error"]],
+                "iterations": child.state.iterations,
+                "plan_path": child.plan_path,
+                "messages": child.state.messages,
+            }, timed_out
+        return outcome.get("result"), timed_out
+
+    def _execute_code(self, call: dict) -> tuple[dict, str]:
+        args = call["arguments"]
+        if not isinstance(args, dict):
+            return self._blocked_result(
+                "code arguments must be an object"), "error"
+        if not getattr(self.config, "code_tool_enabled", True):
+            return self._blocked_result(
+                "code tool is disabled by configuration"), "blocked"
+        script = str(args.get("script") or "")
+        if not script.strip():
+            return self._blocked_result(
+                "code needs a non-empty script"), "error"
+        mode = self._permission_mode()
+        if mode in ("observe", "plan"):
+            return self._blocked_result(
+                "%s mode: code execution is blocked" % mode), "blocked"
+        hook = self._run_hooks("PreToolUse", {
+            "tool_name": "code",
+            "tool_input": {"script_sha256": hashlib.sha256(
+                script.encode("utf-8")).hexdigest()},
+            "tool_call_id": call["id"]})
+        if hook is not None and hook.decision == "deny":
+            reason = hook.reason or "denied by hook"
+            self._record({"type": "hook_denied", "tool": "code",
+                          "error": redact_text(reason)})
+            return self._blocked_result("hook denied: %s" % reason), "blocked"
+        digest = hashlib.sha256(script.encode("utf-8")).hexdigest()
+        decision, rule = self._rule_decision("code", digest)
+        if decision == "deny":
+            return self._blocked_result(
+                "permission rule denied: %s" % rule), "blocked"
+        if decision != "allow":
+            preview = script if len(script) <= 2000 \
+                else script[:2000] + "\n[script truncated in prompt]"
+            key = "code sha256:%s (%d chars)\n%s" % (
+                digest, len(script), preview)
+            allowed, outcome = self._approve_exact(
+                call, key, "medium", ["code execution with tool RPC"],
+                force=(decision == "ask"))
+            if not allowed:
+                if outcome == "cancel":
+                    return self._blocked_result("cancelled by user"), "cancel"
+                if outcome == "rejected":
+                    return self._blocked_result(
+                        "approval rejected for code sha256:%s" % digest), "rejected"
+                return self._blocked_result(
+                    "approval required for code execution; no "
+                    "approval callback"), "blocked"
+        timeout = args.get("timeout_seconds")
+        try:
+            timeout = float(timeout) if timeout is not None else 30.0
+        except (TypeError, ValueError):
+            return self._blocked_result(
+                "timeout_seconds must be a number"), "error"
+        timeout = min(max(timeout, 1.0), 300.0)
+        from styx_harness.tools.rpc_code import run_code_script
+
+        counter = {"n": 0}
+
+        def execute_rpc(tool_name, tool_args):
+            counter["n"] += 1
+            rpc_call = {"id": "rpc_%d" % counter["n"],
+                        "name": tool_name, "arguments": tool_args}
+            normalized, _outcome = self._execute_call(rpc_call, None)
+            self.tools_used[tool_name] = \
+                self.tools_used.get(tool_name, 0) + 1
+            self._append_event("rpc_tool_result", {
+                "tool": tool_name, "ok": normalized["ok"],
+                "error": normalized["error"]})
+            self._record({"type": "rpc_tool_result", "tool": tool_name,
+                          "ok": normalized["ok"],
+                          "error": normalized["error"]})
+            return normalized
+
+        result = run_code_script(
+            script, execute_rpc, cwd=self.terminal.current_dir,
+            timeout_seconds=timeout,
+            sandbox=getattr(self.terminal, "sandbox", None),
+            max_output_chars=int(
+                getattr(self.config, "max_output_chars", 20000)
+                or 20000))
+        return self._normalize_result(result), \
+            ("ok" if result.get("ok") else "error")
 
     def _execute_context_tool(self, call: dict) -> tuple[dict, str]:
         """Stage 2 tools: skill, tool_search, mcp_call, memory_propose.
@@ -1022,6 +1748,7 @@ class AgentRuntime:
                 + note)
             normalized["metadata"] = dict(normalized.get("metadata") or {})
             normalized["metadata"]["post_tool_hook"] = note
+        self.tools_used[name] = self.tools_used.get(name, 0) + 1
         content = self._result_content(normalized)
         self._append_event("tool_result", {
             "tool_call_id": call["id"], "name": name, "content": content,
@@ -1074,7 +1801,8 @@ class AgentRuntime:
         # user can rewind to exactly this point. Read-only batches
         # do not create checkpoints.
         if self.checkpoints is not None and not budget_reason and any(
-                call["name"] in ("edit", "write", "bash") for call in calls):
+                call["name"] in ("edit", "write", "bash", "delegate",
+                                 "code") for call in calls):
             self._snapshot_checkpoint(
                 "before iteration %d" % self.state.iterations)
         max_tool_calls = int(getattr(self.config, "max_tool_calls", 0) or 0)
@@ -1082,6 +1810,53 @@ class AgentRuntime:
         while index < len(calls):
             if self.cancelled and self._pending_stop is None:
                 self._pending_stop = ("cancelled by user", "stopped", "session_stopped")
+            # Consecutive delegate calls run in parallel as one
+            # group, capped by max_parallel_children; extra children
+            # queue inside the pool. Results are recorded in call
+            # order and one child failing does not kill siblings.
+            delegate_group = []
+            while index < len(calls) \
+                    and calls[index]["name"] == "delegate" \
+                    and isinstance(calls[index]["arguments"], dict) \
+                    and not budget_reason and not self.cancelled:
+                if max_tool_calls and self.state.tool_calls \
+                        + len(delegate_group) >= max_tool_calls:
+                    break
+                delegate_group.append(calls[index])
+                index += 1
+            if delegate_group:
+                for call in delegate_group:
+                    self._append_tool_call_event(call)
+                self.state.tool_calls += len(delegate_group)
+                cap = int(getattr(self.config,
+                                  "max_parallel_children", 4) or 4)
+                cap = max(1, cap)
+                if len(delegate_group) == 1:
+                    outcomes = [self._execute_call(delegate_group[0],
+                                                   ask_callback)]
+                else:
+                    with ThreadPoolExecutor(
+                            max_workers=min(len(delegate_group),
+                                            cap)) as pool:
+                        futures = [pool.submit(self._execute_call, call,
+                                               ask_callback)
+                                   for call in delegate_group]
+                        outcomes = []
+                        for future in futures:
+                            try:
+                                outcomes.append(future.result())
+                            except Exception as exc:
+                                outcomes.append((self._blocked_result(
+                                    "delegate failed: %s"
+                                    % redact_text(str(exc))), "error"))
+                for call, (normalized, outcome) in zip(
+                        delegate_group, outcomes):
+                    if outcome == "cancel" and self._pending_stop is None:
+                        self._pending_stop = (
+                            "cancelled by user", "stopped",
+                            "session_stopped")
+                    self._record_tool_outcome(call, normalized, messages)
+                continue
             # Consecutive read-only calls run in parallel as one group.
             group = []
             while index < len(calls) and calls[index]["name"] in READ_ONLY_TOOLS \
@@ -1179,6 +1954,9 @@ class AgentRuntime:
                     {"role": "system", "content": system},
                     {"role": "user", "content": task},
                 ]
+            if self.system_extra:
+                messages.insert(1, {"role": "system",
+                                    "content": self.system_extra})
         else:
             messages = list(messages)
             messages.append({"role": "user", "content": task})
@@ -1189,6 +1967,7 @@ class AgentRuntime:
             self._started = True
             self._append_event("session_started", {
                 "task": task, "system_prompt": SYSTEM_PROMPT,
+                "system_extra": self.system_extra,
                 "provider": getattr(self.provider, "name", "") or self.config.provider,
                 "model": self.config.model,
                 "workspace": self.workspace.root,
@@ -1285,6 +2064,9 @@ class AgentRuntime:
                 self._emit({"type": "assistant_message", "text": "",
                             "tool_calls": assistant_message.get("tool_calls", [])})
 
+            if self.cancelled:
+                return self._finish("cancelled by user", "stopped",
+                                    "session_stopped", messages)
             if not turn["calls"]:
                 if turn["text"].strip():
                     budget = self._budget_exceeded()
@@ -1429,6 +2211,9 @@ class AgentRuntime:
             "plan_path": self.plan_path,
             "permission_mode": self._permission_mode(),
             "compactions": list(self.compactions),
+            "depth": self.depth,
+            "tools_used": dict(self.tools_used),
+            "parent_session_id": self.parent_session_id,
             "context": (self.context_engine.report(
                 messages, self._tool_schemas())
                 if self.context_engine is not None else None),

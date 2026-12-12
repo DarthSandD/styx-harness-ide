@@ -13,6 +13,7 @@ pass any other script explicitly.
 from __future__ import annotations
 
 import copy
+import threading
 
 from styx_harness.models.base import (
     AssistantTurn,
@@ -38,17 +39,22 @@ class MockProvider(ModelProvider):
         self.actions = list(actions) if actions is not None else list(DEMO_SCRIPT)
         self.index = 0
         self._call_counter = 0
+        # Parallel subagents may share one mock script; taking the
+        # next entry must be atomic.
+        self._lock = threading.Lock()
 
     def _next_id(self) -> str:
-        self._call_counter += 1
-        return "call_%d" % self._call_counter
+        with self._lock:
+            self._call_counter += 1
+            return "call_%d" % self._call_counter
 
     def _take(self):
-        if self.index < len(self.actions):
-            entry = self.actions[self.index]
-            self.index += 1
-            return entry
-        return None
+        with self._lock:
+            if self.index < len(self.actions):
+                entry = self.actions[self.index]
+                self.index += 1
+                return entry
+            return None
 
     def complete(self, messages, tools=None, on_text_delta=None) -> AssistantTurn:
         entry = self._take()
