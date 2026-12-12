@@ -113,6 +113,15 @@ class StyxConfig:
     repomap_tokens: int = 1024
     skills_enabled: bool = True
     mcp_enabled: bool = True
+    # Web tools. web_allow_private is the explicit SSRF opt-in for
+    # local development (fetching localhost); off by default and
+    # dropped from untrusted workspace settings. The search API key
+    # itself only ever comes from the environment variable named by
+    # search_api_key_env, never from a settings or config file.
+    web_allow_private: bool = False
+    search_api_url: str = ""
+    search_api_key_env: str = "STYX_SEARCH_API_KEY"
+    search_url_template: str = ""
     data_dir: str = "./data"
     session_id: str = ""
 
@@ -169,6 +178,14 @@ class StyxConfig:
             skills_enabled=_env_bool(
                 "STYX_SKILLS_ENABLED", defaults.skills_enabled),
             mcp_enabled=_env_bool("STYX_MCP_ENABLED", defaults.mcp_enabled),
+            web_allow_private=_env_bool(
+                "STYX_WEB_ALLOW_PRIVATE", defaults.web_allow_private),
+            search_api_url=os.environ.get(
+                "STYX_SEARCH_API_URL", defaults.search_api_url),
+            search_api_key_env=os.environ.get(
+                "STYX_SEARCH_API_KEY_ENV", defaults.search_api_key_env),
+            search_url_template=os.environ.get(
+                "STYX_SEARCH_URL_TEMPLATE", defaults.search_url_template),
             data_dir=os.environ.get("STYX_DATA_DIR", defaults.data_dir),
             session_id=os.environ.get("STYX_SESSION_ID", defaults.session_id),
         )

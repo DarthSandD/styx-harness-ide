@@ -7,6 +7,17 @@ A rule names a tool and optionally a specifier in parentheses:
     Bash(npm test)        exactly "npm test"
     Edit(src/**)          edits under src/
     Read(**/*.md)         reads of markdown files
+    WebFetch(example.com) fetches from exactly that host
+    WebFetch(*.example.com) fetches from subdomains of example.com
+    WebFetch(https://example.com/docs/*) fetches matching URLs
+    WebSearch(python *)   searches whose query matches the pattern
+
+Tool names are canonicalized by lowercasing and dropping underscores
+and hyphens, so WebFetch, web_fetch, and webfetch name the same
+tool. The subject for web_fetch is the full URL; a bare specifier
+matches the host, a specifier with a scheme or slash matches the
+URL as a glob. The subject for web_search is the query text,
+matched case-insensitively as a glob.
 
 Rules are grouped by decision. When several rules match the same tool
 use, deny wins over ask, and ask wins over allow. If no rule matches,
@@ -26,6 +37,7 @@ command is not allowed, and a deny rule for rm makes it denied.
 
 import fnmatch
 import re
+import urllib.parse
 from dataclasses import dataclass
 from typing import Optional
 
@@ -104,8 +116,13 @@ def parse_rule(text, decision):
         raise ValueError("empty tool name in rule: %r" % (text,))
     if not _TOOL_RE.match(tool):
         raise ValueError("invalid tool name in rule: %r" % (text,))
-    return Rule(raw=raw, tool=tool.lower(), specifier=specifier,
-                decision=decision)
+    return Rule(raw=raw, tool=canonical_tool_name(tool),
+                specifier=specifier, decision=decision)
+
+
+def canonical_tool_name(name):
+    """Lowercase, underscores and hyphens dropped: web_fetch == WebFetch."""
+    return (name or "").strip().lower().replace("_", "").replace("-", "")
 
 
 def _find_closing_paren(text, open_idx):
@@ -495,13 +512,35 @@ def _file_specifier_matches(specifier, path):
     return False
 
 
+def _web_fetch_specifier_matches(specifier, url):
+    spec = specifier.strip()
+    if spec.lower().startswith("domain:"):
+        spec = spec[len("domain:"):].strip()
+    if "://" in spec or "/" in spec:
+        return fnmatch.fnmatchcase(url or "", spec)
+    host = (urllib.parse.urlparse(url or "").hostname or "").lower()
+    if not host:
+        # Subject was already a bare host.
+        host = (url or "").strip().lower()
+    return fnmatch.fnmatchcase(host, spec.lower())
+
+
+def _web_search_specifier_matches(specifier, query):
+    return fnmatch.fnmatchcase((query or "").lower(),
+                               specifier.strip().lower())
+
+
 def _rule_matches(rule, tool_name, subject):
-    if rule.tool != tool_name:
+    if rule.tool != canonical_tool_name(tool_name):
         return False
     if rule.specifier is None:
         return True
     if rule.tool == "bash":
         return _bash_specifier_matches(rule.specifier, subject or "")
+    if rule.tool == "webfetch":
+        return _web_fetch_specifier_matches(rule.specifier, subject or "")
+    if rule.tool == "websearch":
+        return _web_search_specifier_matches(rule.specifier, subject or "")
     return _file_specifier_matches(rule.specifier, subject or "")
 
 
@@ -545,7 +584,7 @@ class PermissionRules:
 
     def _match(self, tool_name, subject):
         """First matching rule under deny, then ask, then allow."""
-        tool = (tool_name or "").strip().lower()
+        tool = canonical_tool_name(tool_name)
         for rules in (self.deny, self.ask, self.allow):
             for rule in rules:
                 if _rule_matches(rule, tool, subject):
@@ -559,7 +598,7 @@ class PermissionRules:
         Bash commands go through decompose-and-check-every-segment,
         so this entry point is just as fail-closed as evaluate_bash.
         """
-        if (tool_name or "").strip().lower() == "bash":
+        if canonical_tool_name(tool_name) == "bash":
             return self.evaluate_bash(subject or "")
         decision, _rule = self._match(tool_name, subject)
         return decision
@@ -611,7 +650,7 @@ class PermissionRules:
         decision is None the rule is None, even if some segment of a
         compound command matched an allow rule on its own.
         """
-        if (tool_name or "").strip().lower() == "bash":
+        if canonical_tool_name(tool_name) == "bash":
             decision, rule, segments = self._evaluate_bash_detail(
                 subject or "")
             return {

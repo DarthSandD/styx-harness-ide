@@ -43,9 +43,26 @@ invocation, and the repo-map fits its budget on this repository
 (225 files scanned, about 1,005 of 1,024 tokens). Live model run
 through Styx Router was not repeated: STYX_API_KEY is not set in
 this environment, so verification used the scripted provider
-through the exact CLI and runtime paths, as in Stage 1. Web
-fetch/search tools, listed under Stage 2 in the study, are not
-built yet and stay pending below.
+through the exact CLI and runtime paths, as in Stage 1.
+
+Stage 2 web tools built 2026-12-12 (the Stage 2 leftover):
+web_fetch (stdlib urllib, html.parser readable-text extraction,
+caps, redirects re-checked per hop, content-type and charset
+handling, clear User-Agent, credential URLs refused, output
+redacted) and web_search (provider seam: JSON search API via
+STYX_SEARCH_API_URL plus STYX_SEARCH_API_KEY from the environment,
+else a keyless public HTML endpoint that returns a structured
+honest error when blocked, never fabricated results). SSRF guard
+blocks private, loopback, link-local, and metadata addresses by
+default, with STYX_WEB_ALLOW_PRIVATE as the explicit local-dev
+opt-in that untrusted workspaces cannot set. Permission rules
+match WebFetch(domain) and WebSearch(pattern), deny over ask over
+allow; default is exact approval showing the URL or query, an
+allow rule pre-authorizes, plan mode keeps both tools through the
+same gate, and a sandbox dial with network off fails both before
+any approval prompt. Evidence: 25 new stub-server tests (no live
+network) plus a scripted-provider CLI exercise in a scratch
+workspace; full suite 241 tests green.
 
 ## Claude Code CLI capabilities
 
@@ -75,7 +92,7 @@ built yet and stay pending below.
 | Background sessions | 3 | pending |
 | Worktree isolation | 3 | pending |
 | Context inspector | 2 | done: styx context and /context, estimated tokens by category vs window |
-| Web fetch/search tools | 2 | pending |
+| Web fetch/search tools | 2 | done: web_fetch readable text with SSRF guard, web_search API provider plus keyless HTML fallback with honest failure, WebFetch(domain)/WebSearch(pattern) rules, exact approval by default, sandbox network-off fails closed |
 | Cost and usage reporting | 0 | done (unknown when provider hides cost) |
 | Budgets and stuck detection | 0 | done |
 

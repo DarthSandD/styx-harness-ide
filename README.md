@@ -298,12 +298,45 @@ serves, without sending a key in that request.
   labelled; provider usage is the truth.
 - REPL slash commands added: `/context`, `/skills`, `/memory`,
   `/compact`.
+- Web tools: `web_fetch` reads one http(s) URL as readable text
+  (title, headings, body; scripts, navigation, and chrome stripped,
+  links on request), and `web_search` returns result titles, URLs,
+  and snippets. Both are external read tools: permission rules
+  match `WebFetch(domain)`, `WebFetch(*.example.com)`,
+  `WebFetch(https://example.com/docs/*)`, and
+  `WebSearch(query pattern)` with deny over ask over allow. An
+  allow rule pre-authorizes; anything else needs exact human
+  approval showing the URL or query, in every mode including plan
+  (read-only) and trusted. Auto-approve settings never wave a web
+  call through. When the sandbox dial blocks network (sandbox on,
+  network off), both tools fail before any approval prompt with a
+  plain explanation.
+- Web safety: URLs with embedded credentials are refused, only
+  http and https are fetched, downloads and output are capped,
+  binary content types are refused, output is secret-redacted, and
+  every request identifies as StyxHarness. An SSRF guard resolves
+  the host and blocks private, loopback, link-local, and cloud
+  metadata addresses on the first request and every redirect hop.
+  `--web-allow-private` (or `STYX_WEB_ALLOW_PRIVATE`) is the
+  explicit opt-in for fetching localhost in local development; an
+  untrusted workspace cannot set it or the search endpoints.
+  robots.txt is not consulted: a fetch is one human-approved URL,
+  not a crawl.
+- Search providers: set `STYX_SEARCH_API_URL` (optionally with
+  `{query}` and `{count}` placeholders) and `STYX_SEARCH_API_KEY`
+  for a JSON search API; the key travels only in an Authorization
+  header and only ever comes from the environment. Without an API,
+  search falls back to a keyless public HTML endpoint
+  (`STYX_SEARCH_URL_TEMPLATE` overrides it). If that endpoint
+  blocks, challenges, or returns no parseable results, the tool
+  returns a structured error. Results are never invented.
 
 ## Permission modes
 
 - Observe: read, glob, and grep run; edit, write, and mutating bash
   commands are blocked outright. Plainly read-only bash commands may
-  still run after policy classification.
+  still run after policy classification. Web tools run only through
+  their approval gate or an allow rule.
 - Ask: read-only tools run automatically; edit, write, and medium or
   high risk bash commands need exact approval; outside the workspace
   is always denied.
@@ -312,7 +345,9 @@ serves, without sending a key in that request.
   workspace is always denied, and hard-blocked operations such as
   `git push` stay blocked in every mode.
 - Plan: read, glob, and grep run; edit, write, and mutating bash are
-  blocked; the run ends with a plan file instead of changes.
+  blocked; the run ends with a plan file instead of changes. Web
+  fetch and search are read-only, so they stay available in plan
+  mode through the same exact-approval gate.
 
 There is no unrestricted mode and no disable-all-security mode.
 

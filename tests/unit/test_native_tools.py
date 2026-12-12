@@ -218,11 +218,12 @@ class TestNativeTools(unittest.TestCase):
         terminal = TerminalTool(self.ws)
         registry = build_native_registry(self.ws, terminal)
         self.assertEqual(registry.names(),
-                         ["bash", "edit", "glob", "grep", "read", "write"])
+                         ["bash", "edit", "glob", "grep", "read",
+                          "web_fetch", "web_search", "write"])
         self.assertIsNotNone(registry.file_state)
         self.assertIs(registry.get("read").state, registry.file_state)
         self.assertIs(registry.get("edit").state, registry.file_state)
-        self.assertEqual(len(registry.definitions()), 6)
+        self.assertEqual(len(registry.definitions()), 8)
         schemas = registry.openai_schemas()
         self.assertEqual([s["function"]["name"] for s in schemas],
                          registry.names())

@@ -74,6 +74,11 @@ files, bounded curated memory with a staged approval inbox
 regexes instead of tree-sitter, so the core stays stdlib-only),
 SKILL.md progressive disclosure, deferred MCP tool schemas with an
 on-demand schema search tool (OpenCode, MIT), and staged compaction
-with re-injection of key state from disk. All Stage 2 code in this
-repository is an original implementation written for Styx; no
-third-party code, prompts, or assets were copied.
+with re-injection of key state from disk. The Stage 2 web tools
+(web_fetch, web_search) likewise take only the public mechanism
+concept of fetch/search tools gated by domain and query permission
+specifiers; the HTTP client, SSRF guard, HTML extraction, and
+search parsing are original stdlib-only implementations. All
+Stage 2 code in this repository is an original implementation
+written for Styx; no third-party code, prompts, or assets were
+copied.

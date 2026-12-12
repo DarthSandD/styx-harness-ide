@@ -20,6 +20,16 @@ bound to their exact approval key. Read, glob, and grep need no
 approval. A rejected, blocked, or failed tool is an observation for
 the model, never a crash and never reported as success.
 
+Web tools (Stage 2 leftover): web_fetch and web_search are
+external read tools. Permission rules match WebFetch(domain) and
+WebSearch(query pattern); deny wins, an allow rule pre-authorizes,
+and anything else needs exact human approval showing the URL or
+query, in every permission mode including plan (they are read-only,
+so plan mode allows them through the same gate). When the sandbox
+dial blocks network, both fail before any approval prompt with a
+plain explanation. Auto-approve settings never wave a web call
+through; only a rule allow or an exact approval does.
+
 Stage 1 control plane: permission rules (deny over ask over allow)
 are checked before approvals and never override the hard floor
 (prohibited commands, outside-workspace paths). Deterministic hooks
@@ -56,7 +66,8 @@ from styx_harness.workspace.manager import WorkspaceManager
 
 READ_ONLY_TOOLS = {"read", "glob", "grep"}
 FILE_TOOLS = {"read", "edit", "write", "glob", "grep"}
-KNOWN_TOOLS = FILE_TOOLS | {"bash"}
+WEB_TOOLS = {"web_fetch", "web_search"}
+KNOWN_TOOLS = FILE_TOOLS | {"bash"} | WEB_TOOLS
 
 # Bash commands that are plainly read-only in observe mode. Anything
 # with redirection, chaining, or a mutating verb is blocked there.
@@ -91,8 +102,13 @@ class AgentRuntime:
         self.audit = audit
         self.session = session
         self.state = AgentState(task=session.get("task", ""))
+        from styx_harness.tools.web import web_options_from_config
+
+        self.web_options = web_options_from_config(
+            config, network_blocked_reason=self._sandbox_network_block())
         self.registry = build_native_registry(
-            workspace, terminal, max_output_chars=config.max_output_chars)
+            workspace, terminal, max_output_chars=config.max_output_chars,
+            web_options=self.web_options)
         # Kept for callers that inspected the old attribute.
         self.file_tools = {name: self.registry.get(name) for name in sorted(FILE_TOOLS)}
         self.event_log_path = os.path.join(config.data_dir, "events.sqlite3")
@@ -127,6 +143,28 @@ class AgentRuntime:
         # tests keep the legacy two-message prompt unchanged.
         self.context_engine = context_engine
         self.compactions: list[dict] = []
+
+    def _sandbox_network_block(self) -> str:
+        """Reason string when the sandbox dial blocks network, else "".
+
+        The dial blocks network when a sandbox mode is on and
+        network was not explicitly allowed. Sandbox off means the
+        dial imposes nothing; permission rules and exact approval
+        still gate every web call.
+        """
+        sandbox = getattr(self.terminal, "sandbox", None)
+        if sandbox is not None:
+            mode = getattr(sandbox, "mode", "off")
+            allow_network = bool(getattr(sandbox, "allow_network", False))
+        else:
+            mode = str(getattr(self.config, "sandbox", "off") or "off")
+            allow_network = bool(getattr(self.config, "allow_network", False))
+        if mode != "off" and not allow_network:
+            return ("network is blocked by the sandbox dial (sandbox "
+                    "%s, network off); web tools cannot reach the "
+                    "network. Re-run with --allow-network or "
+                    "--sandbox off if that is intended." % mode)
+        return ""
 
     # -- event store and history ------------------------------------
 
@@ -692,6 +730,9 @@ class AgentRuntime:
         if name == "bash":
             return self._execute_bash(call, tool, args)
 
+        if name in WEB_TOOLS:
+            return self._execute_web(call, tool, name, args)
+
         # read, glob, grep: no approval unless a rule says otherwise.
         subject = str(args.get("path") or args.get("pattern") or "")
         decision, rule = self._rule_decision(name, subject)
@@ -712,6 +753,58 @@ class AgentRuntime:
                 return self._blocked_result(
                     "approval rejected for %s" % key), "rejected"
         return self._run_tool(tool, args), "ok"
+
+    def _execute_web(self, call: dict, tool, name: str,
+                     args: dict) -> tuple[dict, str]:
+        """web_fetch / web_search through rules, sandbox, approval.
+
+        Order: deny rule, sandbox network block, allow rule, then
+        exact approval (forced, so auto-approve settings cannot
+        wave an external call through; same stance as mcp_call).
+        Plan and observe modes allow web tools: they only read, and
+        the approval shows the exact URL or query either way.
+        """
+        subject = str(args.get("url") or args.get("query") or "")
+        key = "%s %s" % (name, subject)
+        reasons = ["web fetch: %s" % subject if name == "web_fetch"
+                   else "web search: %s" % subject]
+        decision, rule = self._rule_decision(name, subject)
+        if decision == "deny":
+            self._record({"type": "policy_blocked", "command": key,
+                          "risk_level": "medium",
+                          "reasons": reasons + ["permission rule deny"],
+                          "error": "permission rule denied: %s" % rule})
+            return self._blocked_result(
+                "permission rule denied: %s" % rule), "blocked"
+        blocked_reason = ""
+        getter = getattr(tool, "network_blocked_reason", None)
+        if callable(getter):
+            blocked_reason = getter() or ""
+        if blocked_reason:
+            self._record({"type": "policy_blocked", "command": key,
+                          "risk_level": "medium", "reasons": reasons,
+                          "error": blocked_reason})
+            return self._blocked_result(blocked_reason), "blocked"
+        if decision != "allow":
+            allowed, outcome = self._approve_exact(
+                call, key, "medium", reasons, force=True)
+            if not allowed:
+                if outcome == "cancel":
+                    return self._blocked_result("cancelled by user"), "cancel"
+                if outcome == "rejected":
+                    self._record({"type": "approval_rejected",
+                                  "command": key, "risk_level": "medium",
+                                  "reasons": reasons})
+                    return self._blocked_result(
+                        "approval rejected for %s" % key), "rejected"
+                self._record({"type": "policy_blocked", "command": key,
+                              "risk_level": "medium", "reasons": reasons,
+                              "error": "approval required for %s" % key})
+                return self._blocked_result(
+                    "approval required for %s; no approval callback"
+                    % key), "blocked"
+        result = self._run_tool(tool, args)
+        return result, "ok" if result["ok"] else "error"
 
     def _execute_context_tool(self, call: dict) -> tuple[dict, str]:
         """Stage 2 tools: skill, tool_search, mcp_call, memory_propose.

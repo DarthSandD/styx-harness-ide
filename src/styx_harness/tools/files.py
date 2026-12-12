@@ -84,6 +84,8 @@ def _definition(name, description, properties, required, tool_class,
         timeout_seconds=timeout_seconds,
         output_cap=output_cap,
         parallel_safe=parallel_safe,
+        plan_mode_safe=(tool_class == "read"),
+        subagent_inheritable=True,
     )
 
 

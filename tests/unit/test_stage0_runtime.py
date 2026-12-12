@@ -119,7 +119,8 @@ class TestStage0Runtime(unittest.TestCase):
             self.assertEqual(first["data"]["path"], "c.txt")
             schema_names = {t["function"]["name"] for t in provider.seen_tools[0]}
             self.assertEqual(schema_names,
-                             {"read", "edit", "write", "glob", "grep", "bash"})
+                             {"read", "edit", "write", "glob", "grep",
+                              "bash", "web_fetch", "web_search"})
 
     def test_multi_file_edit_and_write_flow(self):
         with tempfile.TemporaryDirectory() as tmp:

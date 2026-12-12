@@ -45,6 +45,11 @@ class ToolDefinition:
     timeout_seconds: float = 30.0
     output_cap: int = 20000
     parallel_safe: bool = False
+    # Read-only in plan mode (no workspace or external mutation).
+    plan_mode_safe: bool = False
+    # May be inherited by a subagent, still under the parent
+    # permission rules and approval gate (Stage 3 delegation).
+    subagent_inheritable: bool = True
 
     def openai_schema(self) -> dict:
         return {
@@ -66,6 +71,8 @@ class ToolDefinition:
             "timeout_seconds": self.timeout_seconds,
             "output_cap": self.output_cap,
             "parallel_safe": self.parallel_safe,
+            "plan_mode_safe": self.plan_mode_safe,
+            "subagent_inheritable": self.subagent_inheritable,
         }
 
 

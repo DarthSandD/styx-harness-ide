@@ -29,7 +29,12 @@ workspace cannot load project hooks or grant itself permission
 allow rules; run `styx trust` once per workspace to trust it.
 Permission modes: observe, ask, trusted, plan. Sandbox dial:
 --sandbox off, workspace-write, or read-only, separate from
-approvals.
+approvals. Web tools (web_fetch, web_search) need exact approval
+unless a WebFetch(domain) or WebSearch(pattern) allow rule covers
+them; private addresses are SSRF-blocked unless --web-allow-private
+is given for local development. Search uses STYX_SEARCH_API_URL
+plus STYX_SEARCH_API_KEY when set, else a keyless HTML endpoint
+that fails honestly when blocked.
 
 The default provider route is the local Styx Router at
 http://127.0.0.1:20127/v1, using native tool calling. Native
@@ -232,6 +237,10 @@ _ENV_FIELDS = {
     "STYX_REPOMAP_TOKENS": "repomap_tokens",
     "STYX_SKILLS_ENABLED": "skills_enabled",
     "STYX_MCP_ENABLED": "mcp_enabled",
+    "STYX_WEB_ALLOW_PRIVATE": "web_allow_private",
+    "STYX_SEARCH_API_URL": "search_api_url",
+    "STYX_SEARCH_API_KEY_ENV": "search_api_key_env",
+    "STYX_SEARCH_URL_TEMPLATE": "search_url_template",
     "STYX_DATA_DIR": "data_dir",
     "STYX_SESSION_ID": "session_id",
 }
@@ -305,6 +314,10 @@ def load_config(args) -> StyxConfig:
         config.sandbox_required = True
     if getattr(args, "trust_workspace", False):
         config.trust_workspace = True
+    if getattr(args, "web_allow_private", False):
+        config.web_allow_private = True
+    if getattr(args, "search_api_url", ""):
+        config.search_api_url = args.search_api_url
     return config
 
 
@@ -535,6 +548,10 @@ def _add_global_args(target, suppress: bool) -> None:
                         default=argparse.SUPPRESS if suppress else "")
     target.add_argument("--sandbox-required", action="store_true", default=argparse.SUPPRESS if suppress else False)
     target.add_argument("--trust-workspace", action="store_true", default=argparse.SUPPRESS if suppress else False)
+    target.add_argument("--web-allow-private", action="store_true", default=argparse.SUPPRESS if suppress else False,
+                        help="allow web_fetch to private/loopback addresses (local development only)")
+    target.add_argument("--search-api-url", default=default,
+                        help="search API endpoint for web_search (key from STYX_SEARCH_API_KEY)")
 
 
 
@@ -548,6 +565,11 @@ def cmd_config(args) -> int:
     print("effective permission_mode: %s" % config.permission_mode)
     print("effective sandbox: %s (required: %s)"
           % (config.sandbox, config.sandbox_required))
+    print("effective web: allow_private=%s search_api_url=%s "
+          "search_key_env=%s (key value never shown)"
+          % (config.web_allow_private,
+             config.search_api_url or "(keyless HTML endpoint)",
+             config.search_api_key_env))
     print("workspace trusted: %s" % loaded.trusted)
     return 0
 
@@ -688,7 +710,9 @@ SLASH_HELP = """Slash commands:
   /compact       compact the conversation now, with re-injection
   /model         show provider and model
   /exit          leave the REPL
-Anything else is sent as a task. Approvals are exact, per command."""
+Anything else is sent as a task. Approvals are exact, per command.
+Web tools (web_fetch, web_search) ask for exact approval showing
+the URL or query, unless a WebFetch/WebSearch allow rule covers it."""
 
 
 def cmd_repl(args) -> int:

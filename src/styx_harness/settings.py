@@ -17,7 +17,13 @@ SCOPES = ("user", "project", "local")
 # Top-level keys an untrusted workspace may not contribute. These keys
 # register executable or model-facing capability, so loading them from a
 # repository the user has not trusted would be a code execution path.
-UNTRUSTED_BLOCKED_KEYS = ("mcpServers", "mcp_servers", "skills", "plugins")
+UNTRUSTED_BLOCKED_KEYS = (
+    "mcpServers", "mcp_servers", "skills", "plugins",
+    # Web egress controls: an untrusted repo must not point search
+    # at its own endpoint or switch off the SSRF guard.
+    "web_allow_private", "search_api_url", "search_url_template",
+    "search_api_key_env",
+)
 
 
 @dataclass

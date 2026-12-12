@@ -22,6 +22,7 @@ from styx_harness.tools.files import (
     ReadTool,
     WriteTool,
 )
+from styx_harness.tools.web import WebFetchTool, WebOptions, WebSearchTool
 
 
 class BashTool(Tool):
@@ -56,6 +57,8 @@ class BashTool(Tool):
             timeout_seconds=float(timeout),
             output_cap=int(output_cap),
             parallel_safe=False,
+            plan_mode_safe=False,
+            subagent_inheritable=True,
         )
 
     def validate(self, args: dict) -> None:
@@ -132,8 +135,15 @@ class ToolRegistry:
 
 
 def build_native_registry(workspace, terminal, state=None,
-                          max_output_chars: int = 20000) -> ToolRegistry:
-    """Build the Stage 0 native registry around one shared FileState."""
+                          max_output_chars: int = 20000,
+                          web_options: WebOptions | None = None) -> ToolRegistry:
+    """Build the native registry around one shared FileState.
+
+    Web tools are always registered; whether they may reach the
+    network is decided by permission rules, exact approval, the
+    sandbox dial (web_options.network_blocked_reason), and the SSRF
+    guard, never by hiding the tool from the model.
+    """
     shared_state = state if state is not None else FileState()
     registry = ToolRegistry()
     registry.file_state = shared_state
@@ -148,4 +158,7 @@ def build_native_registry(workspace, terminal, state=None,
         registry.register(tool)
     if terminal is not None:
         registry.register(BashTool(terminal))
+    options = web_options or WebOptions(max_output_chars=max_output_chars)
+    registry.register(WebFetchTool(options))
+    registry.register(WebSearchTool(options))
     return registry
