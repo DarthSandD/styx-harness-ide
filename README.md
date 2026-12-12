@@ -523,6 +523,110 @@ entry.
   `/reflect`, and `/skills` extended (`/skills <name>` shows a
   body, `/skills inbox` lists skill proposals).
 
+## Stage 5: persistence surfaces
+
+Profiles, durable cron, the messaging gateway, recipes, full MCP
+scopes, code plugins, and terminal backends. The rules from
+earlier stages do not move: exact approvals, the hard floor,
+learning never grants authority, and secrets come from the
+environment only.
+
+- Isolated profiles: `styx profile list|create|show|use|clone|
+  delete` (delete needs `--yes`). `--profile` and `STYX_PROFILE`
+  work on every command; selection order is flag, environment,
+  the `profile use` pointer, then default. The default profile
+  keeps the legacy paths exactly (`~/.styx` home, `./data` data
+  directory), so nothing migrates. A named profile lives at
+  `~/.styx/profiles/<name>` with its own settings, STYX.md,
+  memory, skills, agents, recipes, plugins, cron, gateway state,
+  and `data/` (sessions, event store, inbox, ledger). Memory,
+  skills, and sessions in one profile are invisible in another,
+  and a test proves it. Clone copies identity, skills, memory,
+  agents, recipes, and sanitized settings; sessions, cron jobs,
+  gateway allowlists, workspace trust, and credentials never
+  clone, and excluded secret keys and token files are listed by
+  path. Every cron job, gateway message, background session, and
+  subagent carries its profile explicitly. `STYX_HOME` moves the
+  whole tree (tests use it).
+- Durable cron: jobs are JSON data in the profile cron directory
+  with schedule (five fields, steps, ranges, lists, local time),
+  prompt or recipe or skill, profile, tool policy, budget,
+  delivery target, overlap policy (skip or queue), missed-run
+  policy (skip or run_once), and an idempotency key per fire so
+  a repeated tick never runs the same fire twice. `styx cron
+  add|list|show|remove|enable|disable|run-now|tick|daemon|
+  history`, with `--dry-run`. The daemon is a foreground loop
+  with a lock file and heartbeat; `tick` is the one-shot form
+  for system cron or a systemd timer. Unattended policy is the
+  point: there is no approval callback, so anything needing
+  exact approval is denied and recorded in history and delivery.
+  Narrow allow rules on the job pre-authorize specific actions;
+  deny rules and the hard floor (git push) still win, and
+  trusted mode is not available unattended. Delivery goes to a
+  file, a log, or the gateway when configured, with a file copy
+  kept either way. Cron-referenced skills register in the
+  curator reference list so aging skips them.
+- Messaging gateway: a channel-neutral core maps platform users
+  to principals with a profile, permission mode, and tool list;
+  per-chat sessions bind to that profile. Telegram runs over the
+  Bot API with stdlib urllib long polling; the token comes from
+  `STYX_TELEGRAM_TOKEN` only, never a config file, and is
+  redacted everywhere. `styx gateway telegram pair` creates a
+  one-use pairing code; non-allowlisted users are refused.
+  In-chat approvals are exact: the prompt shows the exact
+  command and a hash bound to it, and only `approve <hash>` or
+  `deny <hash>` from the allowlisted user in that chat resolves
+  it. Timeout denies. WhatsApp is an honest seam, not a fake:
+  the official API needs Meta business credentials and a public
+  webhook endpoint, and unofficial bridges need a linked-device
+  protocol stack, so Styx ships the adapter interface and
+  webhook payload validation and says not implemented in
+  `styx gateway whatsapp status`. No real message is sent by
+  tests; the Telegram tests use a stub Bot API server.
+- Recipes and DAG: YAML (bounded subset parser: maps, lists,
+  scalars, block strings, clear errors outside the subset) or
+  JSON recipes in the profile recipes directory, with typed
+  params, instructions, a tool allowlist capped by parent
+  permissions, steps with dependencies, sub-recipes, verifier
+  shell checks with retry and feedback, and an optional JSON
+  response schema. The runner is deterministic topological
+  order with optional parallel independent steps; cycles are a
+  validation error. A verifier that never passes fails the run
+  honestly with the check output. Run records persist under
+  `recipes/runs/`. See `examples/recipe-fix-build.yaml`.
+- MCP full scopes: user, project, and local `mcpServers` with
+  whole-entry precedence (local over project over user, never
+  field-merged) and trust approval for project and local
+  servers. Per-server allow and deny tool lists, timeout, output
+  cap, and rate limit. Stdio environment filtering passes only
+  declared names; provider keys are never inherited by default,
+  and `env_from` and `headers_env` read secrets from the
+  environment instead of settings files. Streamable HTTP
+  transport over urllib parses JSON and SSE replies and carries
+  the session id header. Deferred schemas and exact approval
+  from Stage 2 are unchanged. `styx mcp list|health|tools`.
+- Code plugins: manifests in the profile plugins directory with
+  name, version, capabilities, and a SHA-256 checksum pin on the
+  entrypoint. Hook-command plugins run like settings hooks; RPC
+  plugins run in a subprocess speaking JSON lines and register
+  hooks and tools. Plugin code never runs in-process, gets a
+  minimal environment, and its tools still need exact approval
+  through `plugin_tool`. A checksum mismatch refuses the plugin.
+  Project plugins require a trusted workspace. `styx plugins
+  list|show`.
+- Terminal backends: `--terminal-backend local|docker|ssh` with
+  `--docker-image` and `--ssh-target`. Policy gates run before
+  any backend; the backend only decides where an approved
+  command executes, and results carry the backend label. Docker
+  runs with no network and the workspace mounted; SSH uses
+  BatchMode key auth. A missing CLI, daemon, image, or target is
+  an honest unavailable error, never a silent local fallback.
+  Docker is not available on the development VM, so its command
+  construction is unit-tested and its live run is unverified;
+  the docs say so rather than claiming parity.
+- REPL additions: `/profile`, `/cron`, `/recipes`, `/gateway`,
+  `/plugins`, `/mcp`.
+
 ## Permission modes
 
 - Observe: read, glob, and grep run; edit, write, and mutating bash

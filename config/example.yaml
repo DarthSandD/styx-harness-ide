@@ -52,3 +52,29 @@ reflection_min_tool_calls: 3
 # deleted). Pinned and referenced skills are skipped.
 curator_stale_days: 14
 curator_archive_days: 30
+
+# Stage 5 persistence surfaces. Profile selection is --profile,
+# STYX_PROFILE, or the profile use pointer; it is never read from
+# a config file. Terminal backend targets are operator
+# configuration and are blocked from untrusted workspaces.
+terminal_backend: local
+docker_image: ""
+ssh_target: ""
+plugins_enabled: true
+# MCP servers live in settings.json under mcpServers, per scope
+# (user profile home, project, local) with whole-entry
+# precedence. Example user-scope entry:
+# {
+#   "mcpServers": {
+#     "files": {
+#       "command": "my-mcp-server", "args": [],
+#       "deny_tools": ["delete"], "timeout_seconds": 20,
+#       "max_output_chars": 20000, "rate_limit_per_minute": 60,
+#       "env_from": {"API_TOKEN": "MY_API_TOKEN"}
+#     },
+#     "remote": {
+#       "type": "http", "url": "https://example.com/mcp",
+#       "headers_env": {"Authorization": "MY_MCP_AUTH"}
+#     }
+#   }
+# }

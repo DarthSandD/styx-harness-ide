@@ -1,0 +1,34 @@
+# Example recipe. Copy into a profile recipes directory:
+#   ~/.styx/recipes/fix-build.yaml
+#   ~/.styx/profiles/<name>/recipes/fix-build.yaml
+# Run: styx recipe run fix-build --param target=build
+# The tool list is capped by parent permissions; declaring a
+# tool here grants nothing the parent does not already offer.
+name: fix-build
+description: Inspect, fix, and verify a failing build
+params:
+  target:
+    type: string
+    required: true
+    description: What to fix, for example build or tests
+  mode:
+    type: enum
+    choices: [fast, thorough]
+    default: fast
+tools: [read, glob, grep, bash, edit, write]
+instructions: |
+  Work in small steps. Prefer the smallest change that makes
+  the verifier pass, and say plainly what you changed.
+steps:
+  - id: inspect
+    task: Inspect the workspace and find why {{target}} fails.
+  - id: fix
+    task: Fix {{target}} in {{mode}} mode.
+    depends_on: [inspect]
+    verifier:
+      command: test -f fixed.txt
+      timeout_seconds: 60
+    retries: 2
+  - id: report
+    task: Report what changed for {{target}} and the evidence.
+    depends_on: [fix]

@@ -124,6 +124,51 @@ limits: reflection distillation for /learn is deterministic, not
 model-written; curator references exist before cron (Stage 5);
 the ledger stores prior content, so the data directory is private.
 
+Stage 5 persistence surfaces built 2026-12-12: isolated profiles
+(default preserves legacy paths, clone excludes sessions, trust,
+allowlists, and credentials with the excluded list printed),
+durable cron (five-field parser, idempotent fires, overlap and
+missed policies, daemon lock and heartbeat, tick for external
+schedulers, unattended exact approvals denied and recorded,
+narrow allow rules pre-authorize, hard floor unchanged, file,
+log, and gateway delivery, curator references for cron skills),
+messaging gateway (channel-neutral core, allowlist pairing,
+per-chat profile routing, per-channel tool restrictions, in-chat
+exact approvals bound to a hash with timeout denying, Telegram
+Bot API over urllib with the token from the environment only and
+redacted, WhatsApp as a documented seam with webhook payload
+validation and no fake sending), recipes (bounded YAML subset
+parser plus JSON, typed params, deterministic DAG runner with
+cycle detection, sub-recipes, verifier retries with feedback and
+honest failure, tool allowlist capped by parent permissions),
+MCP full (user, project, local scopes with whole-entry
+precedence and trust gating, per-server allow and deny lists,
+timeout, output cap, rate limit, env filtering with secrets not
+inherited, streamable HTTP transport with JSON and SSE replies
+and auth headers from the environment, health CLI), code plugins
+(manifest with checksum pin, hook-command and subprocess JSON-RPC
+tiers, never in-process, untrusted project plugins refused,
+plugin tools behind exact approval), and terminal backends
+(local, docker, ssh behind the same policy gates with honest
+unavailable errors). Study acceptance is covered by tests: a
+cron tick runs a due job unattended through the real runtime and
+a dangerous write is denied and recorded while a narrow allow
+rule pre-authorizes it and git push stays blocked; a gateway
+message routes to the correct profile and session with
+non-allowlisted users refused and approve and deny replies bound
+to the approval hash; a recipe verifier retries until the check
+passes and fails honestly when it never does. Live model run
+through Styx Router was not repeated: STYX_API_KEY is not set in
+this environment, so verification used scripted providers through
+the real runtime and CLI paths, plus stub Telegram and MCP
+servers on loopback. No real message was sent. Known limits:
+WhatsApp sending and receiving are not implemented (no clean
+stdlib path); docker is unavailable on the development VM, so
+the docker backend is unit-tested for command construction and
+honest unavailability, not live-verified; SSH reachability is
+proven by the first command, not pre-checked; plugin tools and
+MCP tools are not inherited by subagents.
+
 ## Claude Code CLI capabilities
 
 | Capability | Styx stage | Status |
@@ -143,7 +188,7 @@ the ledger stores prior content, so the data directory is private.
 | Skills (SKILL.md, progressive disclosure) | 2 load, 4 manage | done: metadata index, body on invocation, trust-gated project skills; management through staged inbox approval (create, patch, edit, archive, support file) with template, duplicate detection, provenance |
 | Hooks (deterministic, can deny) | 1 | done: Pre/PostToolUse, UserPromptSubmit, SessionStart/End, Stop |
 | Plan mode (permission state, plan file) | 1 | done |
-| MCP client (deferred schemas, trust approval) | 2 deferred, 5 full | done deferred: stdio client, names-only index, tool_search loads schema, mcp_call needs exact approval; full scopes/limits stage 5 |
+| MCP client (deferred schemas, trust approval) | 2 deferred, 5 full | done: stdio and streamable HTTP, names-only index, tool_search loads schema, mcp_call needs exact approval, user/project/local scopes with whole-entry precedence and trust gating, per-server allow/deny, timeout, output cap, rate limit, env filtering, health CLI |
 | Instruction hierarchy (project/user/local files) | 2 | done: capped chain, trust-gated project/local, just-in-time subdirectory files |
 | Auto-memory | 2 bounded + inbox, 4 reflection | done: bounded MEMORY.md/USER.md frozen snapshot, staged inbox approval, background reflection (off, manual, auto) into the unified inbox, curator with ledger and rollback; cap overflow stages a visible consolidation proposal |
 | Compaction with re-injection from disk | 2 | done: prune then extractive summarize, task/plan/files re-injected, event recorded |
@@ -168,14 +213,14 @@ the ledger stores prior content, so the data directory is private.
 | Background reflection proposing memory/skill patches | 4 | done: off, manual, auto; hidden reflection profile with memory_propose and skill_propose only, strict schema, what-not-to-save, preference order, cost recorded, unified inbox |
 | Curator aging, ledger, rollback | 4 | done: telemetry counters, 14d stale, 30d archived never deleted and restorable, pinned and referenced skipped, opt-in consolidation proposals, append-only ledger with hashes, ledger failure blocks writes, rollback by hash |
 | /learn and /journey | 4 | done: /learn distils file, URL through the web_fetch gate, or session into an inbox skill proposal; /journey audits proposals, approvals, rejections, curator actions, rollbacks |
-| Messaging gateway (Telegram, WhatsApp, in-chat approvals) | 5 | pending |
-| Isolated profiles | 5 | pending |
-| Durable cron jobs | 5 | pending |
+| Messaging gateway (Telegram, WhatsApp, in-chat approvals) | 5 | telegram done: allowlist pairing, per-chat profile routing, in-chat exact approvals bound to a hash, token env-only and redacted, stub-server tested; whatsapp seam only, honestly not implemented (no clean stdlib path) |
+| Isolated profiles | 5 | done: isolated home per profile, default preserves legacy paths, clone excludes sessions/trust/allowlists/credentials, delete needs --yes, isolation tested |
+| Durable cron jobs | 5 | done: jobs as data, daemon and tick, idempotent fires, overlap/missed policies, unattended denials recorded, delivery to file/log/gateway, curator references |
 | Delegation to subagents | 3 | done: same delegate tool, envelope, caps, and permission intersection as the Claude Code row |
 | Tool-RPC code execution | 3 | done: code tool, Python script with tools.read/grep/glob/edit/write/bash over JSON lines through the same gates, stdout and result only into context |
-| Recipes and workflow DAG | 5 | pending |
-| Plugins and hooks | 1 hooks, 5 code plugins | hooks done, code plugins pending stage 5 |
-| Terminal backends (local, Docker, SSH) | 1 sandbox dial, later backends | sandbox dial done, Docker and SSH backends later |
+| Recipes and workflow DAG | 5 | done: YAML subset plus JSON, typed params, deterministic DAG with cycle detection, sub-recipes, verifier retries, permission cap |
+| Plugins and hooks | 1 hooks, 5 code plugins | done: hooks plus checksum-pinned subprocess plugins (hook-command and JSON-RPC tiers, never in-process), untrusted project plugins refused, plugin tools behind exact approval |
+| Terminal backends (local, Docker, SSH) | 1 sandbox dial, 5 backends | done with honest limits: local, docker, and ssh behind the same policy gates, unavailable errors instead of silent fallback; docker not live-verified (unavailable on the dev VM), command construction unit-tested |
 | Model/provider routing | 0 Styx Router default + native providers | done |
 | Trajectory recording for evaluation | 4 | done: styx trajectory export, deterministic redacted JSONL (styx-trajectory/1) with events, tool calls, outcomes, usage |
 

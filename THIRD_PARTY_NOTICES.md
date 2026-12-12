@@ -113,3 +113,18 @@ every learned write through the inbox instead of applying it
 autonomously. All Stage 4 code in this repository is an original
 implementation written for Styx; no third-party code, prompts, or
 assets were copied.
+
+## Stage 5 mechanisms, 2026-12-12
+
+Stage 5 took mechanisms, not code: isolated profiles as separate
+homes, durable cron jobs with delivery and unattended policy, a
+messaging gateway with allowlist pairing and in-chat approvals,
+recipes with a workflow DAG and verifier retries, MCP client
+scopes with trust and limits, code plugins, and terminal backends
+(Hermes, MIT; Claude Code proprietary, concepts only). The
+Telegram Bot API and the Model Context Protocol are public
+protocol specifications; the clients here are original
+standard-library implementations written for Styx. WhatsApp is
+deliberately not implemented: there is no clean standard-library
+path, and the seam documents that instead of faking it. No
+third-party code, prompts, or assets were copied.
