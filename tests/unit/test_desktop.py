@@ -110,8 +110,22 @@ class TestDesktop(unittest.TestCase):
                 with open(os.path.join(ws, "hello.txt")) as handle:
                     self.assertEqual(handle.read().strip(), "Goodbye from Styx")
             finally:
+                # Wait for the task thread to finish before the
+                # temp workspace is deleted; on Windows a live
+                # subprocess cwd locks the directory.
+                for _ in range(50):
+                    try:
+                        status = http_request(
+                            "GET", base + "/status")["task"].get(
+                                "status")
+                    except Exception:
+                        break
+                    if status != "running":
+                        break
+                    time.sleep(0.2)
                 httpd.shutdown()
                 httpd.server_close()
+                thread.join(timeout=10)
 
 
 if __name__ == "__main__":
