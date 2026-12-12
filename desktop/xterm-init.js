@@ -4,13 +4,17 @@ import { FitAddon } from "./vendor/xterm/addon-fit.mjs";
 const params = new URLSearchParams(location.search);
 const PORT = params.get("port") || "18766";
 const API = "http://127.0.0.1:" + PORT + "/api";
+const TOKEN = params.get("token") || window.__STYX_TOKEN__ || "";
 let term = null;
 let fit = null;
 let currentId = "";
 let lastOutput = "";
 
 async function api(path, options) {
-  const res = await fetch(API + path, options);
+  const opts = Object.assign({}, options || {});
+  opts.headers = Object.assign({}, opts.headers || {},
+    TOKEN ? { "Authorization": "Bearer " + TOKEN } : {});
+  const res = await fetch(API + path, opts);
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || path);
   return data;
@@ -18,7 +22,7 @@ async function api(path, options) {
 
 function ensureTerm() {
   if (term) return;
-  term = new Terminal({ cursorBlink: true, fontFamily: "ui-monospace, SF Mono, Menlo, monospace", fontSize: 13, theme: { background: "#1d1d1f", foreground: "#f5f5f7" } });
+  term = new Terminal({ cursorBlink: true, fontFamily: "ui-monospace, SF Mono, Menlo, monospace", fontSize: 13, theme: { background: "#0B1226", foreground: "#e6f7ff", cursor: "#5EE7FF" } });
   fit = new FitAddon();
   window.styxFit = fit;
   term.loadAddon(fit);

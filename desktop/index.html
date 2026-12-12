@@ -6,6 +6,7 @@
 <title>Styx</title>
 <link rel="stylesheet" href="style.css">
 <link rel="stylesheet" href="vendor/xterm/xterm.css">
+<script>window.__STYX_TOKEN__ = "__STYX_TOKEN__";</script>
 </head>
 <body>
 <div id="app">
@@ -31,8 +32,9 @@
 <aside id="sidebar" aria-label="Sessions sidebar">
 <nav id="sidebar-nav" aria-label="Main navigation">
 <button id="new-session-btn">New session</button>
-<button data-page="skills">Skills &amp; Tools</button>
-<button data-page="messaging">Messaging</button>
+<button data-page="learning">Learning</button>
+<button data-page="skills">Skills</button>
+<button data-page="messaging">Gateway &amp; Cron</button>
 <button data-page="artifacts">Artifacts</button>
 </nav>
 <div class="search-row"><span aria-hidden="true">&#8983;</span><input id="session-search" placeholder="Search sessions" aria-label="Search sessions"></div>
@@ -44,7 +46,7 @@
 <button id="create-workspace" class="plain-link">Create workspace</button>
 <div id="profile-squares">
 <button data-bot="mock" class="profile-square" title="Mock profile">M</button>
-<button data-bot="openai_compatible" class="profile-square" title="9Router profile">9</button>
+<button data-bot="openai_compatible" class="profile-square" title="Router provider">R</button>
 <button id="new-profile-btn" class="profile-square" title="Profiles">+</button>
 </div>
 </aside>
@@ -52,25 +54,45 @@
 <section id="page-chat" class="page active">
 <div id="welcome-intro">
 <h1 class="hero">STYX</h1>
-<p class="hero-sub">Tell me a task, a goal, or a folder. I will work through it step by step, with a clear record of every change.</p>
+<p class="hero-sub">A local coding harness. Exact approvals before anything mutating runs, learning staged for your review, every step on the record.</p>
+<p class="muted small" id="first-run-note">First run is local-only: the offline mock provider is the default. Provider keys come from the environment only, never from a config file.</p>
 <button id="demo-btn" class="plain-link">Run demo task</button>
 </div>
 <div id="events" aria-live="polite"></div>
 <pre id="final-report"></pre>
+<div id="plan-banner" class="hidden" role="status">Plan mode: read-only. Styx will inspect and produce a plan file; edits and mutating commands are blocked.</div>
 <div id="task-progress">Task: idle</div>
+<div id="slash-palette" class="hidden" role="listbox" aria-label="Slash commands"></div>
 <div id="composer-bar">
 <button id="new-chat" aria-label="New chat">+</button>
-<input id="task-input" placeholder="What is on your mind?" aria-label="Task">
+<input id="task-input" placeholder="Describe a task, or type / for commands" aria-label="Task">
 <button id="start-task" class="send-btn" aria-label="Send">&#8593;</button>
+<button id="plan-toggle" class="stop-btn" aria-pressed="false">Plan</button>
 <button id="stop-task" class="stop-btn">Stop</button>
 </div>
-<div id="chat-statusbar"><span id="status-left">Runtime: checking</span><span class="status-spacer"></span><label>Model <select id="provider-select"><option value="mock">Mock</option><option value="openai_compatible">9Router</option></select></label><span id="status-version">Styx 0.1.0</span></div>
+<div id="chat-statusbar"><span id="status-left">Runtime: checking</span><span id="status-mode">mode ask</span><span id="status-context">context ?</span><span id="status-cost">cost unknown</span><span id="status-inbox">inbox 0</span><span class="status-spacer"></span><label>Provider <select id="provider-select"><option value="mock">Mock (offline)</option><option value="styx_router">Styx Router</option><option value="openai_compatible">Router (OpenAI-compatible)</option><option value="anthropic">Anthropic</option></select></label><span id="status-version">Styx 0.1.0</span></div>
 </section>
 <section id="page-skills" class="page">
 <div class="page-body">
-<h1>Skills</h1>
-<p class="muted">Styx does not connect to the Hermes skills catalog. These are Styx's own tools, with the same policy and approval checks as agent tasks.</p>
-<ul id="skill-list"><li>Terminal tool, workspace scoped, policy checked</li><li>File tools: read, write, list, search, workspace scoped, no shell</li><li>Mock provider, scripted demo actions</li><li>OpenAI-compatible provider, real model calls with a key</li></ul>
+<h1>Skill library</h1>
+<p class="muted">Skills load by name only when invoked. The curator ages unused skills to stale, then archived (never deleted). Learned skills arrive through the inbox, never by silent write.</p>
+<button id="refresh-skills">Refresh skills</button>
+<ul id="skill-list"></ul>
+<h2>Archived</h2>
+<ul id="skill-archived"></ul>
+</div>
+</section>
+<section id="page-learning" class="page">
+<div class="page-body">
+<h1>Learning</h1>
+<p class="muted">Learning never grants authority. Every proposed memory or skill change waits here for your approval, with provenance.</p>
+<button id="refresh-learning">Refresh</button>
+<h2>Inbox: proposed learnings</h2>
+<ul id="inbox-list"></ul>
+<h2>Bounded memory</h2>
+<div id="memory-caps"></div>
+<h2>Journey</h2>
+<ol id="journey-list"></ol>
 </div>
 </section>
 <section id="page-artifacts" class="page">
@@ -86,13 +108,18 @@
 </section>
 <section id="page-messaging" class="page">
 <div class="page-body">
-<h1>Messaging</h1>
-<p class="muted">Messaging gateway is not in Styx. This page is an honest empty state, not a list of invented messages.</p>
+<h1>Gateway and cron</h1>
+<p class="muted">Status only. Tokens come from the environment; nothing is sent from this page.</p>
+<button id="refresh-ops">Refresh status</button>
+<h2>Gateway</h2>
+<pre id="gateway-status">Not loaded yet.</pre>
+<h2>Cron jobs</h2>
+<ul id="cron-list"></ul>
 </div>
 </section>
 </main>
 <aside id="rightbar" class="hidden" aria-label="Right panes">
-<div class="tabstrip" role="tablist" aria-label="Right panes"><button data-right="files" class="active">Files</button><button data-right="preview">Preview</button><button data-right="review">Review</button><button data-right="terminal">Terminal</button></div>
+<div class="tabstrip" role="tablist" aria-label="Right panes"><button data-right="files" class="active">Files</button><button data-right="preview">Preview</button><button data-right="review">Review</button><button data-right="terminal">Terminal</button><button data-right="context">Context</button></div>
 <div id="right-files" class="pane active">
 <div class="pane-header"><span id="pane-cwd">Workspace</span><button id="refresh-tree">Refresh</button><button id="new-file-btn">New file</button></div>
 <input id="search-input" placeholder="Search files and content" aria-label="Search files">
@@ -115,10 +142,20 @@
 <pre id="git-status"></pre>
 <p class="muted">Scope: Uncommitted only. Branch, Last turn, stage, commit, and push are not in this build, use the terminal for those.</p>
 <pre id="diff-box">Select a changed file in Artifacts to see its diff.</pre>
+<h3>Checkpoints and rewind</h3>
+<p class="muted">Files-only restore to a shadow-git checkpoint. Restoring rewrites workspace files and asks first.</p>
+<button id="refresh-checkpoints">Refresh checkpoints</button>
+<ul id="checkpoint-list"></ul>
 <div class="diff-cols">
 <div><h3>Original</h3><pre id="diff-original"></pre></div>
 <div><h3>Current</h3><pre id="diff-current"></pre></div>
 </div>
+</div>
+<div id="right-context" class="pane">
+<div class="pane-header"><span>Context breakdown</span><button id="refresh-context">Refresh</button></div>
+<p class="muted">Estimated tokens by category. Provider usage is the truth.</p>
+<div id="context-bars"></div>
+<pre id="context-text">Not loaded yet.</pre>
 </div>
 <div id="right-terminal" class="pane">
 <div class="pane-header"><span>Terminal</span><button id="new-terminal">New terminal</button><button id="stop-terminal">Stop terminal</button></div>
@@ -136,6 +173,8 @@
 <p id="approval-command"></p>
 <p id="approval-meta"></p>
 <p id="approval-reasons"></p>
+<pre id="approval-diff" class="diff-view hidden"></pre>
+<p class="muted">Approving covers this exact command or change only.</p>
 <button id="approve-btn">Approve once</button>
 <button id="reject-btn">Reject</button>
 <button id="cancel-approval-btn">Cancel task</button>
@@ -153,7 +192,7 @@
 <div class="modal-box">
 <h2>Settings</h2>
 <label>Theme <select id="theme-select"><option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option></select></label>
-<label>Permission mode <select id="mode-select"><option value="observe">Observe</option><option value="ask" selected>Ask</option><option value="trusted">Trusted workspace</option></select></label>
+<label>Permission mode <select id="mode-select"><option value="observe">Observe</option><option value="ask" selected>Ask</option><option value="trusted">Trusted workspace</option><option value="plan">Plan (read-only)</option></select></label>
 <button id="save-settings">Save settings</button>
 <p class="muted" id="settings-status"></p>
 <button class="close-overlay">Close (Esc)</button>
@@ -162,15 +201,14 @@
 <div id="cron-modal" class="modal hidden" role="dialog" aria-label="Cron">
 <div class="modal-box">
 <h2>Cron</h2>
-<p class="muted">No scheduled jobs in the Styx runtime. Hermes cron jobs are not imported, and no job is invented here.</p>
+<ul id="cron-modal-list"></ul><p class="muted">Manage jobs with the styx cron CLI. Unattended exact approvals are denied and recorded unless a narrow allow rule pre-authorizes them.</p>
 <button class="close-overlay">Close (Esc)</button>
 </div>
 </div>
 <div id="profiles-modal" class="modal hidden" role="dialog" aria-label="Profiles">
 <div class="modal-box">
 <h2>Profiles</h2>
-<button data-profile="mock">Mock profile</button>
-<button data-profile="openai_compatible">9Router profile</button>
+<ul id="profile-list"></ul>
 <p class="muted" id="profile-status"></p>
 <button class="close-overlay">Close (Esc)</button>
 </div>

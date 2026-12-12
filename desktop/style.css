@@ -23,7 +23,7 @@
   --term-text: #f5f5f7;
   --add: color-mix(in srgb, #1f8a65 12%, transparent);
   --del: color-mix(in srgb, #cf2d56 12%, transparent);
-  --shadow-nous: 0 0.125rem 0.25rem -0.125rem rgba(0,0,0,0.07), 0 0.5rem 0.75rem -0.375rem rgba(0,0,0,0.06), 0 1.25rem 1.75rem -0.875rem rgba(0,0,0,0.06);
+  --shadow-card: 0 0.125rem 0.25rem -0.125rem rgba(0,0,0,0.07), 0 0.5rem 0.75rem -0.375rem rgba(0,0,0,0.06), 0 1.25rem 1.75rem -0.875rem rgba(0,0,0,0.06);
   --font: system-ui, -apple-system, "Segoe UI", Helvetica, Arial, sans-serif;
   --mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, monospace;
 }
@@ -113,7 +113,7 @@ pre { white-space: pre-wrap; word-break: break-word; background: var(--surface);
 .muted { color: var(--secondary); }
 .modal { position: fixed; inset: 0; background: rgba(0,0,0,0.35); display: flex; align-items: center; justify-content: center; z-index: 10; }
 .modal.hidden { display: none; }
-.modal-box { background: var(--surface); border: 1px solid var(--stroke); box-shadow: var(--shadow-nous); padding: 20px; max-width: 640px; width: 90%; max-height: 85vh; overflow: auto; }
+.modal-box { background: var(--surface); border: 1px solid var(--stroke); box-shadow: var(--shadow-card); padding: 20px; max-width: 640px; width: 90%; max-height: 85vh; overflow: auto; }
 .event { border-top: 1px solid var(--stroke); padding: 8px 0; margin: 8px 0; }
 .event.danger { border-top-color: var(--danger); } .event.warning { border-top-color: var(--warning); }
 ul { padding-left: 20px; }
@@ -122,8 +122,8 @@ li button { margin: 2px 0; }
   * { transition: none !important; }
 }
 
-/* v6: Hermes home look, from the real Hermes screenshot. Plain rows,
-   centered hero, single-line composer, thin statusbar, hidden right rail. */
+/* Terminal-first home: plain rows, centered hero, single-line
+   composer, thin status line, hidden right rail. */
 #titlebar button { border: none; background: transparent; color: var(--tertiary); font-size: 12px; }
 #titlebar button:hover { color: var(--text); background: var(--active); }
 #sidebar-nav { display: flex; flex-direction: column; gap: 2px; margin-bottom: 16px; }
@@ -172,3 +172,64 @@ li button { margin: 2px 0; }
 #titlebar .dot.close { background: #ff5f57; }
 #titlebar .dot.minimize { background: #febc2e; }
 #titlebar .dot.maximize { background: #28c840; }
+
+/* Styx brand: DarrenCode cyan and violet on deep ink.
+   Cyan #5EE7FF, violet #A78BFA, ink #0B1226. */
+:root {
+  --styx-cyan: #5EE7FF;
+  --styx-violet: #A78BFA;
+  --styx-ink: #0B1226;
+  --accent: #0e7c9c;
+  --focus: #0e7c9c;
+  --bg: #f4f8ff;
+  --sidebar-bg: #eef4ff;
+  --selection: #d7f3ff;
+  --bubble: color-mix(in srgb, #5EE7FF 14%, #ffffff);
+  --hover: color-mix(in srgb, #5EE7FF 10%, transparent);
+  --active: color-mix(in srgb, #A78BFA 16%, transparent);
+  --term-bg: #0B1226;
+  --term-text: #e6f7ff;
+  --mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
+}
+[data-theme="dark"] {
+  --accent: #5EE7FF;
+  --focus: #5EE7FF;
+  --bg: #0B1226;
+  --chrome: #0B1226;
+  --sidebar-bg: #0d1730;
+  --surface: #111c38;
+  --input-bg: #111c38;
+  --stroke: #22315c;
+  --stroke-strong: #2e4070;
+  --selection: #1d3a5f;
+  --term-bg: #070d1d;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --accent: #5EE7FF; --focus: #5EE7FF; --bg: #0B1226;
+    --chrome: #0B1226; --sidebar-bg: #0d1730; --surface: #111c38;
+    --input-bg: #111c38; --stroke: #22315c; --stroke-strong: #2e4070;
+    --selection: #1d3a5f; --term-bg: #070d1d;
+  }
+}
+.brand { background: linear-gradient(90deg, var(--styx-cyan), var(--styx-violet)); -webkit-background-clip: text; background-clip: text; color: transparent; letter-spacing: 0.04em; }
+.hero { font-family: var(--mono); background: linear-gradient(90deg, var(--styx-cyan), var(--styx-violet)); -webkit-background-clip: text; background-clip: text; color: transparent; }
+#events, #task-input, #chat-statusbar, .event strong { font-family: var(--mono); }
+#composer-bar:focus-within { border-color: var(--styx-cyan); box-shadow: 0 0 0 1px var(--styx-cyan); }
+.send-btn { background: linear-gradient(135deg, var(--styx-cyan), var(--styx-violet)); color: var(--styx-ink); font-weight: 700; }
+#chat-statusbar { font-size: 11px; }
+#plan-banner { border: 1px solid var(--styx-violet); border-left: 4px solid var(--styx-violet); padding: 8px 12px; margin: 10px auto; max-width: 720px; width: 100%; box-sizing: border-box; font-size: 12px; }
+#plan-banner.hidden, #slash-palette.hidden, .diff-view.hidden { display: none; }
+#plan-toggle[aria-pressed="true"] { color: var(--styx-violet); font-weight: 700; }
+#slash-palette { max-width: 720px; margin: 0 auto 8px; width: 100%; box-sizing: border-box; border: 1px solid var(--stroke); background: var(--surface); font-family: var(--mono); font-size: 12px; }
+#slash-palette button { display: block; width: 100%; text-align: left; border: none; background: transparent; padding: 6px 10px; font-family: var(--mono); }
+#slash-palette button:hover { background: var(--active); }
+.diff-view { max-height: 40vh; overflow: auto; }
+.diff-view .add { color: #1f8a65; }
+.diff-view .del { color: #cf2d56; }
+.cap-bar, .ctx-bar { height: 8px; background: var(--stroke); border-radius: 4px; overflow: hidden; margin: 4px 0 10px; }
+.cap-fill { height: 100%; background: linear-gradient(90deg, var(--styx-cyan), var(--styx-violet)); }
+.ctx-row { font-family: var(--mono); font-size: 11px; display: flex; justify-content: space-between; gap: 8px; }
+.state-chip { border: 1px solid var(--stroke-strong); border-radius: 10px; padding: 0 8px; font-size: 11px; }
+.state-stale { color: #c08532; } .state-archived { color: var(--tertiary); }
+#inbox-list li, #journey-list li, #checkpoint-list li { margin: 8px 0; }

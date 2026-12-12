@@ -1,13 +1,17 @@
 const params = new URLSearchParams(location.search);
 const PORT = params.get("port") || "18766";
 const API = "http://127.0.0.1:" + PORT + "/api";
+const TOKEN = params.get("token") || window.__STYX_TOKEN__ || "";
 let lastEventId = 0;
 let currentFile = "";
 let currentTerminal = "";
 let currentApproval = "";
 
 async function api(path, options) {
-  const res = await fetch(API + path, options);
+  const opts = Object.assign({}, options || {});
+  opts.headers = Object.assign({}, opts.headers || {},
+    TOKEN ? { "Authorization": "Bearer " + TOKEN } : {});
+  const res = await fetch(API + path, opts);
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || ("request failed: " + path));
   return data;
@@ -24,7 +28,7 @@ function showPage(id) {
 function showRightPane(name) {
   document.getElementById("rightbar").classList.remove("hidden");
   document.querySelectorAll(".pane").forEach((p) => p.classList.remove("active"));
-  const map = { files: "right-files", preview: "right-preview", review: "right-review", terminal: "right-terminal" };
+  const map = { files: "right-files", preview: "right-preview", review: "right-review", terminal: "right-terminal", context: "right-context" };
   document.getElementById(map[name]).classList.add("active");
   document.getElementById("rightbar").classList.toggle("wide", name === "preview" || name === "terminal");
   document.querySelectorAll("#rightbar .tabstrip button").forEach((b) => b.classList.toggle("active", b.dataset.right === name));
@@ -38,7 +42,7 @@ function closeOverlays() {
   document.querySelectorAll(".modal").forEach((m) => m.classList.add("hidden"));
 }
 
-// Platform window controls: Hermes respects the platform. On Windows the
+// Platform window controls follow the platform. On Windows the
 // controls live on the right, on macOS and Linux on the left.
 if (window.styxPlatform === "win32") {
   const controls = document.getElementById("win-controls");
@@ -99,10 +103,7 @@ document.querySelectorAll(".tabstrip button[data-side]").forEach((b) => b.addEve
 document.querySelectorAll("[data-bot]").forEach((b) => b.addEventListener("click", () => {
   document.getElementById("provider-select").value = b.dataset.bot;
 }));
-document.querySelectorAll("[data-profile]").forEach((b) => b.addEventListener("click", () => {
-  document.getElementById("provider-select").value = b.dataset.profile;
-  document.getElementById("profile-status").textContent = "Profile: " + b.dataset.profile;
-}));
+// Isolated profiles load from /api/profiles in loadProfiles().
 document.querySelectorAll(".tabstrip button[data-right]").forEach((b) => b.addEventListener("click", () => showRightPane(b.dataset.right)));
 
 on("new-chat", "click", () => {
@@ -116,9 +117,20 @@ on("new-chat", "click", () => {
 
 async function loadStatus() {
   try {
-    const s = await api("/status");
+    const s = await api("/overview");
     document.getElementById("pane-cwd").textContent = s.workspace;
-    document.getElementById("status-left").textContent = "Runtime: ready" + (s.task && s.task.status === "running" ? " - Task running" : "");
+    document.getElementById("status-left").textContent =
+      (s.provider || "mock") + "/" + (s.model || "default") +
+      (s.task && s.task.status === "running" ? " - running" : " - ready");
+    document.getElementById("status-mode").textContent = "mode " + s.permission_mode;
+    const ctx = s.context || {};
+    document.getElementById("status-context").textContent =
+      ctx.total_tokens == null ? "context ?" :
+      "context ~" + ctx.total_tokens + "/" + ctx.window_tokens +
+      " (" + (ctx.fraction * 100).toFixed(1) + "%)";
+    document.getElementById("status-cost").textContent =
+      s.cost && s.cost.known ? "cost USD " + s.cost.usd.toFixed(6) : "cost unknown";
+    document.getElementById("status-inbox").textContent = "inbox " + s.inbox_pending;
   } catch (e) {
     document.getElementById("status-left").textContent = "Runtime: unavailable";
   }
@@ -248,7 +260,7 @@ async function loadMemory() {
     li.textContent = e.id + " [" + e.kind + "] " + e.text + " ";
     const b = document.createElement("button");
     b.textContent = "Delete";
-    b.addEventListener("click", async () => { await fetch(API + "/memory/" + e.id, {method: "DELETE"}); await loadMemory(); });
+    b.addEventListener("click", async () => { await api("/memory/" + e.id, {method: "DELETE"}); await loadMemory(); });
     li.appendChild(b); list.appendChild(li);
   });
 }
@@ -308,6 +320,19 @@ async function pollEvents() {
         document.getElementById("approval-command").textContent = "Command: " + ev.payload.command;
         document.getElementById("approval-meta").textContent = "Directory: " + ev.payload.cwd + " Risk: " + ev.payload.risk;
         document.getElementById("approval-reasons").textContent = "Reasons: " + (ev.payload.reasons || []).join("; ");
+        const diffBox = document.getElementById("approval-diff");
+        if (ev.payload.diff) {
+          diffBox.innerHTML = "";
+          ev.payload.diff.split("\n").forEach((line) => {
+            const span = document.createElement("span");
+            span.className = line.startsWith("+") ? "add" : line.startsWith("-") ? "del" : "";
+            span.textContent = line + "\n";
+            diffBox.appendChild(span);
+          });
+          diffBox.classList.remove("hidden");
+        } else {
+          diffBox.classList.add("hidden");
+        }
         document.getElementById("approval-modal").classList.remove("hidden");
       }
       if (ev.type === "approval.resolved") document.getElementById("approval-modal").classList.add("hidden");
@@ -363,7 +388,10 @@ const STYX_COMMANDS = [
   ["Open cron overlay", () => openOverlay("cron-modal")],
   ["Open profiles overlay", () => openOverlay("profiles-modal")],
   ["Use Mock provider", () => { document.getElementById("provider-select").value = "mock"; }],
-  ["Use 9Router provider", () => { document.getElementById("provider-select").value = "openai_compatible"; }],
+  ["Use Router provider", () => { document.getElementById("provider-select").value = "openai_compatible"; }],
+  ["Open learning page", () => { showPage("page-learning"); loadLearning(); }],
+  ["Open context pane", () => { showRightPane("context"); loadContext(); }],
+  ["Toggle plan mode", () => document.getElementById("plan-toggle").click()],
   ["Refresh files", () => loadTree()],
   ["Refresh changes", () => loadChanges()],
   ["Refresh sessions", () => loadSessions()],
@@ -397,3 +425,229 @@ on("terminal-input", "keydown", async (e) => {
   }, 400);
 });
 loadStatus(); loadTree(); loadChanges(); loadSessions(); loadMemory(); pollEvents();
+
+// Learning plane, context, checkpoints, profiles, ops: the visible
+// half of the harness. All data comes from the local session
+// service; approvals here resolve the same inbox the CLI uses.
+function el(tag, text, cls) {
+  const node = document.createElement(tag);
+  if (text) node.textContent = text;
+  if (cls) node.className = cls;
+  return node;
+}
+async function loadLearning() {
+  try {
+    const inbox = await api("/inbox");
+    const list = document.getElementById("inbox-list");
+    list.innerHTML = "";
+    if (!inbox.pending.length) list.appendChild(el("li", "Inbox empty. Nothing is waiting for approval.", "muted"));
+    inbox.pending.forEach((entry) => {
+      const li = el("li");
+      const prov = entry.provenance || {};
+      li.appendChild(el("strong", (entry.kind || "proposal") + " " + (entry.action || "") + " " +
+        (entry.skill_name || entry.memory_kind || "")));
+      li.appendChild(el("div", entry.text || entry.description || entry.rationale || ""));
+      li.appendChild(el("div", "from " + (prov.author || "?") + ", session " +
+        (prov.source_session || "-") + ", confidence " +
+        (entry.confidence == null ? "?" : entry.confidence), "muted small"));
+      ["approve", "reject"].forEach((decision) => {
+        const b = el("button", decision === "approve" ? "Approve" : "Reject");
+        b.addEventListener("click", async () => {
+          await api("/inbox/" + entry.id, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ decision }) });
+          loadLearning(); loadStatus();
+        });
+        li.appendChild(b);
+      });
+      list.appendChild(li);
+    });
+    const bounded = await api("/memory/bounded");
+    const caps = document.getElementById("memory-caps");
+    caps.innerHTML = "";
+    Object.values(bounded.files).forEach((file) => {
+      caps.appendChild(el("div", file.filename + "  " + file.chars + "/" + file.cap + " chars"));
+      const bar = el("div", "", "cap-bar");
+      const fill = el("div", "", "cap-fill");
+      fill.style.width = Math.min(100, file.cap ? file.chars / file.cap * 100 : 0) + "%";
+      bar.appendChild(fill);
+      caps.appendChild(bar);
+      if (file.text.trim()) caps.appendChild(el("pre", file.text));
+    });
+    const journey = await api("/journey");
+    const jlist = document.getElementById("journey-list");
+    jlist.innerHTML = "";
+    if (!journey.journey.length) jlist.appendChild(el("li", "No learning events yet.", "muted"));
+    journey.journey.slice(-50).forEach((item) => {
+      jlist.appendChild(el("li", item.ts + "  " + item.actor + "  " + item.action +
+        (item.target ? "  " + item.target : "") + "  " + item.detail));
+    });
+  } catch (e) { /* page shows last good state */ }
+}
+async function loadSkills() {
+  try {
+    const data = await api("/skills");
+    const list = document.getElementById("skill-list");
+    list.innerHTML = "";
+    if (!data.skills.length) list.appendChild(el("li", "No skills discovered yet.", "muted"));
+    data.skills.forEach((skill) => {
+      const li = el("li");
+      li.appendChild(el("strong", skill.name + " "));
+      li.appendChild(el("span", skill.state, "state-chip state-" + skill.state));
+      li.appendChild(el("span", " [" + skill.source + "] " + skill.description +
+        " (invoked " + skill.invoked + (skill.pinned ? ", pinned" : "") + ")"));
+      list.appendChild(li);
+    });
+    const archived = document.getElementById("skill-archived");
+    archived.innerHTML = "";
+    (data.archived || []).forEach((name) => archived.appendChild(el("li", name + " (archived, restorable from the CLI)")));
+    if (!data.archived.length) archived.appendChild(el("li", "None archived.", "muted"));
+  } catch (e) { /* keep last good state */ }
+}
+async function loadOps() {
+  try {
+    const gateway = await api("/gateway");
+    document.getElementById("gateway-status").textContent =
+      "Telegram: " + (gateway.telegram.configured ? "configured (token from environment)" : "not configured") +
+      "\nAllowlisted principals: " + gateway.principals.length +
+      "\nWhatsApp: " + gateway.whatsapp.detail;
+    const cron = await api("/cron");
+    const render = (list) => {
+      if (!list) return;
+      list.innerHTML = "";
+      if (!cron.jobs.length) list.appendChild(el("li", "No cron jobs for this profile.", "muted"));
+      cron.jobs.forEach((job) => list.appendChild(el("li",
+        job.id + "  " + job.schedule + "  " + (job.enabled ? "enabled" : "disabled"))));
+    };
+    render(document.getElementById("cron-list"));
+    render(document.getElementById("cron-modal-list"));
+  } catch (e) { /* keep last good state */ }
+}
+async function loadContext() {
+  try {
+    const report = await api("/context");
+    document.getElementById("context-text").textContent = report.text || "";
+    const bars = document.getElementById("context-bars");
+    bars.innerHTML = "";
+    const total = report.total_tokens || 1;
+    Object.entries(report.categories || {}).forEach(([label, tokens]) => {
+      const row = el("div", "", "ctx-row");
+      row.appendChild(el("span", label.trim()));
+      row.appendChild(el("span", "~" + tokens));
+      bars.appendChild(row);
+      const bar = el("div", "", "cap-bar");
+      const fill = el("div", "", "cap-fill");
+      fill.style.width = Math.min(100, tokens / total * 100) + "%";
+      bar.appendChild(fill);
+      bars.appendChild(bar);
+    });
+  } catch (e) { /* keep last good state */ }
+}
+async function loadCheckpoints() {
+  try {
+    const data = await api("/checkpoints");
+    const list = document.getElementById("checkpoint-list");
+    list.innerHTML = "";
+    if (!data.checkpoints.length) list.appendChild(el("li", "No checkpoints yet.", "muted"));
+    data.checkpoints.slice(-20).forEach((item) => {
+      const li = el("li", item.id.slice(0, 12) + "  " + item.created_at + "  " + item.label + " ");
+      const b = el("button", "Rewind");
+      b.addEventListener("click", async () => {
+        if (!confirm("Restore workspace files to checkpoint " + item.id.slice(0, 12) + "?")) return;
+        await api("/checkpoints/restore", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ id: item.id, confirm: true }) });
+        loadTree(); loadChanges(); loadCheckpoints();
+      });
+      li.appendChild(b);
+      list.appendChild(li);
+    });
+  } catch (e) { /* keep last good state */ }
+}
+async function loadProfiles() {
+  try {
+    const data = await api("/profiles");
+    const list = document.getElementById("profile-list");
+    list.innerHTML = "";
+    data.profiles.forEach((profile) => {
+      const li = el("li", profile.name + (profile.name === data.current ? " (current)" : "") + " ");
+      if (profile.name !== data.current) {
+        const b = el("button", "Use");
+        b.addEventListener("click", async () => {
+          await api("/profiles/use", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: profile.name }) });
+          document.getElementById("profile-status").textContent = "Profile: " + profile.name;
+          loadProfiles(); loadStatus(); loadSessions();
+        });
+        li.appendChild(b);
+      }
+      list.appendChild(li);
+    });
+  } catch (e) { /* keep last good state */ }
+}
+on("refresh-learning", "click", loadLearning);
+on("refresh-skills", "click", loadSkills);
+on("refresh-ops", "click", loadOps);
+on("refresh-context", "click", loadContext);
+on("refresh-checkpoints", "click", loadCheckpoints);
+document.querySelectorAll("#sidebar-nav button[data-page]").forEach((b) =>
+  b.addEventListener("click", () => {
+    if (b.dataset.page === "learning") loadLearning();
+    if (b.dataset.page === "skills") loadSkills();
+    if (b.dataset.page === "messaging") loadOps();
+  }));
+on("new-profile-btn", "click", loadProfiles);
+
+// Plan mode presentation: a visible state, not a hidden flag.
+on("plan-toggle", "click", () => {
+  const mode = document.getElementById("mode-select");
+  const banner = document.getElementById("plan-banner");
+  const toggle = document.getElementById("plan-toggle");
+  const entering = mode.value !== "plan";
+  mode.value = entering ? "plan" : "ask";
+  banner.classList.toggle("hidden", !entering);
+  toggle.setAttribute("aria-pressed", entering ? "true" : "false");
+  document.getElementById("status-mode").textContent = "mode " + mode.value;
+});
+
+// Slash command palette in the composer.
+const SLASH = [
+  ["/help", "slash help"], ["/status", "model, mode, context, cost"],
+  ["/model", "show or switch model"], ["/plan", "toggle plan mode"],
+  ["/context", "context breakdown"], ["/checkpoints", "rewind picker"],
+  ["/inbox", "learning inbox"], ["/memory", "bounded memory"],
+  ["/skills", "skill library"], ["/journey", "learning timeline"],
+  ["/cron", "cron status"], ["/gateway", "gateway status"],
+  ["/profile", "profiles"], ["/exit", "new chat"],
+];
+function runSlash(command) {
+  const actions = {
+    "/help": () => document.getElementById("cmd-btn").click(),
+    "/status": loadStatus,
+    "/model": () => document.getElementById("provider-select").focus(),
+    "/plan": () => document.getElementById("plan-toggle").click(),
+    "/context": () => { showRightPane("context"); loadContext(); },
+    "/checkpoints": () => { showRightPane("review"); loadCheckpoints(); },
+    "/inbox": () => { showPage("page-learning"); loadLearning(); },
+    "/memory": () => { showPage("page-learning"); loadLearning(); },
+    "/skills": () => { showPage("page-skills"); loadSkills(); },
+    "/journey": () => { showPage("page-learning"); loadLearning(); },
+    "/cron": () => { showPage("page-messaging"); loadOps(); },
+    "/gateway": () => { showPage("page-messaging"); loadOps(); },
+    "/profile": () => { openOverlay("profiles-modal"); loadProfiles(); },
+    "/exit": () => document.getElementById("new-chat").click(),
+  };
+  if (actions[command]) actions[command]();
+}
+on("task-input", "input", (e) => {
+  const palette = document.getElementById("slash-palette");
+  const value = e.target.value.trim();
+  if (!value.startsWith("/")) { palette.classList.add("hidden"); return; }
+  palette.innerHTML = "";
+  SLASH.filter(([name]) => name.startsWith(value)).forEach(([name, desc]) => {
+    const b = el("button", name + "  " + desc);
+    b.addEventListener("click", () => {
+      palette.classList.add("hidden");
+      e.target.value = "";
+      runSlash(name);
+    });
+    palette.appendChild(b);
+  });
+  palette.classList.toggle("hidden", !palette.children.length);
+});
+loadLearning(); loadSkills(); loadOps(); loadProfiles();
