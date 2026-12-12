@@ -23,6 +23,68 @@ from styx_harness.logging.audit import redact_value
 
 GENESIS_HASH = "0" * 64
 
+
+class _Result:
+    """Materialised cursor result from a short-lived connection."""
+
+    def __init__(self, rows, lastrowid=None):
+        self._rows = rows
+        self.lastrowid = lastrowid
+
+    def fetchone(self):
+        return self._rows[0] if self._rows else None
+
+    def fetchall(self):
+        return list(self._rows)
+
+
+class ShortLivedConnection:
+    """One sqlite connection per statement, closed immediately.
+
+    A long-lived connection keeps the database file locked on
+    Windows, so temp directories and profile folders cannot be
+    deleted while a store object exists. Opening per statement
+    (with WAL and a busy timeout) keeps the file deletable and
+    lets several processes share one database safely. Every
+    statement commits before the connection closes.
+    """
+
+    def __init__(self, path):
+        self.path = str(path)
+
+    def _open(self):
+        conn = sqlite3.connect(self.path, timeout=30.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA busy_timeout=30000")
+        return conn
+
+    def execute(self, sql, params=()):
+        conn = self._open()
+        try:
+            cursor = conn.execute(sql, params)
+            rows = cursor.fetchall()
+            lastrowid = cursor.lastrowid
+            conn.commit()
+            return _Result(rows, lastrowid)
+        finally:
+            conn.close()
+
+    def executescript(self, script):
+        conn = self._open()
+        try:
+            conn.executescript(script)
+            conn.commit()
+        finally:
+            conn.close()
+
+    def commit(self):
+        pass
+
+    def close(self):
+        pass
+
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS events (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -86,13 +148,9 @@ class EventStore:
         if directory:
             os.makedirs(directory, exist_ok=True)
         self._lock = threading.Lock()
-        self._conn = sqlite3.connect(self.path, check_same_thread=False)
-        self._conn.row_factory = sqlite3.Row
+        self._conn = ShortLivedConnection(self.path)
         with self._lock:
-            self._conn.execute("PRAGMA journal_mode=WAL")
-            self._conn.execute("PRAGMA synchronous=NORMAL")
             self._conn.executescript(_SCHEMA)
-            self._conn.commit()
 
     def append(self, session_id: str, event_type: str, payload: dict,
                created_at: str | None = None,

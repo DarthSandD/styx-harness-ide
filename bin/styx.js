@@ -33,11 +33,17 @@ function versionOk(v) {
   return v && (v[0] > MIN[0] || (v[0] === MIN[0] && v[1] >= MIN[1]));
 }
 
+function needsShell(cmd, platform) {
+  return (platform || process.platform) === "win32" &&
+    /\.(cmd|bat)$/i.test(cmd || "");
+}
+
 function probe(candidate, runner) {
   const run = runner || spawnSync;
   const res = run(candidate.cmd, candidate.prefix.concat(["--version"]), {
     encoding: "utf8",
     timeout: 10000,
+    shell: needsShell(candidate.cmd),
   });
   if (!res || res.error || res.status !== 0) return null;
   return parseVersion(String(res.stdout || "") + String(res.stderr || ""));
@@ -85,7 +91,9 @@ function main(argv) {
     PYTHONDONTWRITEBYTECODE: process.env.PYTHONDONTWRITEBYTECODE || "1",
   });
   const args = found.candidate.prefix.concat(["-m", "styx_harness.cli"], argv);
-  const child = spawn(found.candidate.cmd, args, { env, stdio: "inherit" });
+  const child = spawn(found.candidate.cmd, args, {
+    env, stdio: "inherit", shell: needsShell(found.candidate.cmd),
+  });
   const signals = ["SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT"];
   const handlers = {};
   for (const sig of signals) {

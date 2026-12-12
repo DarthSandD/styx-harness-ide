@@ -855,9 +855,12 @@ class CodeRpcTests(unittest.TestCase):
 
 
 def run_cli(argv, timeout=60):
+    env = dict(os.environ,
+               PYTHONPATH=os.path.join(REPO, "src"))
     return subprocess.run(
-        [os.path.join(REPO, "styx")] + argv,
-        capture_output=True, text=True, timeout=timeout, cwd=REPO)
+        [sys.executable, "-m", "styx_harness.cli"] + argv,
+        capture_output=True, text=True, timeout=timeout, cwd=REPO,
+        env=env)
 
 
 class CliStage3Tests(unittest.TestCase):

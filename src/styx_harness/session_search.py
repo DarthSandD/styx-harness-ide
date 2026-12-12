@@ -28,6 +28,7 @@ import os
 import re
 import sqlite3
 
+from styx_harness.events.store import ShortLivedConnection
 from styx_harness.logging.audit import redact_text
 
 # Payload keys worth indexing, in priority order. Anything else is
@@ -106,9 +107,7 @@ class SessionSearch:
         directory = os.path.dirname(os.path.abspath(self.db_path))
         if directory:
             os.makedirs(directory, exist_ok=True)
-        self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
-        self._conn.row_factory = sqlite3.Row
-        self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn = ShortLivedConnection(self.db_path)
         self.fts5 = (not force_like) and fts5_available(self._conn)
         self.engine = "fts5" if self.fts5 else "like-fallback"
         if self.fts5:

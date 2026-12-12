@@ -38,7 +38,7 @@ class TestNativeTools(unittest.TestCase):
     def _seed(self, rel, content):
         full = os.path.join(self.ws.root, rel)
         os.makedirs(os.path.dirname(full), exist_ok=True)
-        with open(full, "w", encoding="utf-8") as handle:
+        with open(full, "w", encoding="utf-8", newline="\n") as handle:
             handle.write(content)
         return full
 

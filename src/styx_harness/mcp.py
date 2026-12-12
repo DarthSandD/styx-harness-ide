@@ -60,7 +60,9 @@ PROTOCOL_VERSION = "2024-11-05"
 DEFAULT_TIMEOUT_SECONDS = 20.0
 DEFAULT_MAX_OUTPUT_CHARS = 20000
 BASE_ENV_ALLOWLIST = ("PATH", "HOME", "LANG", "LC_ALL", "TERM",
-                      "TMPDIR", "SystemRoot", "USERPROFILE")
+                      "TMPDIR", "SystemRoot", "SYSTEMROOT",
+                      "USERPROFILE", "APPDATA", "LOCALAPPDATA",
+                      "TEMP", "TMP", "COMSPEC", "PATHEXT")
 SCOPES = ("user", "project", "local")
 
 

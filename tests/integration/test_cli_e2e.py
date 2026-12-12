@@ -7,6 +7,8 @@ import tempfile
 import unittest
 
 ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
+CLI = [sys.executable, "-m", "styx_harness.cli"]
+ENV = dict(os.environ, PYTHONPATH=os.path.join(ROOT, "src"))
 
 
 class TestCliE2E(unittest.TestCase):
@@ -15,8 +17,8 @@ class TestCliE2E(unittest.TestCase):
             ws = os.path.join(tmp, "ws")
             data = os.path.join(tmp, "data")
             result = subprocess.run(
-                [os.path.join(ROOT, "styx"), "demo", "--workspace", ws, "--data-dir", data],
-                capture_output=True, text=True, timeout=60, cwd=ROOT,
+                CLI + ["demo", "--workspace", ws, "--data-dir", data],
+                capture_output=True, text=True, timeout=60, cwd=ROOT, env=ENV,
             )
             self.assertEqual(result.returncode, 0, msg=result.stdout + result.stderr)
             self.assertTrue(os.path.exists(os.path.join(ws, "hello.txt")))
@@ -37,14 +39,14 @@ class TestCliE2E(unittest.TestCase):
         # or headless callers and CI cannot tell failure from success.
         with tempfile.TemporaryDirectory() as tmp:
             result = subprocess.run(
-                [os.path.join(ROOT, "styx"), "run",
+                CLI + ["run",
                  "--workspace", os.path.join(tmp, "ws"),
                  "--data-dir", os.path.join(tmp, "data"),
                  "--provider", "openai_compatible",
                  "--base-url", "http://127.0.0.1:9/v1",
                  "--model", "unreachable",
                  "--task", "Say hello."],
-                capture_output=True, text=True, timeout=120, cwd=ROOT,
+                capture_output=True, text=True, timeout=120, cwd=ROOT, env=ENV,
             )
             self.assertNotEqual(result.returncode, 0,
                                 msg=result.stdout + result.stderr)
@@ -52,8 +54,8 @@ class TestCliE2E(unittest.TestCase):
 
     def test_cli_version(self):
         result = subprocess.run(
-            [os.path.join(ROOT, "styx"), "--version"],
-            capture_output=True, text=True, timeout=30, cwd=ROOT,
+            CLI + ["--version"],
+            capture_output=True, text=True, timeout=30, cwd=ROOT, env=ENV,
         )
         self.assertEqual(result.returncode, 0)
         self.assertIn("styx 0.1.0", result.stdout)

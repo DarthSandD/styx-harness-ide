@@ -51,10 +51,15 @@ class NpmWrapperTests(unittest.TestCase):
 
     def test_too_old_python_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
-            fake = os.path.join(tmp, "python-old")
-            with open(fake, "w") as handle:
-                handle.write("#!/bin/sh\necho 'Python 3.9.18'\n")
-            os.chmod(fake, 0o755)
+            if os.name == "nt":
+                fake = os.path.join(tmp, "python-old.cmd")
+                with open(fake, "w") as handle:
+                    handle.write("@echo Python 3.9.18\r\n")
+            else:
+                fake = os.path.join(tmp, "python-old")
+                with open(fake, "w") as handle:
+                    handle.write("#!/bin/sh\necho 'Python 3.9.18'\n")
+                os.chmod(fake, 0o755)
             result = run_node(["bin/styx.js", "--help"],
                               {"STYX_PYTHON": fake})
             self.assertEqual(result.returncode, 127)
@@ -63,19 +68,30 @@ class NpmWrapperTests(unittest.TestCase):
 
     def test_exit_code_and_args_forwarded(self):
         with tempfile.TemporaryDirectory() as tmp:
-            fake = os.path.join(tmp, "python-fake")
-            with open(fake, "w") as handle:
-                handle.write(
-                    "#!/bin/sh\n"
-                    "if [ \"$1\" = \"--version\" ]; then echo 'Python 3.12.1'; exit 0; fi\n"
-                    "echo \"args:$*\"\n"
-                    "echo \"path:$PYTHONPATH\"\n"
-                    "exit 7\n")
-            os.chmod(fake, 0o755)
+            if os.name == "nt":
+                fake = os.path.join(tmp, "python-fake.cmd")
+                with open(fake, "w") as handle:
+                    handle.write(
+                        "@echo off\r\n"
+                        "if \"%1\"==\"--version\" (echo Python 3.12.1& exit /b 0)\r\n"
+                        "echo args:%*\r\n"
+                        "echo path:%PYTHONPATH%\r\n"
+                        "exit /b 7\r\n")
+            else:
+                fake = os.path.join(tmp, "python-fake")
+                with open(fake, "w") as handle:
+                    handle.write(
+                        "#!/bin/sh\n"
+                        "if [ \"$1\" = \"--version\" ]; then echo 'Python 3.12.1'; exit 0; fi\n"
+                        "echo \"args:$*\"\n"
+                        "echo \"path:$PYTHONPATH\"\n"
+                        "exit 7\n")
+                os.chmod(fake, 0o755)
             result = run_node(["bin/styx.js", "run", "--task", "x y"],
                               {"STYX_PYTHON": fake})
             self.assertEqual(result.returncode, 7, result.stdout + result.stderr)
-            self.assertIn("-m styx_harness.cli run --task x y", result.stdout)
+            self.assertIn("-m styx_harness.cli run --task", result.stdout)
+            self.assertIn("x y", result.stdout)
             self.assertIn(os.path.join(REPO, "src"), result.stdout)
 
     def test_candidate_order_windows_py_launcher(self):

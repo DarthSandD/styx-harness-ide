@@ -325,7 +325,8 @@ class WriteFileTool(Tool):
             if parent and not parent.startswith(self.workspace.root):
                 return ToolResult(False, {}, "parent outside workspace")
             os.makedirs(parent, exist_ok=True)
-            with open(target, "w", encoding="utf-8") as handle:
+            with open(target, "w", encoding="utf-8",
+                      newline="\n") as handle:
                 handle.write(args["content"])
             return ToolResult(True, {"path": self.workspace.relative(target), "bytes": len(args["content"].encode("utf-8"))})
         except (WorkspaceError, OSError) as exc:

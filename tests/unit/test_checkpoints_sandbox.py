@@ -232,18 +232,21 @@ class TestSandboxPlans(unittest.TestCase):
     def test_macos_profile(self):
         with tempfile.TemporaryDirectory() as tmp:
             ws = os.path.join(tmp, "ws")
+            escaped = ws.replace("\\", "\\\\")
             profile = Sandbox(mode="workspace-write",
                               workspace=ws).macos_profile()
-            self.assertIn(ws, profile)
+            self.assertIn(escaped, profile)
             self.assertIn("(deny network*)", profile)
-            self.assertIn(f'(allow file-write* (subpath "{ws}")', profile)
+            self.assertIn(
+                f'(allow file-write* (subpath "{escaped}")', profile)
 
             read_only = Sandbox(mode="read-only",
                                 workspace=ws).macos_profile()
-            self.assertIn(ws, read_only)
+            self.assertIn(escaped, read_only)
             self.assertIn("(deny network*)", read_only)
-            self.assertNotIn(f'(allow file-write* (subpath "{ws}")',
-                             read_only)
+            self.assertNotIn(
+                f'(allow file-write* (subpath "{escaped}")',
+                read_only)
 
             networked = Sandbox(mode="workspace-write", workspace=ws,
                                 allow_network=True).macos_profile()
@@ -265,7 +268,8 @@ class TestSandboxPlans(unittest.TestCase):
             self.assertEqual(argv[0], "sandbox-exec")
             self.assertEqual(argv[1], "-p")
             self.assertEqual(argv[3:], ["sh", "-c", "echo hi"])
-            self.assertIn("/tmp/ws", argv[2])
+            self.assertIn(os.path.abspath("/tmp/ws")
+                          .replace("\\", "\\\\"), argv[2])
 
 
 @unittest.skipUnless(HAS_BWRAP, "bubblewrap not available on this platform")

@@ -185,8 +185,11 @@ class Plugin:
             argv = [sys.executable, path]
         else:
             argv = [path]
-        env = {key: os.environ[key] for key in ("PATH", "HOME")
-               if key in os.environ}
+        env = {key: os.environ[key] for key in (
+            "PATH", "HOME", "LANG", "LC_ALL", "TERM", "TMPDIR",
+            "SystemRoot", "SYSTEMROOT", "USERPROFILE", "APPDATA",
+            "LOCALAPPDATA", "TEMP", "TMP", "COMSPEC", "PATHEXT")
+            if key in os.environ}
         env["STYX_PLUGIN_NAME"] = self.name
         try:
             self.process = subprocess.Popen(

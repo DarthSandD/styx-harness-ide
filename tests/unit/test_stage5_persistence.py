@@ -1142,7 +1142,7 @@ class TerminalBackendTests(unittest.TestCase):
             workspace="/tmp/ws")
         argv = backend.build_argv("ls -la", "/tmp/ws/sub")
         self.assertEqual(argv[:3], ["docker", "run", "--rm"])
-        self.assertIn("/tmp/ws:/workspace", argv)
+        self.assertIn(os.path.abspath("/tmp/ws") + ":/workspace", argv)
         self.assertIn("/workspace/sub", argv)
         self.assertIn("--network", argv)
         no_image = TerminalBackend(kind="docker")
