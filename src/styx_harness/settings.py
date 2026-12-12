@@ -1,0 +1,268 @@
+"""Settings scopes and workspace trust for the Styx harness.
+
+Three scopes are merged, lowest precedence first: user, project, local.
+Project and local settings come from inside the workspace, so they are
+only fully honored when the workspace is trusted. An untrusted workspace
+must not be able to run hooks, grant itself permissions, or register MCP
+servers, skills, or plugins. Restricting rules (deny and ask) from an
+untrusted workspace still apply, because they can only narrow behavior.
+"""
+
+import json
+import os
+from dataclasses import dataclass, field
+
+SCOPES = ("user", "project", "local")
+
+# Top-level keys an untrusted workspace may not contribute. These keys
+# register executable or model-facing capability, so loading them from a
+# repository the user has not trusted would be a code execution path.
+UNTRUSTED_BLOCKED_KEYS = ("mcpServers", "mcp_servers", "skills", "plugins")
+
+
+@dataclass
+class LoadedSettings:
+    values: dict = field(default_factory=dict)
+    permissions: dict = field(
+        default_factory=lambda: {"deny": [], "ask": [], "allow": []})
+    hooks: dict = field(default_factory=dict)
+    warnings: list = field(default_factory=list)
+    provenance: dict = field(default_factory=dict)
+    trusted: bool = False
+    sources: list = field(default_factory=list)
+
+    def explain(self):
+        lines = []
+        lines.append("Workspace trusted: %s" % ("yes" if self.trusted else "no"))
+        for scope, path, exists in self.sources:
+            state = "present" if exists else "missing"
+            lines.append("Source %s: %s (%s)" % (scope, path, state))
+        for key in sorted(self.values):
+            if key in ("permissions", "hooks"):
+                continue
+            scope = self.provenance.get(key, "unknown")
+            lines.append("Setting %s = %r (from %s)"
+                         % (key, self.values[key], scope))
+        for kind in ("deny", "ask", "allow"):
+            for rule, scope in self.permissions.get(kind, []):
+                lines.append("Permission %s: %s (from %s)" % (kind, rule, scope))
+        for event in sorted(self.hooks):
+            for hook, scope in self.hooks[event]:
+                lines.append(
+                    "Hook %s: matcher=%r command=%r (from %s)"
+                    % (event, hook.get("matcher", ""), hook.get("command", ""),
+                       scope))
+        for warning in self.warnings:
+            lines.append("Warning: %s" % warning)
+        return "\n".join(lines)
+
+
+def _home(user_home):
+    if user_home:
+        return os.path.abspath(os.path.expanduser(str(user_home)))
+    return os.path.expanduser("~")
+
+
+def _trust_store_path(trust_store_path, user_home):
+    if trust_store_path:
+        return os.path.abspath(os.path.expanduser(str(trust_store_path)))
+    return os.path.join(_home(user_home), ".styx", "trusted.json")
+
+
+def _read_trust_store(path):
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return []
+    if not isinstance(data, dict):
+        return []
+    workspaces = data.get("workspaces")
+    if not isinstance(workspaces, list):
+        return []
+    return [str(item) for item in workspaces]
+
+
+def is_trusted(workspace, trust_store_path=None, user_home=None):
+    target = os.path.abspath(os.path.expanduser(str(workspace)))
+    path = _trust_store_path(trust_store_path, user_home)
+    for entry in _read_trust_store(path):
+        if os.path.abspath(os.path.expanduser(entry)) == target:
+            return True
+    return False
+
+
+def add_trust(workspace, trust_store_path=None, user_home=None):
+    target = os.path.abspath(os.path.expanduser(str(workspace)))
+    path = _trust_store_path(trust_store_path, user_home)
+    workspaces = _read_trust_store(path)
+    normalized = [os.path.abspath(os.path.expanduser(item))
+                  for item in workspaces]
+    if target not in normalized:
+        workspaces.append(target)
+    directory = os.path.dirname(path)
+    if directory:
+        os.makedirs(directory, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as handle:
+        json.dump({"workspaces": workspaces}, handle, indent=2)
+        handle.write("\n")
+
+
+def _read_settings_file(path, scope, warnings):
+    if not os.path.exists(path):
+        return {}, False
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError) as exc:
+        warnings.append(
+            "Ignoring %s settings at %s: invalid JSON (%s)"
+            % (scope, path, exc))
+        return {}, True
+    if not isinstance(data, dict):
+        warnings.append(
+            "Ignoring %s settings at %s: top-level JSON is not an object"
+            % (scope, path))
+        return {}, True
+    return data, True
+
+
+def _flatten_hooks(raw, scope, warnings):
+    """Normalize one scope's hooks section to event -> list of flat dicts.
+
+    Accepts the flat form {"matcher": "Bash", "command": "..."} and the
+    nested form {"matcher": "Bash", "hooks": [{"type": "command",
+    "command": "..."}]}.
+    """
+    result = {}
+    if raw is None:
+        return result
+    if not isinstance(raw, dict):
+        warnings.append(
+            "Ignoring hooks in %s settings: hooks is not an object" % scope)
+        return result
+    for event, entries in raw.items():
+        if not isinstance(entries, list):
+            warnings.append(
+                "Ignoring %s hooks for %s in %s settings: not a list"
+                % (event, event, scope))
+            continue
+        flat = []
+        for entry in entries:
+            if not isinstance(entry, dict):
+                warnings.append(
+                    "Ignoring a %s hook in %s settings: not an object"
+                    % (event, scope))
+                continue
+            matcher = entry.get("matcher", "")
+            if not isinstance(matcher, str):
+                matcher = str(matcher)
+            nested = entry.get("hooks")
+            if isinstance(nested, list):
+                for inner in nested:
+                    if not isinstance(inner, dict):
+                        continue
+                    command = inner.get("command")
+                    if not isinstance(command, str) or not command:
+                        continue
+                    hook = {"matcher": matcher, "command": command}
+                    if "type" in inner:
+                        hook["type"] = inner["type"]
+                    flat.append(hook)
+            else:
+                command = entry.get("command")
+                if not isinstance(command, str) or not command:
+                    warnings.append(
+                        "Ignoring a %s hook in %s settings: no command"
+                        % (event, scope))
+                    continue
+                hook = {"matcher": matcher, "command": command}
+                if "type" in entry:
+                    hook["type"] = entry["type"]
+                flat.append(hook)
+        if flat:
+            result[event] = flat
+    return result
+
+
+def load_settings(workspace, user_home=None, trust_store_path=None,
+                  trust_workspace=False):
+    workspace = os.path.abspath(os.path.expanduser(str(workspace)))
+    home = _home(user_home)
+    paths = {
+        "user": os.path.join(home, ".styx", "settings.json"),
+        "project": os.path.join(workspace, ".styx", "settings.json"),
+        "local": os.path.join(workspace, ".styx", "settings.local.json"),
+    }
+    trusted = bool(trust_workspace) or is_trusted(
+        workspace, trust_store_path=trust_store_path, user_home=user_home)
+
+    loaded = LoadedSettings(trusted=trusted)
+    for scope in SCOPES:
+        data, exists = _read_settings_file(
+            paths[scope], scope, loaded.warnings)
+        loaded.sources.append((scope, paths[scope], exists))
+        untrusted_repo_scope = (not trusted) and scope in ("project", "local")
+
+        for key, value in data.items():
+            if key in ("permissions", "hooks"):
+                continue
+            if untrusted_repo_scope and key in UNTRUSTED_BLOCKED_KEYS:
+                loaded.warnings.append(
+                    "Dropped %s from %s settings: workspace is not trusted"
+                    % (key, scope))
+                continue
+            loaded.values[key] = value
+            loaded.provenance[key] = scope
+
+        permissions = data.get("permissions")
+        if permissions is not None:
+            if not isinstance(permissions, dict):
+                loaded.warnings.append(
+                    "Ignoring permissions in %s settings: not an object"
+                    % scope)
+            else:
+                for kind in ("deny", "ask", "allow"):
+                    rules = permissions.get(kind)
+                    if rules is None:
+                        continue
+                    if not isinstance(rules, list):
+                        loaded.warnings.append(
+                            "Ignoring permissions.%s in %s settings: "
+                            "not a list" % (kind, scope))
+                        continue
+                    kept = [rule for rule in rules if isinstance(rule, str)]
+                    if untrusted_repo_scope and kind == "allow" and kept:
+                        loaded.warnings.append(
+                            "Dropped %d permission allow rule(s) from %s "
+                            "settings: workspace is not trusted, so it "
+                            "cannot grant itself permissions"
+                            % (len(kept), scope))
+                        continue
+                    for rule in kept:
+                        loaded.permissions[kind].append((rule, scope))
+
+        hooks = _flatten_hooks(data.get("hooks"), scope, loaded.warnings)
+        if hooks and untrusted_repo_scope:
+            count = sum(len(items) for items in hooks.values())
+            loaded.warnings.append(
+                "Dropped %d hook(s) from %s settings: workspace is not "
+                "trusted" % (count, scope))
+        else:
+            for event, items in hooks.items():
+                bucket = loaded.hooks.setdefault(event, [])
+                for hook in items:
+                    bucket.append((hook, scope))
+
+    # Mirror the effective permissions and hooks into values so callers
+    # reading only the merged dict still see them. Provenance for these
+    # two keys is per-rule and per-hook, recorded in the fields above.
+    loaded.values["permissions"] = {
+        kind: [rule for rule, _scope in loaded.permissions[kind]]
+        for kind in ("deny", "ask", "allow")
+    }
+    loaded.values["hooks"] = {
+        event: [dict(hook) for hook, _scope in items]
+        for event, items in loaded.hooks.items()
+    }
+    return loaded
