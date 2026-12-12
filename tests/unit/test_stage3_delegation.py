@@ -127,7 +127,7 @@ class ProfileTests(unittest.TestCase):
             self.assertTrue(library.get(hidden).hidden)
         self.assertEqual(library.get("compaction").tools, [])
         self.assertEqual(library.get("reflection").tools,
-                         ["memory_propose"])
+                         ["memory_propose", "skill_propose"])
         # Bodies stay out of the parent prompt index.
         self.assertNotIn("exploration subagent", index)
 

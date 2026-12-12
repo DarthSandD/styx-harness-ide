@@ -115,8 +115,14 @@ class MemoryInboxTests(unittest.TestCase):
             with self.assertRaises(ValueError) as caught:
                 inbox.approve(entry["id"])
             self.assertIn("cap", str(caught.exception))
-            # Still pending, nothing written.
-            self.assertEqual(len(inbox.pending()), 1)
+            # Still pending, nothing written, and Stage 4 stages a
+            # visible consolidation proposal next to the original.
+            self.assertIn("consolidation proposal",
+                          str(caught.exception))
+            pending = inbox.pending()
+            self.assertEqual(len(pending), 2)
+            self.assertIn(entry["id"],
+                          [item["id"] for item in pending])
 
     def test_snapshot_is_frozen_at_read(self):
         with tempfile.TemporaryDirectory() as tmp:

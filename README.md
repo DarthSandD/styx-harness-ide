@@ -416,6 +416,113 @@ serves, without sending a key in that request.
   variables. An untrusted workspace cannot raise the delegation
   caps or switch these on through settings.
 
+## Stage 4: learning plane
+
+Learning never grants authority. Every learned write stages in one
+unified inbox with provenance (author, source session, evidence
+event ids, date, confidence) and takes effect only when a human
+approves it. Reflection and the curator can propose; neither can
+write a skill or memory file directly. A learned skill or memory
+entry containing permission-widening text is inert: permission
+rules, exact approvals, and the hard floor (for example `git push`
+blocked) are computed from settings and policy code only. Skill
+frontmatter may declare tools, but the effective set is capped by
+parent permissions and the cap is shown when the skill loads. A
+test proves all of this after approving a hostile skill and memory
+entry.
+
+- Session search: `styx search <query>` runs keyword search over
+  sessions, messages, and tool calls in the event log with SQLite
+  FTS5 and no LLM calls. Modes are discovery (ranked matches with
+  session, timestamp, redacted snippet), scroll (events around a
+  match, `--mode scroll --session <id> --around <seq>`), read (one
+  whole session), and browse (recent sessions). The FTS5 index is
+  derived and rebuildable from the append-only events. If the
+  local SQLite build has no FTS5, search falls back to LIKE
+  substring matching and labels itself as the fallback in every
+  result. The model gets the same search as the read-only,
+  plan-safe `session_search` tool.
+- Skill manager: `skill_propose` (model tool) and
+  `styx skills propose|inbox|approve|reject|list|show` create,
+  patch, edit, archive skills, or add support files, always
+  through the inbox. The quality template is enforced at proposal
+  time: Trigger, Procedure, Pitfalls, Verification, and Rollback
+  sections, all non-empty. Lessons-not-logs heuristics reject raw
+  transcripts, timestamped logs, secrets, transient errors,
+  missing-credential state, one-off narratives, and personal data
+  beyond need. Duplicate detection compares name, description, and
+  trigger against existing skills and tells the proposer to patch
+  instead. Approved skills land in `~/.styx/skills/<name>/SKILL.md`
+  and load next session through progressive disclosure. Rejecting
+  leaves no skill file. A proposal whose target changed since it
+  was staged fails visibly instead of applying stale content.
+- Background reflection: `--reflection-mode off|manual|auto`
+  (default manual; `STYX_REFLECTION_MODE`, or `reflection_mode` in
+  settings, which an untrusted workspace cannot set). Manual runs
+  through `styx reflect --session <id>` or REPL `/reflect`; auto
+  runs after a finished root session with at least
+  `reflection_min_tool_calls` tool calls. The hidden reflection
+  profile gets exactly two tools, `memory_propose` and
+  `skill_propose`, a strict proposal schema (rationale, evidence
+  event ids, confidence), the what-not-to-save list, and the
+  preference order patch loaded skill, then umbrella skill, then
+  support file, then new skill. Proposals that break the rules
+  are rejected, recorded, and fed back for correction. Usage and
+  cost are recorded per run (cost stays unknown when the provider
+  does not report it). `reflection_model` can point reflection at
+  a cheaper model through the provider factory.
+- Unified inbox: `styx inbox list|show|approve|reject` and REPL
+  `/inbox` cover memory, skill, and consolidation proposals in
+  one queue, with diffs and provenance on show. Stage 2 memory
+  proposals from `memory_inbox.jsonl` merge into the same view,
+  and `styx memory approve` still works. When approving a memory
+  entry would exceed the MEMORY.md (2,200) or USER.md (1,375)
+  cap, approval fails visibly and a consolidation proposal is
+  staged next to it; approving the consolidation (deduplicated
+  text, full diff, prior content kept in the ledger) makes room.
+  `styx memory consolidate` stages one on demand.
+- Curator and ledger: usage telemetry per skill (loaded, invoked,
+  success, failure, last used) is recorded as sessions run.
+  `styx curator run` marks skills unused for 14 days stale and
+  archives skills unused for 30 days by moving them to
+  `~/.styx/skills/.archive/` (never deleted;
+  `styx skills restore <name>` brings one back). Pinned skills
+  (`styx skills pin <name>`) and referenced skills (the reference
+  list cron will use in Stage 5) are skipped with the reason
+  shown. Consolidation is opt-in: `styx curator run --consolidate`
+  proposes merges for similar skills into the inbox and never
+  auto-applies them. Every skill and memory mutation appends to
+  `<data-dir>/.curator_ledger.jsonl` first, with actor, evidence,
+  and SHA-256 before and after plus the prior content; if the
+  ledger cannot be written, the mutation does not happen.
+  `styx skills rollback <ledger-hash>` and
+  `styx memory rollback <ledger-hash>` restore prior content, and
+  the rollback is itself a ledger entry. The ledger contains
+  prior skill and memory content, so treat the data directory as
+  private.
+- `/learn` and `/journey`: `styx learn <file|url|session-id>` and
+  REPL `/learn` distil a source into a skill proposal in the
+  inbox with provenance. URL sources go through the web_fetch
+  gate (exact approval showing the URL, SSRF guard, redaction);
+  `--yes` records the human approval in the invocation itself.
+  Distillation is deterministic (headings and list items become
+  procedure steps, confidence 0.5) and labelled as a draft for
+  review, not a verified procedure. `styx journey` and REPL
+  `/journey` print the audit timeline of proposals, approvals,
+  rejections, curator actions, reflection runs, and rollbacks
+  from the inbox, ledger, and reflection records.
+- Trajectory export: `styx trajectory export <session|all> --out
+  traj.jsonl` writes format `styx-trajectory/1`, one JSON object
+  per line with sorted keys and no export timestamp, so the same
+  event log exports byte-identical output. Each session block is
+  a `trajectory_header`, one `event` line per stored event
+  (secret-redacted payload, event hash), and a
+  `trajectory_summary` with status, usage, cost (null when
+  unknown), tool call count, ok/error outcomes, and final text.
+- REPL additions: `/inbox`, `/learn`, `/journey`, `/search`,
+  `/reflect`, and `/skills` extended (`/skills <name>` shows a
+  body, `/skills inbox` lists skill proposals).
+
 ## Permission modes
 
 - Observe: read, glob, and grep run; edit, write, and mutating bash

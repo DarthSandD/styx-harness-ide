@@ -96,3 +96,20 @@ a gated channel (Hermes, MIT; OpenCode, MIT; OpenHands, MIT;
 Claude Code proprietary, concepts only). All Stage 3 code in this
 repository is an original implementation written for Styx; no
 third-party code, prompts, or assets were copied.
+
+## Stage 4 mechanisms, 2026-12-12
+
+Stage 4 took mechanisms, not code: bounded curated memory with a
+frozen snapshot, FTS5 session search with discovery, scroll, read,
+and browse modes, autonomous skill creation and patching with a
+quality template, background reflection proposing memory and
+skill patches with a what-not-to-save list and patch-first
+preference order, curator aging with an append-only ledger and
+rollback, /learn distillation, /journey audit, and trajectory
+recording for evaluation (Hermes, MIT); the auto-memory inbox
+approval gate, where background-mined proposals apply only after
+human approval (Gemini CLI, Apache-2.0). Styx deliberately stages
+every learned write through the inbox instead of applying it
+autonomously. All Stage 4 code in this repository is an original
+implementation written for Styx; no third-party code, prompts, or
+assets were copied.
