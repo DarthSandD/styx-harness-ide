@@ -15,6 +15,7 @@ bash tool, so a process cannot escape a dial bash would obey.
 from __future__ import annotations
 
 import os
+import signal
 import subprocess
 import threading
 import time
@@ -103,11 +104,36 @@ class _ManagedProcess:
 
     def kill(self) -> dict:
         if self.running:
-            self.proc.terminate()
+            # The command runs under a shell, so terminate() alone
+            # kills the shell and orphans the real process (a dev
+            # server keeps its port and, on Windows, locks its cwd).
+            # Kill the whole tree: process group on POSIX, taskkill
+            # /T on Windows.
+            try:
+                self.proc.stdin.close()
+            except Exception:
+                pass
+            if os.name == "nt":
+                subprocess.run(
+                    ["taskkill", "/PID", str(self.proc.pid), "/T", "/F"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    timeout=10)
+            else:
+                try:
+                    os.killpg(os.getpgid(self.proc.pid), signal.SIGTERM)
+                except (ProcessLookupError, PermissionError):
+                    self.proc.terminate()
             try:
                 self.proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
-                self.proc.kill()
+                if os.name != "nt":
+                    try:
+                        os.killpg(os.getpgid(self.proc.pid),
+                                  signal.SIGKILL)
+                    except (ProcessLookupError, PermissionError):
+                        self.proc.kill()
+                else:
+                    self.proc.kill()
                 self.proc.wait(timeout=5)
         return self.poll()
 
@@ -142,11 +168,16 @@ class ProcessManager:
             elif sandbox is not None:
                 argv = sandbox.wrap(command, cwd)
                 label = sandbox.describe()
+            # Own session/group so kill() can take down the whole
+            # tree without touching the harness's own group.
+            group_kwargs = (
+                {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+                if os.name == "nt" else {"start_new_session": True})
             proc = subprocess.Popen(
                 argv, cwd=cwd, stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 text=True, bufsize=1,
-                env=dict(os.environ))
+                env=dict(os.environ), **group_kwargs)
             session_id = "proc-" + uuid.uuid4().hex[:8]
             managed = _ManagedProcess(session_id, command, proc, cwd)
             self._processes[session_id] = managed

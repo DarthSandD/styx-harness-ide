@@ -673,8 +673,14 @@ class BrowserSession:
         elif parsed.scheme == "file":
             path = urllib.request.url2pathname(parsed.path)
             resolved = os.path.abspath(path)
-            if os.path.commonpath([resolved, self.workspace]) \
-                    != self.workspace:
+            try:
+                inside = os.path.commonpath(
+                    [resolved, self.workspace]) == self.workspace
+            except ValueError:
+                # Windows: paths on different drives have no common
+                # path, which means outside the workspace, not a crash.
+                inside = False
+            if parsed.netloc not in ("", "localhost") or not inside:
                 raise BrowserError(
                     "blocked_host",
                     "file URLs are limited to the workspace: %s" % url)
