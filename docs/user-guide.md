@@ -17,7 +17,7 @@ what it tried.
 
 ```
 npm install -g styx-harness        # when published
-npm install -g ./styx-harness-0.1.0.tgz   # from a tarball
+npm install -g ./styx-harness-0.2.0.tgz   # from a tarball
 styx demo --workspace ./workspace --data-dir ./data
 ```
 
@@ -67,6 +67,7 @@ table is checked against that help.
 | `styx recipe list\|show\|validate\|run` | Recipes and the deterministic DAG runner. |
 | `styx mcp list\|health\|tools` | MCP servers, health, deferred tools. |
 | `styx plugins list\|show` | Checksum-pinned code plugins and refusals. |
+| `styx browser status\|check` | Browser tool readiness: executable or CDP endpoint found, without launching anything (`check` also probes an attached endpoint). |
 
 ## REPL slash commands
 
@@ -116,6 +117,42 @@ deny over ask over allow with specifiers such as `Bash(git *)`,
 (`--sandbox`) is separate from approvals; add
 `--sandbox-required` to fail closed when no sandbox backend is
 available.
+
+## Computer use: browser and process tools
+
+The agent has two computer-use tools alongside bash. `process`
+starts long-running commands (dev servers, watchers), polls their
+new output, writes to stdin, and kills them; starting one goes
+through the same policy classification and exact approval as the
+same bash command. `browser` drives a real Chromium-family browser
+over the DevTools Protocol: navigate, snapshot interactive elements
+with refs (`e1`, `e2`, ...), click and type by ref at real
+coordinates, press keys, scroll, wait for text, screenshot into the
+workspace, read console output, and manage tabs. The browser
+session persists across tool calls, REPL turns, and desktop tasks.
+
+Where the browser comes from, in order: `--browser-cdp-url` (or
+`STYX_BROWSER_CDP_URL`) attaches to a browser already running with
+a debug port; `--browser-executable` (or
+`STYX_BROWSER_EXECUTABLE`) names the binary; otherwise Styx finds
+Chrome, Chromium, Edge, or Brave on PATH and launches it headless
+(`--browser-headed` shows the window). The desktop wrapper points
+the harness at its bundled Electron, launched as a dedicated
+browser window with its own profile, never the IDE renderer. If no
+browser exists, the tool says so with the exact fix instead of
+pretending; `styx browser status` shows what is usable.
+
+Approvals: snapshot, text, screenshot, console, tabs, wait, and
+scroll are reads and run without a prompt, including in plan and
+observe modes. The first navigate to an origin and the first
+click/type there ask for exact approval once; that origin then
+stays smooth for the session, and a new origin asks again.
+Running page JavaScript (`evaluate`) is high risk and approved per
+exact script. Typed text never appears on an approval card or in
+the log, and password field values never appear in a snapshot.
+Localhost and private hosts need `--web-allow-private` (local
+development opt-in); file URLs and screenshots stay inside the
+workspace. `--no-browser` and `--no-process` disable the tools.
 
 ## Profiles
 
@@ -201,3 +238,6 @@ switching, and gateway and cron status.
   model-written.
 - Cost is unknown unless the provider reports it or you configure
   local rates.
+- The browser tool needs a Chromium-family browser (or the desktop
+  wrapper's bundled Electron). Firefox and Safari have no DevTools
+  Protocol endpoint Styx can drive.

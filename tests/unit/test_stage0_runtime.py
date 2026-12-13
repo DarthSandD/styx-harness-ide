@@ -121,6 +121,7 @@ class TestStage0Runtime(unittest.TestCase):
             self.assertEqual(schema_names,
                              {"read", "edit", "write", "glob", "grep",
                               "bash", "web_fetch", "web_search",
+                              "browser", "process",
                               "delegate", "code"})
 
     def test_multi_file_edit_and_write_flow(self):

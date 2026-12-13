@@ -225,6 +225,19 @@ class Handler(BaseHTTPRequestHandler):
             state.bus.emit("task.failed",
                            payload={"error": redact_text(str(exc))})
             return
+        # Computer-use sessions stay warm across desktop tasks: a
+        # dev server started in one task and the browser opened on
+        # it are still there for the next task, like a person
+        # leaving them running. The fresh runtime adopts the live
+        # browser/process tools from the previous one.
+        previous = state.task_runtime
+        if previous is not None and previous is not runtime:
+            for tool_name in ("browser", "process"):
+                try:
+                    runtime.registry.register(
+                        previous.registry.get(tool_name))
+                except Exception:
+                    pass
         session = runtime.session
         state.task_runtime = runtime
         state.current_task = {"status": "running", "session_id": session["id"], "task": task}

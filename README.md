@@ -26,7 +26,7 @@ styx --help
 From a release tarball:
 
 ```
-npm install -g ./styx-harness-0.1.0.tgz
+npm install -g ./styx-harness-0.2.0.tgz
 styx demo --workspace ./workspace --data-dir ./data
 ```
 
@@ -66,6 +66,17 @@ First run is local-only: the desktop defaults to the offline mock.
 - Native tool calling: read, exact-replace edit, write, glob, grep,
   bash, web fetch and search, delegation, and a tool-RPC code tool.
   Read batches run in parallel; mutations run one at a time.
+- Computer use: a `browser` tool drives a real Chromium browser
+  (navigate, snapshot with element refs, click, type, screenshot,
+  console, tabs) over the DevTools Protocol with no extra
+  dependencies, and a `process` tool starts, polls, writes to, and
+  kills long-running dev servers. Start a server, open it in the
+  browser, click through it, and verify, in one session. The
+  desktop wrapper lends its bundled Electron as the browser, so no
+  separate Chrome install is needed there; the CLI uses a system
+  Chrome/Chromium/Edge/Brave or attaches to a running browser with
+  `--browser-cdp-url`. Check what is usable with
+  `styx browser status`.
 - Exact approvals. A bash approval covers the exact command in the
   exact directory. An edit approval shows the exact diff and binds
   the exact old and new content. `git push` is hard-blocked.

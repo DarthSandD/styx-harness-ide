@@ -447,6 +447,11 @@ _ENV_FIELDS = {
     "STYX_DOCKER_IMAGE": "docker_image",
     "STYX_SSH_TARGET": "ssh_target",
     "STYX_PLUGINS_ENABLED": "plugins_enabled",
+    "STYX_BROWSER_ENABLED": "browser_enabled",
+    "STYX_BROWSER_EXECUTABLE": "browser_executable",
+    "STYX_BROWSER_CDP_URL": "browser_cdp_url",
+    "STYX_BROWSER_HEADLESS": "browser_headless",
+    "STYX_PROCESS_ENABLED": "process_enabled",
 }
 
 
@@ -564,6 +569,16 @@ def load_config(args) -> StyxConfig:
         config.docker_image = args.docker_image
     if getattr(args, "ssh_target", ""):
         config.ssh_target = args.ssh_target
+    if getattr(args, "no_browser", False):
+        config.browser_enabled = False
+    if getattr(args, "browser_executable", ""):
+        config.browser_executable = args.browser_executable
+    if getattr(args, "browser_cdp_url", ""):
+        config.browser_cdp_url = args.browser_cdp_url
+    if getattr(args, "browser_headed", False):
+        config.browser_headless = False
+    if getattr(args, "no_process", False):
+        config.process_enabled = False
     # Profile identity is operator selection, never settings or
     # config-file content: restore it after every layer above.
     config.profile = profile.name
@@ -634,6 +649,7 @@ def execute_task(config, task, mock_script=None,
     try:
         result = runtime.run()
     finally:
+        runtime.close()
         if runtime.plugins is not None:
             runtime.plugins.stop_all()
         if runtime.context_engine is not None:
@@ -815,6 +831,7 @@ def cmd_run(args) -> int:
     # Scriptable contract: only a finished, schema-valid session
     # exits 0. Stopped exits 1, schema-invalid exits 3, usage
     # errors exit 2, so headless callers can tell them apart.
+    runtime.close()
     if status == "schema_invalid":
         return 3
     return 0 if status == "finished" else 1
@@ -1059,6 +1076,22 @@ def _add_global_args(target, suppress: bool) -> None:
                         help="image for the docker terminal backend")
     target.add_argument("--ssh-target", default=default,
                         help="user@host for the ssh terminal backend")
+    target.add_argument("--no-browser", action="store_true",
+                        default=argparse.SUPPRESS if suppress else False,
+                        help="disable the browser tool")
+    target.add_argument("--browser-executable", default=default,
+                        help="Chromium-family browser binary for the "
+                             "browser tool (or STYX_BROWSER_EXECUTABLE)")
+    target.add_argument("--browser-cdp-url", default=default,
+                        help="attach to a running browser debug "
+                             "endpoint, e.g. http://127.0.0.1:9222 "
+                             "(or STYX_BROWSER_CDP_URL)")
+    target.add_argument("--browser-headed", action="store_true",
+                        default=argparse.SUPPRESS if suppress else False,
+                        help="show the browser window instead of headless")
+    target.add_argument("--no-process", action="store_true",
+                        default=argparse.SUPPRESS if suppress else False,
+                        help="disable the long-running process tool")
 
 
 
@@ -1082,6 +1115,47 @@ def cmd_config(args) -> int:
     print("workspace trusted: %s" % loaded.trusted)
     return 0
 
+
+
+def cmd_browser(args) -> int:
+    """Browser tool status for humans and wrappers.
+
+    status never launches a browser; check additionally verifies an
+    attached CDP endpoint answers. Exit 0 when a browser is usable
+    (executable found or CDP endpoint configured and answering for
+    check), 1 when it is not, with the exact fix printed.
+    """
+    config = load_config(args)
+    from styx_harness.tools.browser import BrowserOptions, BrowserTool
+
+    tool = BrowserTool(BrowserOptions(
+        workspace=os.path.abspath(config.workspace),
+        data_dir=config.data_dir,
+        executable=config.browser_executable,
+        cdp_url=config.browser_cdp_url,
+        headless=config.browser_headless,
+        allow_private=config.web_allow_private))
+    status = tool.session.status()
+    if args.action == "check" and config.browser_cdp_url:
+        try:
+            tool.session.ensure()
+            status = tool.session.status()
+            status["cdp_reachable"] = True
+        except Exception as exc:
+            status["cdp_reachable"] = False
+            status["error"] = str(exc)
+        finally:
+            tool.close()
+    print(json.dumps(status, indent=2, sort_keys=True))
+    usable = bool(status.get("executable") or status.get("cdp_url"))
+    if args.action == "check" and config.browser_cdp_url:
+        usable = bool(status.get("cdp_reachable"))
+    if not usable:
+        print("No usable browser. Install Chrome, Chromium, Edge, "
+              "or Brave, or set STYX_BROWSER_EXECUTABLE / "
+              "STYX_BROWSER_CDP_URL.", file=sys.stderr)
+        return 1
+    return 0
 
 def cmd_trust(args) -> int:
     config = load_config(args)
@@ -1889,6 +1963,7 @@ def cmd_repl(args) -> int:
             line = input("styx> ").strip()
         except (EOFError, KeyboardInterrupt):
             print()
+            runtime.close()
             return 0
         if not line:
             continue
@@ -1897,6 +1972,7 @@ def cmd_repl(args) -> int:
             command = parts[0].lower()
             rest = parts[1] if len(parts) > 1 else ""
             if command in ("/exit", "/quit"):
+                runtime.close()
                 return 0
             if command == "/help":
                 print(SLASH_HELP)
@@ -2568,6 +2644,12 @@ def build_parser() -> argparse.ArgumentParser:
     plugins_p.add_argument("action", choices=["list", "show"])
     plugins_p.add_argument("name", nargs="?", default="")
     plugins_p.set_defaults(func=cmd_plugins)
+
+    browser_p = sub.add_parser(
+        "browser", help="Browser tool: status, check")
+    _add_global_args(browser_p, suppress=True)
+    browser_p.add_argument("action", choices=["status", "check"])
+    browser_p.set_defaults(func=cmd_browser)
     return parser
 
 
@@ -2584,7 +2666,7 @@ def _dispatch(args) -> int:
                         "worktree", "background-worker", "inbox",
                         "search", "journey", "learn", "reflect",
                         "curator", "trajectory", "profile", "cron",
-                        "gateway", "recipe", "mcp", "plugins"):
+                        "gateway", "recipe", "mcp", "plugins", "browser"):
         if not hasattr(args, "task"):
             args.task = ""
         if not hasattr(args, "mock_script"):

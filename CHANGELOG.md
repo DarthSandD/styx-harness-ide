@@ -1,5 +1,40 @@
 # Changelog
 
+## 0.2.0
+
+Stage 7 computer use: the harness drives a real browser and
+long-running processes, at the same approval standard as bash.
+
+- `browser` tool over the Chrome DevTools Protocol, standard
+  library only (own WebSocket client, no new dependencies):
+  navigate, interactive snapshot with stable element refs, click
+  and type at real coordinates, press, scroll, wait_for,
+  screenshot into the workspace, console and page errors, tabs,
+  back/forward/reload, and high-risk evaluate approved per exact
+  script. The session persists across tool calls and REPL turns,
+  and across desktop tasks.
+- Browser sourcing, never faked: launch a system Chrome, Chromium,
+  Edge, or Brave headless (headed with `--browser-headed`), attach
+  to a running browser with `--browser-cdp-url`, or, in the desktop
+  wrapper, launch the bundled Electron as a dedicated browser
+  window so desktop installs need no separate browser. No browser
+  found is an honest error with the exact fix; `styx browser
+  status|check` reports what is usable without launching anything.
+- Approvals stay exact and get smoother: snapshot, text,
+  screenshot, console, tabs, wait, and scroll are reads (plan and
+  observe included); the first navigate to an origin and the first
+  interaction there ask once, then that origin stays smooth for
+  the session; a new origin asks again. Typed text never enters an
+  approval key, card, or log, and password values never appear in
+  a snapshot. Private and loopback hosts need the
+  `--web-allow-private` operator opt-in; file URLs and screenshots
+  stay inside the workspace.
+- `process` tool for dev servers and watchers: start, poll new
+  output, write to stdin, list, kill. Start goes through the same
+  policy classification and exact approval as the same bash
+  command, with sandbox and terminal-backend wrapping to match.
+  Processes stop when the runtime closes.
+
 ## 0.1.0
 
 First packaged release of the Styx harness.

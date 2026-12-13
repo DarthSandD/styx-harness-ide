@@ -22,6 +22,8 @@ from styx_harness.tools.files import (
     ReadTool,
     WriteTool,
 )
+from styx_harness.tools.browser import BrowserOptions, BrowserTool
+from styx_harness.tools.process_tool import ProcessTool
 from styx_harness.tools.web import WebFetchTool, WebOptions, WebSearchTool
 
 
@@ -133,10 +135,22 @@ class ToolRegistry:
     def openai_schemas(self) -> list[dict]:
         return [definition.openai_schema() for definition in self.definitions()]
 
+    def close(self) -> None:
+        """Release session resources (browser, processes)."""
+        for tool in self._tools.values():
+            closer = getattr(tool, "close", None)
+            if callable(closer):
+                try:
+                    closer()
+                except Exception:
+                    pass
+
 
 def build_native_registry(workspace, terminal, state=None,
                           max_output_chars: int = 20000,
-                          web_options: WebOptions | None = None) -> ToolRegistry:
+                          web_options: WebOptions | None = None,
+                          browser_options: BrowserOptions | None = None,
+                          process_enabled: bool = True) -> ToolRegistry:
     """Build the native registry around one shared FileState.
 
     Web tools are always registered; whether they may reach the
@@ -161,4 +175,11 @@ def build_native_registry(workspace, terminal, state=None,
     options = web_options or WebOptions(max_output_chars=max_output_chars)
     registry.register(WebFetchTool(options))
     registry.register(WebSearchTool(options))
+    # Stage 7 computer use. The browser tool is registered whenever
+    # browser_options is given; whether a browser binary exists is
+    # reported honestly by the tool, never hidden from the model.
+    if browser_options is not None:
+        registry.register(BrowserTool(browser_options))
+    if terminal is not None and process_enabled:
+        registry.register(ProcessTool(terminal, max_output_chars))
     return registry

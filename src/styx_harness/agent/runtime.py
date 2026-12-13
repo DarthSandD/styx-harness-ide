@@ -93,7 +93,9 @@ READ_ONLY_TOOLS = {"read", "glob", "grep"}
 FILE_TOOLS = {"read", "edit", "write", "glob", "grep"}
 WEB_TOOLS = {"web_fetch", "web_search"}
 DELEGATION_TOOLS = {"delegate", "code"}
-KNOWN_TOOLS = FILE_TOOLS | {"bash"} | WEB_TOOLS | DELEGATION_TOOLS
+COMPUTER_TOOLS = {"browser", "process"}
+KNOWN_TOOLS = FILE_TOOLS | {"bash"} | WEB_TOOLS | DELEGATION_TOOLS \
+    | COMPUTER_TOOLS
 CONTEXT_TOOL_NAMES = {"skill", "tool_search", "mcp_call",
                       "memory_propose", "skill_propose",
                       "session_search"}
@@ -141,9 +143,33 @@ class AgentRuntime:
 
         self.web_options = web_options_from_config(
             config, network_blocked_reason=self._sandbox_network_block())
+        browser_options = None
+        if getattr(config, "browser_enabled", True):
+            from styx_harness.tools.browser import BrowserOptions
+
+            profile_dir = ""
+            if depth:
+                profile_dir = os.path.join(
+                    os.path.abspath(config.data_dir),
+                    "browser-profile-child-%s"
+                    % str(session.get("id") or "child")[:12])
+            browser_options = BrowserOptions(
+                workspace=getattr(workspace, "root", str(workspace)),
+                data_dir=config.data_dir,
+                executable=str(getattr(config, "browser_executable", "")
+                               or ""),
+                cdp_url=str(getattr(config, "browser_cdp_url", "") or ""),
+                headless=bool(getattr(config, "browser_headless", True)),
+                allow_private=bool(getattr(config, "web_allow_private",
+                                           False)),
+                network_blocked_reason=self._sandbox_network_block(),
+                max_output_chars=config.max_output_chars,
+                profile_dir=profile_dir)
         self.registry = build_native_registry(
             workspace, terminal, max_output_chars=config.max_output_chars,
-            web_options=self.web_options)
+            web_options=self.web_options,
+            browser_options=browser_options,
+            process_enabled=bool(getattr(config, "process_enabled", True)))
         # Kept for callers that inspected the old attribute.
         self.file_tools = {name: self.registry.get(name) for name in sorted(FILE_TOOLS)}
         self.event_log_path = os.path.join(config.data_dir, "events.sqlite3")
@@ -217,6 +243,19 @@ class AgentRuntime:
             self.system_extra = self.profiles.render_index()
         else:
             self.system_extra = ""
+
+    def close(self) -> None:
+        """Release computer-use session resources.
+
+        Closes the browser session (an attached browser is left
+        running) and stops processes this runtime started. Called
+        by the CLI and desktop service at shutdown, not between
+        REPL turns, so the browser stays warm across a conversation.
+        """
+        try:
+            self.registry.close()
+        except Exception:
+            pass
 
     def cancel(self) -> None:
         """Cancel this run and propagate to active children.
@@ -653,6 +692,30 @@ class AgentRuntime:
                 detail["diff"] = redact_text(diff)[:cap]
             elif name == "bash":
                 detail["diff"] = "$ " + str(args.get("command", ""))[:cap]
+            elif name == "browser":
+                action = str(args.get("action", ""))
+                if action == "evaluate":
+                    # Approving page code means seeing the code.
+                    detail["diff"] = str(
+                        args.get("expression", ""))[:cap]
+                elif action == "type":
+                    # Never show typed text on a card or in the log;
+                    # the target and length are the exact detail.
+                    detail["diff"] = (
+                        "type %d chars into %s"
+                        % (len(str(args.get("text", ""))),
+                           args.get("ref") or args.get("selector")
+                           or "focused element"))
+                else:
+                    target = (args.get("url") or args.get("ref")
+                              or args.get("selector") or args.get("text")
+                              or args.get("key") or "")
+                    detail["diff"] = "browser %s %s" % (action, target)
+            elif name == "process":
+                detail["diff"] = "$ %s" % str(
+                    args.get("command")
+                    or ("%s %s" % (args.get("action", ""),
+                                   args.get("session_id", ""))))[:cap]
         except Exception:
             detail["diff"] = ""
         return detail
@@ -974,6 +1037,10 @@ class AgentRuntime:
                           "error": redact_text(reason)})
             return self._blocked_result("hook denied: %s" % reason), "blocked"
 
+        if name == "browser":
+            return self._execute_browser(call, tool, args)
+        if name == "process":
+            return self._execute_process(call, tool, args)
         if name in ("edit", "write"):
             mode = self._permission_mode()
             if mode in ("observe", "plan"):
@@ -1091,6 +1158,222 @@ class AgentRuntime:
                 return self._blocked_result(
                     "approval required for %s; no approval callback"
                     % key), "blocked"
+        result = self._run_tool(tool, args)
+        return result, "ok" if result["ok"] else "error"
+
+
+    def _execute_browser(self, call: dict, tool, args: dict) -> tuple[dict, str]:
+        """Browser use through rules, mode, sandbox, exact approval.
+
+        Read actions (snapshot, text, screenshot, console, tabs,
+        wait, scroll, status) run without a prompt, including in
+        plan/observe. Navigation and interaction are approved once
+        per origin per session: the first navigate to a site and
+        the first click/type there ask exactly, then that origin
+        stays smooth until the session ends. A new origin asks
+        again. evaluate is high risk and approved per exact script
+        hash, never per origin. Typed text never enters an approval
+        key, card, or log.
+        """
+        from styx_harness.tools.browser import (
+            INTERACT_ACTIONS, NAVIGATE_ACTIONS, READ_ACTIONS, origin_of)
+
+        action = str(args.get("action") or "")
+        mode = self._permission_mode()
+        if mode in ("observe", "plan") and action not in READ_ACTIONS:
+            error = ("%s mode: browser %s is blocked; snapshot and "
+                     "text still work" % (mode, action))
+            self._record({"type": "policy_blocked",
+                          "command": "browser %s" % action,
+                          "risk_level": "medium",
+                          "reasons": ["%s mode" % mode], "error": error})
+            return self._blocked_result(error), "blocked"
+        if action in ("navigate", "new_tab"):
+            blocked_reason = tool.network_blocked_reason()
+            if blocked_reason:
+                self._record({"type": "policy_blocked",
+                              "command": "browser %s" % action,
+                              "risk_level": "medium",
+                              "reasons": ["sandbox network block"],
+                              "error": blocked_reason})
+                return self._blocked_result(blocked_reason), "blocked"
+        if action in READ_ACTIONS:
+            subject = tool.session.current_origin()
+            decision, rule = self._rule_decision("browser", subject)
+            if decision == "deny":
+                return self._blocked_result(
+                    "permission rule denied: %s" % rule), "blocked"
+            if decision == "ask":
+                allowed, outcome = self._approve_exact(
+                    call, "browser %s %s" % (action, subject), "low",
+                    ["permission rule ask"], force=True)
+                if not allowed:
+                    return self._blocked_result(
+                        "approval rejected for browser %s" % action), outcome
+            result = self._run_tool(tool, args)
+            return result, "ok" if result["ok"] else "error"
+        if action == "evaluate":
+            digest = hashlib.sha256(
+                str(args.get("expression") or "").encode("utf-8")
+            ).hexdigest()[:16]
+            key = "browser evaluate sha256:%s" % digest
+            decision, rule = self._rule_decision(
+                "browser", tool.session.current_origin())
+            if decision == "deny":
+                return self._blocked_result(
+                    "permission rule denied: %s" % rule), "blocked"
+            if decision != "allow":
+                allowed, outcome = self._approve_exact(
+                    call, key, "high",
+                    ["run JavaScript in the page"],
+                    force=(decision == "ask"))
+                if not allowed:
+                    return self._blocked_result(
+                        "approval required for %s" % key), outcome
+            result = self._run_tool(tool, args)
+            return result, "ok" if result["ok"] else "error"
+        if action in NAVIGATE_ACTIONS:
+            url = str(args.get("url") or "")
+            origin = origin_of(url) if url else tool.session.current_origin()
+            key = "browser navigate %s" % (origin or action)
+            reasons = ["browser %s: %s" % (action, url or origin)]
+        elif action in INTERACT_ACTIONS:
+            origin = tool.session.current_origin() or "no page open"
+            key = "browser interact %s" % origin
+            target = (args.get("ref") or args.get("selector")
+                      or args.get("key") or args.get("tab_id") or "")
+            reasons = ["browser %s %s on %s" % (action, target, origin)]
+        else:  # close
+            key = "browser close"
+            reasons = ["close the browser session"]
+        decision, rule = self._rule_decision(
+            "browser", origin if action != "close" else "")
+        if decision == "deny":
+            self._record({"type": "policy_blocked", "command": key,
+                          "risk_level": "medium",
+                          "reasons": reasons + ["permission rule deny"],
+                          "error": "permission rule denied: %s" % rule})
+            return self._blocked_result(
+                "permission rule denied: %s" % rule), "blocked"
+        if decision != "allow":
+            allowed, outcome = self._approve_exact(
+                call, key, "medium", reasons,
+                force=(decision == "ask"))
+            if not allowed:
+                if outcome == "cancel":
+                    return self._blocked_result("cancelled by user"), "cancel"
+                if outcome == "rejected":
+                    self._record({"type": "approval_rejected",
+                                  "command": key, "risk_level": "medium",
+                                  "reasons": reasons})
+                    return self._blocked_result(
+                        "approval rejected for %s" % key), "rejected"
+                self._record({"type": "policy_blocked", "command": key,
+                              "risk_level": "medium", "reasons": reasons,
+                              "error": "approval required for %s" % key})
+                return self._blocked_result(
+                    "approval required for %s; no approval callback"
+                    % key), "blocked"
+        result = self._run_tool(tool, args)
+        return result, "ok" if result["ok"] else "error"
+
+    def _execute_process(self, call: dict, tool, args: dict) -> tuple[dict, str]:
+        """Long-running processes through the bash policy gate.
+
+        start is classified and approved exactly like the same bash
+        command. poll/list are reads. write/kill need a medium
+        exact approval naming the session.
+        """
+        from styx_harness.tools.process_tool import READ_ACTIONS
+
+        action = str(args.get("action") or "")
+        mode = self._permission_mode()
+        if action in READ_ACTIONS:
+            decision, rule = self._rule_decision(
+                "process", str(args.get("session_id") or ""))
+            if decision == "deny":
+                return self._blocked_result(
+                    "permission rule denied: %s" % rule), "blocked"
+            result = self._run_tool(tool, args)
+            return result, "ok" if result["ok"] else "error"
+        if mode == "plan" and action in ("start", "write", "kill"):
+            error = "plan mode: process %s is blocked" % action
+            return self._blocked_result(error), "blocked"
+        if mode == "observe" and action == "write":
+            error = "observe mode: process write is blocked"
+            return self._blocked_result(error), "blocked"
+        if action == "start":
+            command = str(args.get("command") or "")
+            if mode == "observe" and self._observe_blocks_bash(command):
+                error = ("observe mode blocks mutating commands: %s"
+                         % command)
+                return self._blocked_result(error), "blocked"
+            rule_decision, rule = self._rule_decision("bash", command)
+            if rule_decision == "deny":
+                self._record({"type": "policy_blocked", "command": command,
+                              "risk_level": "medium",
+                              "reasons": ["permission rule deny"],
+                              "error": "permission rule denied: %s" % rule})
+                return self._blocked_result(
+                    "permission rule denied: %s" % rule), "blocked"
+            decision = self.policy.evaluate(
+                command, self.terminal.current_dir,
+                rule_decision=rule_decision)
+            if not decision.allowed:
+                error = decision.error or ""
+                if "approval required" in error \
+                        and self.approval_callback is not None:
+                    verdict = self._ask_approval(
+                        call, command, decision.risk_level,
+                        decision.reasons)
+                    if verdict == "cancel":
+                        return self._blocked_result(
+                            "cancelled by user"), "cancel"
+                    if verdict is True:
+                        self.policy.approvals.approve(
+                            command, self.terminal.current_dir,
+                            decision.risk_level)
+                        decision = self.policy.evaluate(
+                            command, self.terminal.current_dir,
+                            rule_decision=rule_decision)
+                    else:
+                        self._record({"type": "approval_rejected",
+                                      "command": command,
+                                      "risk_level": decision.risk_level,
+                                      "reasons": decision.reasons})
+                        return self._blocked_result(
+                            "approval rejected: %s" % command), "rejected"
+                if not decision.allowed:
+                    if "approval required" in error \
+                            and self.approval_callback is None:
+                        self._ask_approval(call, command,
+                                           decision.risk_level,
+                                           decision.reasons)
+                    self._record({"type": "policy_blocked",
+                                  "command": command,
+                                  "risk_level": decision.risk_level,
+                                  "reasons": decision.reasons,
+                                  "error": decision.error})
+                    return self._blocked_result(
+                        decision.error or "policy blocked"), "blocked"
+            result = self._run_tool(tool, args)
+            if result["ok"]:
+                self.state.commands_run.append(redact_text(command))
+            return result, "ok" if result["ok"] else "error"
+        # write / kill
+        session_id = str(args.get("session_id") or "")
+        key = "process %s %s" % (action, session_id)
+        decision, rule = self._rule_decision("process", session_id)
+        if decision == "deny":
+            return self._blocked_result(
+                "permission rule denied: %s" % rule), "blocked"
+        if decision != "allow":
+            allowed, outcome = self._approve_exact(
+                call, key, "medium", ["process %s" % action],
+                force=(decision == "ask"))
+            if not allowed:
+                return self._blocked_result(
+                    "approval required for %s" % key), outcome
         result = self._run_tool(tool, args)
         return result, "ok" if result["ok"] else "error"
 
@@ -2127,7 +2410,7 @@ class AgentRuntime:
         # do not create checkpoints.
         if self.checkpoints is not None and not budget_reason and any(
                 call["name"] in ("edit", "write", "bash", "delegate",
-                                 "code") for call in calls):
+                                 "code", "process") for call in calls):
             self._snapshot_checkpoint(
                 "before iteration %d" % self.state.iterations)
         max_tool_calls = int(getattr(self.config, "max_tool_calls", 0) or 0)

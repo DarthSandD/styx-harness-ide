@@ -233,6 +233,8 @@ editor, xterm, panels, palette). Final audit counts are below.
 | Context inspector | 2 | done: styx context and /context, estimated tokens by category vs window |
 | Web fetch/search tools | 2 | done: web_fetch readable text with SSRF guard, web_search API provider plus keyless HTML fallback with honest failure, WebFetch(domain)/WebSearch(pattern) rules, exact approval by default, sandbox network-off fails closed |
 | Cost and usage reporting | 0 | done (unknown when provider hides cost) |
+| Browser use (navigate, snapshot refs, click, type, screenshot) | 7 | done: real Chromium over CDP, stdlib only; launch system Chrome/Chromium/Edge/Brave, attach via --browser-cdp-url, or desktop wrapper's bundled Electron as a dedicated browser window; per-origin exact approval, reads prompt-free, evaluate high-risk per script |
+| Long-running process control (dev servers, watchers) | 7 | done: process start/poll/write/list/kill, start classified and approved exactly like bash, sandbox/backend wrapping matches bash |
 | Budgets and stuck detection | 0 | done |
 
 ## Hermes CLI capabilities
@@ -300,9 +302,13 @@ on the remote says, and is not claimed here.
 ## Final parity audit (2026-12-12)
 
 Every row above was walked against the test suite and CLI
-exercises. Counts: 44 rows total, 40 done, 4 partial, 0 missing.
-Claude Code rows: 24 done, 2 partial. Hermes rows: 16 done,
-2 partial.
+exercises. Counts: 46 rows total, 42 done, 4 partial, 0 missing.
+Claude Code rows: 26 done, 2 partial. Hermes rows: 16 done,
+2 partial. (Stage 7 computer use added the browser and process
+rows on 2026-12-13, verified against a real Chromium: navigate,
+snapshot refs, click, type, screenshot, console, plus a full
+agent loop starting an HTTP server with the process tool and
+clicking through it in the browser with three exact approvals.)
 
 Partial rows and exact reasons:
 

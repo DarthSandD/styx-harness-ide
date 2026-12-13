@@ -39,6 +39,11 @@ UNTRUSTED_BLOCKED_KEYS = (
     # or cron authority.
     "profile", "styx_home", "terminal_backend", "docker_image",
     "ssh_target", "plugins_enabled", "gateway", "cron",
+    # Stage 7 computer use: an untrusted repo must not choose the
+    # browser binary, attach Styx to a running browser, or switch
+    # browser/process tools on.
+    "browser_enabled", "browser_executable", "browser_cdp_url",
+    "browser_headless", "process_enabled",
 )
 
 

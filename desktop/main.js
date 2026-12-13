@@ -35,7 +35,12 @@ function startServer() {
   const python = process.env.STYX_PYTHON ||
     (process.platform === "win32" ? "py" : "python3");
   const prefix = (!process.env.STYX_PYTHON && process.platform === "win32") ? ["-3"] : [];
-  const env = { ...process.env, PYTHONPATH: pythonPath, STYX_DESKTOP_TOKEN: TOKEN };
+  // The harness browser tool launches this same Electron binary as
+  // a dedicated browser window, so desktop installs get real
+  // browser use with no separate Chrome install. An operator-set
+  // STYX_BROWSER_EXECUTABLE or STYX_BROWSER_CDP_URL still wins.
+  const env = { ...process.env, PYTHONPATH: pythonPath, STYX_DESKTOP_TOKEN: TOKEN,
+    STYX_BROWSER_EXECUTABLE: process.env.STYX_BROWSER_EXECUTABLE || process.execPath };
   serverProc = spawn(python, prefix.concat([script, "--port", PORT, "--workspace", WORKSPACE, "--data-dir", DATA_DIR]), { env, stdio: "pipe" });
   serverProc.stdout.on("data", (d) => process.stdout.write("[styx-server] " + d));
   serverProc.stderr.on("data", (d) => process.stderr.write("[styx-server] " + d));

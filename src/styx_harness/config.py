@@ -154,6 +154,15 @@ class StyxConfig:
     docker_image: str = ""
     ssh_target: str = ""
     plugins_enabled: bool = True
+    # Stage 7 computer use. browser_executable and browser_cdp_url
+    # are operator configuration (which binary runs, which running
+    # browser to attach to), blocked from untrusted workspaces.
+    # The browser launches headless unless browser_headless is off.
+    browser_enabled: bool = True
+    browser_executable: str = ""
+    browser_cdp_url: str = ""
+    browser_headless: bool = True
+    process_enabled: bool = True
 
     @classmethod
     def from_env(cls) -> "StyxConfig":
@@ -247,6 +256,16 @@ class StyxConfig:
                 "STYX_SSH_TARGET", defaults.ssh_target),
             plugins_enabled=_env_bool(
                 "STYX_PLUGINS_ENABLED", defaults.plugins_enabled),
+            browser_enabled=_env_bool(
+                "STYX_BROWSER_ENABLED", defaults.browser_enabled),
+            browser_executable=os.environ.get(
+                "STYX_BROWSER_EXECUTABLE", defaults.browser_executable),
+            browser_cdp_url=os.environ.get(
+                "STYX_BROWSER_CDP_URL", defaults.browser_cdp_url),
+            browser_headless=_env_bool(
+                "STYX_BROWSER_HEADLESS", defaults.browser_headless),
+            process_enabled=_env_bool(
+                "STYX_PROCESS_ENABLED", defaults.process_enabled),
         )
 
     def effective_model(self) -> str:

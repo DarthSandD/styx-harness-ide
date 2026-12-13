@@ -24,7 +24,7 @@ Verify a tarball before any publish:
 npm pack
 mkdir /tmp/styx-clean && cd /tmp/styx-clean
 npm init -y
-npm install /path/to/styx-harness-0.1.0.tgz
+npm install /path/to/styx-harness-0.2.0.tgz
 ./node_modules/.bin/styx --help
 ./node_modules/.bin/styx demo --workspace ./ws --data-dir ./data
 printf '/status\n/exit\n' | ./node_modules/.bin/styx repl --provider mock --workspace ./ws --data-dir ./data
