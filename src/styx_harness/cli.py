@@ -743,7 +743,7 @@ def cmd_run(args) -> int:
     if output_format != "json" and (args.interactive or config.stream):
         runtime.stream_callback = on_delta
     result = runtime.run(
-        ask_callback=(lambda q: input("Styx asks: %s\nYour answer: " % q))
+        ask_callback=_ask_user_cli
         if args.interactive else None)
     # Schema-typed headless output: validate the final answer and
     # repair with bounded retries in the same session. Invalid
@@ -1117,6 +1117,20 @@ def cmd_config(args) -> int:
 
 
 
+def _ask_user_cli(question: str, options=None) -> str:
+    """Structured choice prompt: numbered options, free text allowed."""
+    options = [str(o) for o in (options or []) if str(o).strip()]
+    print("Styx asks: %s" % question)
+    for index, option in enumerate(options, 1):
+        print("  %d. %s" % (index, option))
+    answer = input("Your answer%s: "
+                   % (" (number or text)" if options else "")).strip()
+    if options and answer.isdigit() \
+            and 1 <= int(answer) <= len(options):
+        return options[int(answer) - 1]
+    return answer
+
+
 def cmd_browser(args) -> int:
     """Browser tool status for humans and wrappers.
 
@@ -1156,6 +1170,76 @@ def cmd_browser(args) -> int:
               "STYX_BROWSER_CDP_URL.", file=sys.stderr)
         return 1
     return 0
+
+def cmd_stack(args) -> int:
+    """Stage 8 stack surfaces for humans: goal, artifact, connector,
+    notify. Same stores the agent tools write."""
+    config = load_config(args)
+    from styx_harness.stack import (ArtifactStore, ConnectorRegistry,
+                                    GoalStore, read_notifications)
+
+    if args.command == "goal":
+        store = GoalStore(config.data_dir)
+        if args.action == "list":
+            for goal in store.load():
+                print("%s [%s] %s (%s)" % (goal["id"], goal["status"],
+                                           goal["title"], goal["kind"]))
+            return 0
+        if args.action == "add":
+            goal = store.create(args.title or args.id,
+                                    args.description or "")
+            print("%s %s" % (goal["id"], goal["title"]))
+            return 0
+        if args.action == "show":
+            goal = store.get(args.id)
+            if goal is None:
+                print("unknown goal: %s" % args.id, file=sys.stderr)
+                return 1
+            print(json.dumps(goal, indent=2, sort_keys=True))
+            return 0
+        status = {"done": "completed", "reopen": "active"}.get(
+            args.action, "")
+        try:
+            goal = store.update(args.id, args.text or "", status)
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        print("%s [%s] %s" % (goal["id"], goal["status"], goal["title"]))
+        return 0
+    if args.command == "artifact":
+        store = ArtifactStore(os.path.abspath(config.workspace))
+        if args.action == "list":
+            for meta in store.list():
+                print("%s [%s] %s -> %s" % (meta["slug"], meta["kind"],
+                                            meta["title"], meta["path"]))
+            return 0
+        meta = store.get(args.slug)
+        if meta is None:
+            print("unknown artifact: %s" % args.slug, file=sys.stderr)
+            return 1
+        print(json.dumps(meta, indent=2, sort_keys=True))
+        return 0
+    if args.command == "connector":
+        registry = ConnectorRegistry(config.styx_home or "")
+        found = registry.search(args.query or "")
+        if not found:
+            print("No connectors. Add manifests under %s"
+                  % registry.directory)
+            return 0
+        for entry in found:
+            print("%s: %s (operations: %s)"
+                  % (entry["name"], entry["description"],
+                     ", ".join(entry["operations"]) or "none"))
+        return 0
+    if args.command == "notify":
+        for entry in read_notifications(config.data_dir):
+            print("%s [%s] %s %s" % (entry.get("at", ""),
+                                     entry.get("urgency", "normal"),
+                                     entry.get("title", ""),
+                                     entry.get("body", "")))
+        return 0
+    return 2
+
 
 def cmd_trust(args) -> int:
     config = load_config(args)
@@ -2320,7 +2404,7 @@ def cmd_repl(args) -> int:
                     print("unknown command %s; /help lists commands" % command)
             continue
         result = runtime.run(
-            ask_callback=lambda q: input("Styx asks: %s\nYour answer: " % q),
+            ask_callback=_ask_user_cli,
             task=line, messages=messages)
         messages = result.get("messages")
         print(result["summary"])
@@ -2650,6 +2734,37 @@ def build_parser() -> argparse.ArgumentParser:
     _add_global_args(browser_p, suppress=True)
     browser_p.add_argument("action", choices=["status", "check"])
     browser_p.set_defaults(func=cmd_browser)
+
+    goal_p = sub.add_parser(
+        "goal", help="Durable goals and tracked commitments")
+    _add_global_args(goal_p, suppress=True)
+    goal_p.add_argument("action", choices=[
+        "list", "add", "show", "log", "done", "reopen"])
+    goal_p.add_argument("id", nargs="?", default="")
+    goal_p.add_argument("--title", default="")
+    goal_p.add_argument("--description", default="")
+    goal_p.add_argument("--text", default="")
+    goal_p.set_defaults(func=cmd_stack)
+
+    artifact_p = sub.add_parser(
+        "artifact", help="Durable HTML/Markdown deliverables")
+    _add_global_args(artifact_p, suppress=True)
+    artifact_p.add_argument("action", choices=["list", "show"])
+    artifact_p.add_argument("slug", nargs="?", default="")
+    artifact_p.set_defaults(func=cmd_stack)
+
+    connector_p = sub.add_parser(
+        "connector", help="Operator-defined API connectors")
+    _add_global_args(connector_p, suppress=True)
+    connector_p.add_argument("action", choices=["list", "search"])
+    connector_p.add_argument("query", nargs="?", default="")
+    connector_p.set_defaults(func=cmd_stack)
+
+    notify_p = sub.add_parser(
+        "notify", help="Queued notifications")
+    _add_global_args(notify_p, suppress=True)
+    notify_p.add_argument("action", choices=["list"])
+    notify_p.set_defaults(func=cmd_stack)
     return parser
 
 
@@ -2666,7 +2781,8 @@ def _dispatch(args) -> int:
                         "worktree", "background-worker", "inbox",
                         "search", "journey", "learn", "reflect",
                         "curator", "trajectory", "profile", "cron",
-                        "gateway", "recipe", "mcp", "plugins", "browser"):
+                        "gateway", "recipe", "mcp", "plugins", "browser", "goal",
+                        "artifact", "connector", "notify"):
         if not hasattr(args, "task"):
             args.task = ""
         if not hasattr(args, "mock_script"):

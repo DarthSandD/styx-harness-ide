@@ -26,7 +26,7 @@ styx --help
 From a release tarball:
 
 ```
-npm install -g ./styx-harness-0.2.0.tgz
+npm install -g ./styx-harness-0.3.0.tgz
 styx demo --workspace ./workspace --data-dir ./data
 ```
 
@@ -77,6 +77,11 @@ First run is local-only: the desktop defaults to the offline mock.
   Chrome/Chromium/Edge/Brave or attaches to a running browser with
   `--browser-cdp-url`. Check what is usable with
   `styx browser status`.
+- Wrapper stack: `todo` checklists, durable `goal` tracking,
+  `artifact` HTML/Markdown deliverables, a `notify` queue,
+  operator-defined API `connector`s, and structured `ask_user`
+  choices, on the same runtime as everything else. STACK.md maps
+  the full Muse-style wrapper surface to its Styx status.
 - Exact approvals. A bash approval covers the exact command in the
   exact directory. An edit approval shows the exact diff and binds
   the exact old and new content. `git push` is hard-blocked.

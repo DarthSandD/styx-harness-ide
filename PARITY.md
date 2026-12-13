@@ -310,6 +310,11 @@ snapshot refs, click, type, screenshot, console, plus a full
 agent loop starting an HTTP server with the process tool and
 clicking through it in the browser with three exact approvals.)
 
+Stage 8 (2026-12-13) added the wrapper stack (todo, goal,
+artifact, notify, connector, structured ask_user) mapped in
+STACK.md against the Muse surface; those rows live there, not in
+the Claude/Hermes counts above.
+
 Partial rows and exact reasons:
 
 - Interactive terminal session: the REPL is line-based with a

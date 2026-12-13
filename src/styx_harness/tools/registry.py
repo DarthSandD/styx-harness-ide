@@ -25,6 +25,7 @@ from styx_harness.tools.files import (
 from styx_harness.tools.browser import BrowserOptions, BrowserTool
 from styx_harness.tools.process_tool import ProcessTool
 from styx_harness.tools.web import WebFetchTool, WebOptions, WebSearchTool
+from styx_harness.stack import build_stack_tools
 
 
 class BashTool(Tool):
@@ -150,7 +151,8 @@ def build_native_registry(workspace, terminal, state=None,
                           max_output_chars: int = 20000,
                           web_options: WebOptions | None = None,
                           browser_options: BrowserOptions | None = None,
-                          process_enabled: bool = True) -> ToolRegistry:
+                          process_enabled: bool = True,
+                          stack_options: dict | None = None) -> ToolRegistry:
     """Build the native registry around one shared FileState.
 
     Web tools are always registered; whether they may reach the
@@ -182,4 +184,11 @@ def build_native_registry(workspace, terminal, state=None,
         registry.register(BrowserTool(browser_options))
     if terminal is not None and process_enabled:
         registry.register(ProcessTool(terminal, max_output_chars))
+    # Stage 8 wrapper stack: todo, goal, artifact, notify, connector.
+    if stack_options:
+        for tool in build_stack_tools(
+                getattr(workspace, "root", workspace), stack_options["data_dir"],
+                stack_options.get("styx_home", ""),
+                stack_options.get("session_id", "")):
+            registry.register(tool)
     return registry

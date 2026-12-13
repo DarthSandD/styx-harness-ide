@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.3.0
+
+Stage 8 wrapper stack: the Muse-style product surfaces on the
+same runtime, approvals, and event log.
+
+- `todo`: visible working checklist, persisted per session.
+- `goal`: durable goals and tracked commitments with an activity
+  log (`styx goal list|add|show|log|done|reopen`).
+- `artifact`: durable HTML spaces and Markdown documents under
+  `.styx/artifacts/`, exact-approved on create and delete,
+  verifiable in the browser tool (`styx artifact list|show`).
+- `notify`: notification queue for desktop and gateway surfaces
+  (`styx notify list`).
+- `connector`: operator-defined API connectors from manifests in
+  `~/.styx/connectors/`, searched by name, called with exact
+  approval, secrets from the environment only
+  (`styx connector list|search`).
+- `ask_user` is now advertised with structured options; the CLI
+  and REPL render numbered choices, free text still works.
+- Desktop gains `GET /api/stack` (goals, artifacts,
+  notifications, connectors).
+- STACK.md maps every Muse wrapper capability to its Styx
+  status, including honest non-replications (hosted phone calls,
+  wallet payments, editorial feed) and the next stack work:
+  credential vault, voice, inline widgets, OS computer use.
+
 ## 0.2.0
 
 Stage 7 computer use: the harness drives a real browser and

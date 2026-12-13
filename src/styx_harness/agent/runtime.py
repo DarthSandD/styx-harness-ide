@@ -94,8 +94,9 @@ FILE_TOOLS = {"read", "edit", "write", "glob", "grep"}
 WEB_TOOLS = {"web_fetch", "web_search"}
 DELEGATION_TOOLS = {"delegate", "code"}
 COMPUTER_TOOLS = {"browser", "process"}
+STACK_TOOLS = {"todo", "goal", "artifact", "notify", "connector"}
 KNOWN_TOOLS = FILE_TOOLS | {"bash"} | WEB_TOOLS | DELEGATION_TOOLS \
-    | COMPUTER_TOOLS
+    | COMPUTER_TOOLS | STACK_TOOLS
 CONTEXT_TOOL_NAMES = {"skill", "tool_search", "mcp_call",
                       "memory_propose", "skill_propose",
                       "session_search"}
@@ -169,7 +170,12 @@ class AgentRuntime:
             workspace, terminal, max_output_chars=config.max_output_chars,
             web_options=self.web_options,
             browser_options=browser_options,
-            process_enabled=bool(getattr(config, "process_enabled", True)))
+            process_enabled=bool(getattr(config, "process_enabled", True)),
+            stack_options={
+                "data_dir": config.data_dir,
+                "styx_home": str(getattr(config, "styx_home", "") or ""),
+                "session_id": str(session.get("id") or ""),
+            })
         # Kept for callers that inspected the old attribute.
         self.file_tools = {name: self.registry.get(name) for name in sorted(FILE_TOOLS)}
         self.event_log_path = os.path.join(config.data_dir, "events.sqlite3")
@@ -390,6 +396,8 @@ class AgentRuntime:
             names.append("code")
         if self.plugins is not None and self.plugins.tool_index():
             names.append("plugin_tool")
+        if self.depth == 0:
+            names.append("ask_user")
         if self.allowed_tools is not None:
             allowed = set(self.allowed_tools)
             names = [name for name in names if name in allowed]
@@ -408,6 +416,28 @@ class AgentRuntime:
             schemas = schemas + [
                 schema for schema in CONTEXT_TOOL_SCHEMAS
                 if schema["function"]["name"] in available]
+        if "ask_user" in available:
+            schemas.append({
+                "type": "function",
+                "function": {
+                    "name": "ask_user",
+                    "description": (
+                        "Ask the user one question, optionally with "
+                        "tappable choices. Use for a real decision "
+                        "only the user can make, not for details you "
+                        "can resolve yourself."),
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "question": {"type": "string"},
+                            "options": {"type": "array", "items": {
+                                "type": "string"}},
+                        },
+                        "required": ["question"],
+                        "additionalProperties": False,
+                    },
+                },
+            })
         if "delegate" in available:
             from styx_harness.delegation import DELEGATE_SCHEMA
 
@@ -711,6 +741,14 @@ class AgentRuntime:
                               or args.get("selector") or args.get("text")
                               or args.get("key") or "")
                     detail["diff"] = "browser %s %s" % (action, target)
+            elif name in STACK_TOOLS:
+                action = str(args.get("action", ""))
+                label = (args.get("title") or args.get("slug")
+                         or args.get("name") or args.get("id") or "")
+                detail["diff"] = "%s %s %s" % (name, action, label)
+                if name == "connector" and action == "call":
+                    detail["diff"] += " " + str(
+                        args.get("operation", ""))
             elif name == "process":
                 detail["diff"] = "$ %s" % str(
                     args.get("command")
@@ -994,11 +1032,23 @@ class AgentRuntime:
                     "stopped: provider asked a question and no ask callback was given: %s"
                     % question, "stopped", "session_stopped")
                 return self._blocked_result("no ask callback available"), "blocked"
+            options = [str(o) for o in (args.get("options") or [])
+                       if str(o).strip()][:8] \
+                if isinstance(args, dict) else []
             try:
-                answer = ask_callback(question)
+                try:
+                    params = inspect.signature(ask_callback).parameters
+                    wants_options = len(params) >= 2 or any(
+                        p.kind == inspect.Parameter.VAR_POSITIONAL
+                        for p in params.values())
+                except (TypeError, ValueError):
+                    wants_options = False
+                answer = ask_callback(question, options) \
+                    if wants_options else ask_callback(question)
             except Exception as exc:
                 return self._blocked_result("ask callback failed: %s" % exc), "error"
             self._record({"type": "ask_user", "question": question,
+                          "options": options,
                           "answer": redact_text(str(answer))})
             return {"ok": True, "data": {"answer": redact_text(str(answer))},
                     "error": "", "metadata": {}}, "ok"
@@ -1041,6 +1091,8 @@ class AgentRuntime:
             return self._execute_browser(call, tool, args)
         if name == "process":
             return self._execute_process(call, tool, args)
+        if name in STACK_TOOLS:
+            return self._execute_stack(call, tool, name, args)
         if name in ("edit", "write"):
             mode = self._permission_mode()
             if mode in ("observe", "plan"):
@@ -1161,6 +1213,85 @@ class AgentRuntime:
         result = self._run_tool(tool, args)
         return result, "ok" if result["ok"] else "error"
 
+
+    def _execute_stack(self, call: dict, tool, name: str,
+                       args: dict) -> tuple[dict, str]:
+        """Stage 8 wrapper stack through rules, mode, exact approval.
+
+        Reads and local bookkeeping (todo, goal log, notify) run
+        without a prompt, like Muse's tracking surface. Writing an
+        artifact, deleting one, and calling a connector are exact
+        approvals bound to content/params hashes. Plan mode keeps
+        the todo list and reads only; observe keeps reads and todo.
+        """
+        import hashlib as _hashlib
+
+        from styx_harness.stack import STACK_READ_ACTIONS
+
+        action = str(args.get("action") or ("send" if name == "notify"
+                                            else ""))
+        subject = str(args.get("title") or args.get("slug")
+                      or args.get("name") or args.get("id") or action)
+        decision, rule = self._rule_decision(name, subject)
+        if decision == "deny":
+            self._record({"type": "policy_blocked", "command": subject,
+                          "risk_level": "low",
+                          "reasons": ["permission rule deny"],
+                          "error": "permission rule denied: %s" % rule})
+            return self._blocked_result(
+                "permission rule denied: %s" % rule), "blocked"
+        mode = self._permission_mode()
+        is_read = (name, action) in STACK_READ_ACTIONS
+        if mode in ("plan", "observe") and not is_read \
+                and name != "todo":
+            error = ("%s mode: %s %s is blocked" % (mode, name, action))
+            self._record({"type": "policy_blocked", "command": subject,
+                          "risk_level": "low", "reasons": [error],
+                          "error": error})
+            return self._blocked_result(error), "blocked"
+        key = ""
+        risk = "low"
+        reasons = []
+        if name == "artifact" and action == "create":
+            digest = _hashlib.sha256(
+                str(args.get("content") or "").encode()).hexdigest()[:12]
+            key = "artifact create %s %s" % (subject, digest)
+            risk, reasons = "medium", ["artifact create: %s" % subject]
+        elif name == "artifact" and action == "delete":
+            key = "artifact delete %s" % subject
+            risk, reasons = "high", ["artifact delete: %s" % subject]
+        elif name == "connector" and action == "call":
+            digest = _hashlib.sha256(json.dumps(
+                args.get("params") or {}, sort_keys=True,
+                default=str).encode()).hexdigest()[:12]
+            key = "connector %s %s %s" % (
+                args.get("name"), args.get("operation"), digest)
+            risk = "medium"
+            reasons = ["connector call: %s %s"
+                       % (args.get("name"), args.get("operation"))]
+        elif decision == "ask" and not is_read:
+            key = "%s %s %s" % (name, action, subject)
+            reasons = ["permission rule ask"]
+        if key:
+            allowed, outcome = self._approve_exact(
+                call, key, risk, reasons, force=True)
+            if not allowed:
+                if outcome == "cancel":
+                    return self._blocked_result("cancelled by user"), "cancel"
+                if outcome == "rejected":
+                    self._record({"type": "approval_rejected",
+                                  "command": key, "risk_level": risk,
+                                  "reasons": reasons})
+                    return self._blocked_result(
+                        "approval rejected for %s" % key), "rejected"
+                self._record({"type": "policy_blocked", "command": key,
+                              "risk_level": risk, "reasons": reasons,
+                              "error": "approval required for %s" % key})
+                return self._blocked_result(
+                    "approval required for %s; no approval callback"
+                    % key), "blocked"
+        result = self._run_tool(tool, args)
+        return result, "ok" if result["ok"] else "error"
 
     def _execute_browser(self, call: dict, tool, args: dict) -> tuple[dict, str]:
         """Browser use through rules, mode, sandbox, exact approval.

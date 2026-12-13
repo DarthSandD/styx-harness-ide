@@ -28,6 +28,7 @@ Endpoints, all JSON unless noted:
        /api/memory/bounded, /api/audit, /api/settings,
        /api/checkpoints, /api/inbox, /api/journey, /api/context,
        /api/skills, /api/profiles, /api/cron, /api/gateway,
+       /api/stack,
        /api/terminal/<id>
   POST /api/workspace/open, /api/workspace/create, /api/file,
        /api/file/delete, /api/file/rename, /api/file/revert,
@@ -500,6 +501,21 @@ class Handler(BaseHTTPRequestHandler):
                     "whatsapp": WhatsAppAdapter().status(),
                     "principals": [item.to_dict()
                                    for item in store.principals()]})
+            if path == "/api/stack":
+                from styx_harness.stack import (
+                    ArtifactStore, ConnectorRegistry, GoalStore,
+                    read_notifications)
+
+                return _send(self, {
+                    "goals": GoalStore(_data_dir(state)).load(),
+                    "artifacts": ArtifactStore(
+                        state.workspace.root).list(),
+                    "notifications": read_notifications(
+                        _data_dir(state)),
+                    "connectors": ConnectorRegistry(
+                        getattr(state.config, "styx_home", "") or ""
+                    ).search(""),
+                })
             if path == "/api/workspace":
                 return _send(self, {"root": state.workspace.root, "files": state.list_tree()})
             if path == "/api/changes":

@@ -40,7 +40,7 @@ READ_ONLY_TOOLS = ["read", "glob", "grep"]
 # servers configured (child view, schemas deferred again, exact
 # approval routed to the parent human); the runtime drops them
 # when the parent has no MCP servers.
-NEVER_INHERITED = {"ask_user"}
+NEVER_INHERITED = {"ask_user", "goal", "notify"}
 # Mutating tools removed when the effective child mode is read-only.
 READ_ONLY_MODE_REMOVED = {"edit", "write", "memory_propose",
                           "skill_propose", "code", "mcp_call"}

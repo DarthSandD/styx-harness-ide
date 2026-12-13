@@ -154,6 +154,27 @@ Localhost and private hosts need `--web-allow-private` (local
 development opt-in); file URLs and screenshots stay inside the
 workspace. `--no-browser` and `--no-process` disable the tools.
 
+## Wrapper stack: todo, goal, artifact, notify, connector
+
+The same runtime carries the product surfaces around the agent.
+`todo` is the visible checklist for the task in hand. `goal`
+tracks durable goals and commitments across sessions, with an
+activity log (`styx goal list|add|show|log|done|reopen`).
+`artifact` writes durable HTML spaces and Markdown documents to
+`.styx/artifacts/` in the workspace; creating or deleting one
+needs exact approval, and an HTML artifact opens in the browser
+tool for verification (`styx artifact list|show`). `notify`
+queues a notification for the desktop and gateway surfaces
+(`styx notify list`). `connector` searches and calls
+operator-defined API connectors from JSON manifests in
+`~/.styx/connectors/` (name, description, base_url, optional
+auth_env naming the environment variable that holds the bearer
+token, and operations with method and path); calls need exact
+approval and secrets never appear in results. `ask_user` can
+offer structured options, rendered as numbered choices in the
+CLI and REPL. STACK.md maps the full wrapper surface and its
+honest limits.
+
 ## Profiles
 
 A profile is an isolated home: settings, skills, memory, cron,
