@@ -1,11 +1,15 @@
 # Styx parity audit: latest competitor baseline
 
 Date: 15 December 2026 (Asia/Jakarta)
-Styx: v0.3.0, main `e7ca5cb` (measured in this repo: `package.json`
-version 0.3.0, git log head `e7ca5cb`)
+Styx: v0.5.0 (Stage 10, this run; audit rows below were tagged
+against v0.3.0 and re-tagged only where a later addendum says so)
 Claude Code baseline: 2.1.346, released 11 December 2026 [C1]
-Hermes Agent baseline: v1.0.3, released 12 December 2026, plus
-canary `canary.20261213T065224Z-v1.0.3`, 13 December 2026 [H1]
+(re-checked 15 Dec 2026 via the GitHub releases API: still the
+latest stable)
+Hermes Agent baseline: v1.0.4, released 14 December 2026, plus
+canary `canary.20261214T150348Z-v1.0.4`, 14 December 2026 [H1]
+(moved from v1.0.3; re-checked 15 Dec 2026 via the GitHub
+releases API)
 
 ## Method
 
@@ -28,19 +32,18 @@ replicate (open equivalent named where one exists). Rows are tagged
 `[C]` Claude Code, `[H]` Hermes, `[C+H]` both. Scorecard counts are
 tallied from the tagged rows below, per competitor.
 
-Measured discrepancy worth knowing: the live Hermes releases page on
-14 Dec 2026 already listed v1.0.4 (13 Dec 2026, ~146 PRs since v1.0.3)
-above the requested v1.0.3 baseline [H1]. This audit stays on the
-requested baseline; nothing in the v1.0.4 notes changes a row status,
-but the baseline is already one patch behind. Claude Code was audited
-at the pinned 2.1.346 only; later releases were not checked.
+Baseline note: the original audit was pinned to Hermes v1.0.3
+while v1.0.4 (~146 PRs since v1.0.3) had already shipped. The
+15 Dec 2026 run moved the baseline to v1.0.4; nothing in the
+v1.0.4 notes changes a row status. Claude Code remains at
+2.1.346, confirmed latest stable on 15 Dec 2026.
 
 ## Scorecard (counts from the tables below)
 
 | Competitor | Rows | Done | Partial | Missing | Hosted-only |
 |---|---|---|---|---|---|
 | Claude Code 2.1.346 | 59 | 7 | 31 | 18 | 3 |
-| Hermes v1.0.3 + canary 13 Dec | 57 | 10 | 30 | 15 | 2 |
+| Hermes v1.0.4 + canary 14 Dec | 57 | 10 | 30 | 15 | 2 |
 
 Reading: Styx's core loop, approvals, context engine, delegation, and
 learning plane are at or near parity. The gap mass is concentrated in
@@ -116,7 +119,7 @@ counted as gaps anyway so the score stays honest.
 | [C+H] IDE extensions | C: VS Code and JetBrains extensions, inline diffs, selection context [C3]. H: ACP integration for VS Code/Zed/JetBrains [H2] | missing: desktop IDE only; editor extensions explicitly not planned | `PARITY.md` deliberate non-parity |
 | [C+H] Web/cloud sessions that run while laptop is off | C: claude.ai/code cloud sessions, self-hosted runners [C1][C3]. H: Hermes Cloud, Docker image [H1] | hosted-only: no hosted runner; open equivalent is self-hosting the CLI/gateway on a VPS over SSH backend | `STACK.md` hosted rows; `src/styx_harness/terminal_backends.py` |
 | [C] Mobile app and Remote Control of local sessions | C: iOS/Android app, Remote Control, Channels from Telegram/Discord [C3] | missing: Telegram gateway can drive sessions, but no mobile app or remote-control pairing for a running local session | `src/styx_harness/gateway.py` |
-| [C+H] Messaging gateway breadth | C: Channels push events from Telegram/Discord/iMessage (research preview) [C3][C4]. H: Telegram, Discord, Slack, WhatsApp, Signal, Email and more from one gateway [H2] | partial: Telegram done with allowlist pairing and in-chat exact approvals; WhatsApp seam only; no Discord/Slack/Signal/Email adapters | `src/styx_harness/gateway.py`; `PARITY.md` partial row |
+| [C+H] Messaging gateway breadth | C: Channels push events from Telegram/Discord/iMessage (research preview) [C3][C4]. H: Telegram, Discord, Slack, WhatsApp, Signal, Email and more from one gateway [H2] | partial: Telegram and Discord done with allowlist pairing and in-chat exact approvals (Discord receives by REST polling of configured channels, Stage 10); WhatsApp seam only; no Slack/Signal/Email adapters | `src/styx_harness/gateway.py`; `PARITY.md` partial row |
 | [H] Isolated profiles | H: isolated profile homes, per-profile skills/memory/cron [H2] | done: isolated homes, clone excludes sessions/trust/allowlists/credentials | `src/styx_harness/profiles.py`; `tests/unit/test_stage5_persistence.py` |
 | [H] OpenAI-compatible API server | H: API server plus REST cron management (README/docs) [H2] | missing: desktop session service is loopback-only with per-launch token, not a public API server | `src/styx_harness/desktop/server.py` |
 | [C+H] Artifacts / shareable output pages | C: publish session output to private interactive URL [C2][C4]. H: desktop and gateway delivery of results [H1][H2] | partial: local HTML/Markdown artifacts in `.styx/artifacts`, browser-verifiable; no hosted share link | `src/styx_harness/stack.py`; `STACK.md` file hosting partial |
@@ -199,12 +202,14 @@ from Darren first.
    [C4][H2]. Styx's line REPL is the daily-driver surface and the most
    visible parity break. Feasibility: medium; a TUI in stdlib Python
    (curses) is doable but is the largest single UI build on this list.
-3. **Gateway breadth: Telegram only, WhatsApp seam.** Hermes lives on
-   Telegram/Discord/Slack/WhatsApp/Signal/Email from one process [H2];
-   Claude Channels push Telegram/Discord events into sessions [C3].
-   Styx users on Discord/Slack/WhatsApp get nothing. Feasibility:
-   medium per adapter (Discord/Slack are HTTP-friendly; WhatsApp needs
-   Meta business credentials or a protocol stack, per `PARITY.md`).
+3. **Gateway breadth: Telegram + Discord, WhatsApp seam.** Hermes
+   lives on Telegram/Discord/Slack/WhatsApp/Signal/Email from one
+   process [H2]; Claude Channels push Telegram/Discord events into
+   sessions [C3]. Discord landed in Stage 10 (REST polling, not a
+   gateway websocket); Styx users on Slack/WhatsApp/Signal/Email
+   still get nothing. Feasibility: medium per adapter (Slack is
+   HTTP-friendly; WhatsApp needs Meta business credentials or a
+   protocol stack, per `PARITY.md`).
 4. **No voice at all.** Hermes v1.0.3 ships built-in STT, live voice
    engines, and voice-answered approvals [H1]; Claude has dictation
    [C1]. Styx has no STT/TTS. Feasibility: medium; pluggable provider
@@ -315,3 +320,25 @@ mode. Styx is competitive on core tasks and token overhead
 but slower than Claude Code on dev-server and delegation
 cells, and its streaming mode stalls on this route. Same level
 is not yet proven; the ranked gaps above are the path.
+
+## Addendum 2026-12-15: Stage 10 Discord gateway
+
+Landed in the 15 Dec 2026 parity run (0.5.0): Discord gateway
+adapter (ranked gap 3, first half). `styx gateway discord
+run|status|pair`, token from `STYX_DISCORD_TOKEN`, polled
+channels from `STYX_DISCORD_CHANNELS`, same allowlist pairing
+and hash-bound in-chat exact approvals as Telegram, cron
+delivery to `discord:<channel_id>`. Honest limits: receiving
+polls the REST API instead of holding a gateway websocket, so
+latency is bounded by the poll interval and the bot needs
+Discord's Message Content intent; first poll per channel seeds
+the cursor and never replays history. Verified against a stub
+Discord REST server (7 new tests); no live Discord bot token
+was available on the VM, so no live-channel claim is made.
+Gateway row stays partial (Slack/Signal/Email missing, WhatsApp
+seam only); scorecard counts unchanged.
+
+Version watch this run: Claude Code 2.1.346 still latest stable
+(GitHub releases API, 15 Dec 2026); Hermes moved to v1.0.4
+(14 Dec 2026) plus canary.20261214T150348Z-v1.0.4, baseline
+updated above.

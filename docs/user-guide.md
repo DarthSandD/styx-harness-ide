@@ -63,7 +63,7 @@ table is checked against that help.
 | `styx trajectory export <session\|all> --out file` | Deterministic redacted JSONL export. |
 | `styx profile list\|create\|show\|use\|clone\|delete` | Isolated profiles. |
 | `styx cron add\|list\|show\|remove\|enable\|disable\|run-now\|tick\|daemon\|history` | Durable cron jobs. |
-| `styx gateway telegram run\|status\|pair`, `styx gateway whatsapp status` | Messaging gateway. |
+| `styx gateway telegram\|discord run\|status\|pair`, `styx gateway whatsapp status` | Messaging gateway. |
 | `styx recipe list\|show\|validate\|run` | Recipes and the deterministic DAG runner. |
 | `styx mcp list\|health\|tools` | MCP servers, health, deferred tools. |
 | `styx plugins list\|show` | Checksum-pinned code plugins and refusals. |
@@ -243,9 +243,16 @@ Delivery goes to a file, the log, or the gateway.
 ## Gateway
 
 The Telegram gateway uses `STYX_TELEGRAM_TOKEN` from the
-environment only. Users pair through an allowlist code, chats route
+environment only. The Discord gateway uses `STYX_DISCORD_TOKEN`
+plus `STYX_DISCORD_CHANNELS` (comma-separated channel ids to
+poll; the bot needs Discord's Message Content intent, and
+receive latency is bounded by the poll interval because Styx
+polls the REST API instead of holding a gateway websocket).
+Users pair through an allowlist code, chats route
 to profiles, per-channel tool restrictions apply, and in-chat
 exact approvals are bound to a hash with a timeout that denies.
+The first Discord poll per channel seeds the cursor and never
+replays channel history as new tasks.
 WhatsApp is an honest seam: webhook payload validation exists,
 sending and receiving are not implemented, and Styx does not fake
 them.

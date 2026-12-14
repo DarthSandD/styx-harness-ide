@@ -11,7 +11,11 @@ STYX_TELEGRAM_TOKEN environment variable only. It is never read
 from a config file, never written to state or logs, and every
 string that leaves this module is redacted. STYX_TELEGRAM_API_BASE
 can point at a local stub server for tests; the default is
-https://api.telegram.org.
+https://api.telegram.org. Discord is implemented over its REST
+API (STYX_DISCORD_TOKEN, STYX_DISCORD_CHANNELS): configured
+channels are polled instead of holding a gateway websocket, so
+receive latency is bounded by the poll interval, and the bot
+needs Discord's Message Content intent for message text.
 
 WhatsApp has no clean standard-library path: the official API
 needs Meta business platform credentials and a public webhook
@@ -50,6 +54,7 @@ from datetime import datetime, timezone
 from styx_harness.logging.audit import redact_text
 
 DEFAULT_TELEGRAM_API_BASE = "https://api.telegram.org"
+DEFAULT_DISCORD_API_BASE = "https://discord.com/api/v10"
 APPROVAL_TIMEOUT_SECONDS = 300.0
 PAIRING_CODE_TTL_SECONDS = 600.0
 
@@ -605,6 +610,215 @@ class TelegramAdapter:
         while max_rounds is None or rounds < max_rounds:
             self.poll_once(core, poll_timeout=poll_timeout)
             rounds += 1
+        return rounds
+
+
+# -- Discord adapter ------------------------------------------------------------
+
+
+class DiscordError(RuntimeError):
+    def __init__(self, message: str, retry_after: float = 0.0):
+        super().__init__(message)
+        self.retry_after = float(retry_after or 0.0)
+
+
+class DiscordAdapter:
+    """Discord bot over the REST API with stdlib urllib.
+
+    Receiving polls the configured channels
+    (``STYX_DISCORD_CHANNELS``, comma-separated channel ids) with
+    ``GET /channels/{id}/messages?after=<snowflake>`` instead of
+    holding a gateway websocket: no third-party websocket stack in
+    the stdlib core, and polling keeps the same approval-reply
+    threading model as Telegram. The trade-off is latency bounded
+    by the poll interval, stated plainly rather than hidden. The
+    bot needs the Message Content privileged intent enabled in the
+    Discord developer portal, or message text arrives empty and is
+    skipped. The token comes from ``STYX_DISCORD_TOKEN`` only,
+    is sent as an ``Authorization: Bot`` header, and never appears
+    in URLs, state, or errors. ``STYX_DISCORD_API_BASE`` can point
+    at a local stub server for tests.
+
+    First poll per channel seeds the cursor at the newest message
+    and processes nothing, so starting the gateway never replays
+    channel history (old approval replies included) as new tasks.
+    """
+
+    def __init__(self, token: str = "", api_base: str = "",
+                 channels=None, timeout: float = 35.0,
+                 cursors: dict | None = None, sleep_fn=None):
+        self.token = token or os.environ.get(
+            "STYX_DISCORD_TOKEN", "")
+        self.api_base = (api_base or os.environ.get(
+            "STYX_DISCORD_API_BASE", "")
+            or DEFAULT_DISCORD_API_BASE).rstrip("/")
+        if channels is None:
+            channels = os.environ.get(
+                "STYX_DISCORD_CHANNELS", "").split(",")
+        self.channels = [str(c).strip() for c in channels
+                         if str(c).strip()]
+        self.timeout = float(timeout)
+        self.cursors: dict[str, str] = dict(cursors or {})
+        self._sleep = sleep_fn or time.sleep
+
+    @property
+    def configured(self) -> bool:
+        return bool(self.token and self.channels)
+
+    def status(self) -> dict:
+        return {
+            "channel": "discord",
+            "configured": self.configured,
+            "token_source": "STYX_DISCORD_TOKEN environment"
+                            if self.token else "not set",
+            "channels": list(self.channels),
+            "api_base": self.api_base,
+            "receive": "REST polling of configured channels; "
+                       "needs the Message Content intent",
+        }
+
+    def _call(self, method: str, path: str,
+              payload: dict | None = None):
+        if not self.token:
+            raise DiscordError(
+                "STYX_DISCORD_TOKEN is not set; the Discord "
+                "gateway cannot run. The token comes from the "
+                "environment only, never a config file.")
+        request = urllib.request.Request(
+            self.api_base + path,
+            data=(json.dumps(payload).encode("utf-8")
+                  if payload is not None else None),
+            headers={"Content-Type": "application/json",
+                     "Authorization": "Bot " + self.token,
+                     "User-Agent": "StyxHarness (gateway)"},
+            method=method)
+        try:
+            with urllib.request.urlopen(
+                    request, timeout=self.timeout) as response:
+                body = response.read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as exc:
+            retry_after = 0.0
+            detail = ""
+            try:
+                data = json.loads(
+                    exc.read().decode("utf-8", "replace"))
+                retry_after = float(data.get("retry_after") or 0)
+                detail = str(data.get("message", "") or "")
+            except Exception:
+                pass
+            raise DiscordError(
+                "Discord %s %s failed with HTTP %d%s"
+                % (method, path.split("?")[0], exc.code,
+                   (": " + redact_text(detail)) if detail else ""),
+                retry_after=retry_after)
+        except (urllib.error.URLError, OSError) as exc:
+            raise DiscordError(
+                "Discord %s %s failed: %s"
+                % (method, path.split("?")[0], redact_text(str(
+                    exc.reason if hasattr(exc, "reason") else exc))))
+        if not body.strip():
+            return {}
+        try:
+            return json.loads(body)
+        except ValueError:
+            raise DiscordError(
+                "Discord %s %s returned invalid JSON"
+                % (method, path.split("?")[0]))
+
+    def send_message(self, chat_id: str, text: str) -> dict:
+        # Discord caps messages at 2000 chars; split honestly.
+        chunks = [text[i:i + 1900]
+                  for i in range(0, max(len(text), 1), 1900)]
+        result = {}
+        for chunk in chunks:
+            result = self._call(
+                "POST", "/channels/%s/messages" % chat_id,
+                {"content": redact_text(chunk)})
+        return result if isinstance(result, dict) else {}
+
+    def poll_once(self, core: GatewayCore,
+                  wait: bool = False) -> list[dict]:
+        """One polling round over every configured channel.
+
+        Messages run on threads for the same reason as Telegram:
+        an approval reply arrives in a later round while the task
+        thread waits, so the poll loop must not join task threads.
+        """
+        if not self.channels:
+            raise DiscordError(
+                "STYX_DISCORD_CHANNELS is not set; name at least "
+                "one channel id for the Discord gateway to poll.")
+        results = []
+        threads = []
+        for channel_id in self.channels:
+            cursor = self.cursors.get(channel_id, "")
+            query = "?limit=50" + (
+                "&after=" + cursor if cursor else "")
+            messages = self._call(
+                "GET", "/channels/%s/messages%s"
+                % (channel_id, query))
+            if not isinstance(messages, list):
+                messages = []
+            # Discord returns newest first; handle oldest first.
+            messages = sorted(
+                (m for m in messages if isinstance(m, dict)),
+                key=lambda m: int(m.get("id", 0) or 0))
+            if messages:
+                self.cursors[channel_id] = str(
+                    messages[-1].get("id", "") or cursor)
+            if not cursor:
+                # Seed round: never replay history as new tasks.
+                continue
+            for message in messages:
+                author = message.get("author") or {}
+                if author.get("bot"):
+                    continue
+                text = str(message.get("content", "") or "")
+                if not text:
+                    continue
+                inbound = InboundMessage(
+                    channel="discord",
+                    platform_user_id=str(author.get("id", "")),
+                    chat_id=str(message.get("channel_id", "")
+                                or channel_id),
+                    text=text,
+                    platform_username=str(
+                        author.get("username", "") or ""),
+                    message_id=str(message.get("id", "")))
+                thread = threading.Thread(
+                    target=lambda m=inbound: results.append(
+                        core.handle_message(m)),
+                    daemon=True)
+                thread.start()
+                threads.append(thread)
+        if wait:
+            for thread in threads:
+                thread.join()
+        return results
+
+    def run(self, core: GatewayCore, max_rounds: int | None = None,
+            poll_interval: float = 2.0) -> int:
+        if not self.token:
+            raise DiscordError(
+                "STYX_DISCORD_TOKEN is not set; refusing to start "
+                "the Discord gateway")
+        if not self.channels:
+            raise DiscordError(
+                "STYX_DISCORD_CHANNELS is not set; refusing to "
+                "start the Discord gateway with no channels")
+        rounds = 0
+        while max_rounds is None or rounds < max_rounds:
+            try:
+                self.poll_once(core)
+            except DiscordError as exc:
+                if exc.retry_after <= 0:
+                    raise
+                # Rate limited: wait the server-stated delay
+                # (capped) and keep polling.
+                self._sleep(min(exc.retry_after, 60.0))
+            rounds += 1
+            if max_rounds is None or rounds < max_rounds:
+                self._sleep(float(poll_interval))
         return rounds
 
 

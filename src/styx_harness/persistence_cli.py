@@ -260,21 +260,31 @@ def _gateway_deliver_fn(args):
     def deliver(job: dict, text: str) -> str:
         target = str(job.get("delivery_target", "") or "")
         channel, _, chat_id = target.partition(":")
-        if channel != "telegram" or not chat_id:
+        if channel not in ("telegram", "discord") or not chat_id:
             raise ValueError(
-                "gateway delivery target must be telegram:<chat_id>"
+                "gateway delivery target must be "
+                "telegram:<chat_id> or discord:<channel_id>"
                 " (got %r); WhatsApp delivery is not implemented"
                 % target)
-        from styx_harness.gateway import TelegramAdapter
+        from styx_harness.gateway import (
+            DiscordAdapter, TelegramAdapter)
 
-        adapter = TelegramAdapter(
-            api_base=getattr(args, "api_base", "") or "")
-        if not adapter.configured:
-            raise ValueError(
-                "STYX_TELEGRAM_TOKEN is not set; gateway delivery "
-                "cannot send")
+        if channel == "discord":
+            adapter = DiscordAdapter(
+                api_base=getattr(args, "api_base", "") or "")
+            if not adapter.token:
+                raise ValueError(
+                    "STYX_DISCORD_TOKEN is not set; gateway "
+                    "delivery cannot send")
+        else:
+            adapter = TelegramAdapter(
+                api_base=getattr(args, "api_base", "") or "")
+            if not adapter.configured:
+                raise ValueError(
+                    "STYX_TELEGRAM_TOKEN is not set; gateway "
+                    "delivery cannot send")
         adapter.send_message(chat_id, text)
-        return "delivered to telegram chat %s" % chat_id
+        return "delivered to %s chat %s" % (channel, chat_id)
 
     return deliver
 
@@ -525,19 +535,23 @@ def cmd_gateway(args) -> int:
     action = args.action
     config = cli.load_config(args)
     from styx_harness.gateway import (
-        GatewayCore, GatewayStore, TelegramAdapter, TelegramError,
-        WhatsAppAdapter)
+        DiscordAdapter, DiscordError, GatewayCore, GatewayStore,
+        TelegramAdapter, TelegramError, WhatsAppAdapter)
 
     store = GatewayStore(os.path.join(config.styx_home, "gateway"))
     if channel == "whatsapp":
         print(json.dumps(WhatsAppAdapter().status(), indent=2))
         return 0
-    if channel != "telegram":
+    if channel not in ("telegram", "discord"):
         print("Styx: unknown gateway channel %r" % channel,
               file=sys.stderr)
         return 2
-    adapter = TelegramAdapter(
+    adapter = (DiscordAdapter(
         api_base=getattr(args, "api_base", "") or "")
+        if channel == "discord" else TelegramAdapter(
+            api_base=getattr(args, "api_base", "") or ""))
+    token_env = ("STYX_DISCORD_TOKEN" if channel == "discord"
+                 else "STYX_TELEGRAM_TOKEN")
     if action == "status":
         status = adapter.status()
         status["profile"] = config.profile
@@ -547,27 +561,30 @@ def cmd_gateway(args) -> int:
              "permission_mode": p.permission_mode,
              "allowed_tools": p.allowed_tools}
             for p in store.principals()
-            if p.channel == "telegram"]
+            if p.channel == channel]
         status["whatsapp"] = WhatsAppAdapter().status()
         print(json.dumps(status, indent=2, sort_keys=True))
         return 0
     if action == "pair":
         record = store.create_pairing_code(
-            "telegram", config.profile,
+            channel, config.profile,
             permission_mode=getattr(
                 args, "pair_permission_mode", "ask") or "ask",
             allowed_tools=list(getattr(args, "tool", []) or []))
         print("Pairing code: %s" % record["code"])
         print("Send this to the bot within 10 minutes as:")
         print("  pair %s" % record["code"])
-        print("It allowlists that Telegram user for profile %s "
-              "only, once." % config.profile)
+        print("It allowlists that %s user for profile %s "
+              "only, once." % (channel, config.profile))
         return 0
     if action == "run":
         if not adapter.configured:
-            print("Styx: STYX_TELEGRAM_TOKEN is not set. The "
-                  "token comes from the environment only, never "
-                  "a config file.", file=sys.stderr)
+            print("Styx: %s is not set%s. The token comes from "
+                  "the environment only, never a config file."
+                  % (token_env,
+                     " or STYX_DISCORD_CHANNELS names no channel"
+                     if channel == "discord" and adapter.token
+                     else ""), file=sys.stderr)
             return 2
         mock_provider = _shared_mock(args)
 
@@ -588,23 +605,30 @@ def cmd_gateway(args) -> int:
             store, runner, send_fn,
             approval_timeout=getattr(
                 args, "approval_timeout", 300.0) or 300.0)
-        print("Telegram gateway running for profile %s "
+        print("%s gateway running for profile %s "
               "(allowlist enforced, exact approvals in chat). "
-              "Ctrl-C to stop." % config.profile)
+              "Ctrl-C to stop."
+              % (channel.capitalize(), config.profile))
         try:
-            rounds = adapter.run(
-                core,
-                max_rounds=getattr(args, "max_rounds", None),
-                poll_timeout=getattr(args, "poll_timeout", 25)
-                or 25)
-        except TelegramError as exc:
+            if channel == "discord":
+                rounds = adapter.run(
+                    core,
+                    max_rounds=getattr(args, "max_rounds", None))
+            else:
+                rounds = adapter.run(
+                    core,
+                    max_rounds=getattr(args, "max_rounds", None),
+                    poll_timeout=getattr(args, "poll_timeout", 25)
+                    or 25)
+        except (TelegramError, DiscordError) as exc:
             print("Styx: %s" % redact_text(str(exc)),
                   file=sys.stderr)
             return 1
         except KeyboardInterrupt:
-            print("Telegram gateway stopped.")
+            print("%s gateway stopped." % channel.capitalize())
             return 0
-        print("Telegram gateway ran %d poll round(s)." % rounds)
+        print("%s gateway ran %d poll round(s)."
+              % (channel.capitalize(), rounds))
         return 0
     print("unknown gateway action", file=sys.stderr)
     return 2

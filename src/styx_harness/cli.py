@@ -37,6 +37,7 @@ Usage:
   styx cron list | show <id> | remove <id> | enable|disable <id>
   styx cron run-now <id> | tick [--dry-run] | daemon | history
   styx gateway telegram run | status | pair
+  styx gateway discord run | status | pair
   styx gateway whatsapp status
   styx recipe list | show <name> | validate <name> | run <name>
   styx mcp list | health | tools
@@ -86,9 +87,11 @@ Persistence surfaces (Stage 5): isolated profiles (--profile or
 STYX_PROFILE on every command; the default profile keeps the
 legacy ~/.styx and ./data paths), durable cron jobs that run
 unattended with exact approvals denied and recorded unless a
-narrow allow rule pre-authorizes them, a Telegram gateway with
-allowlist pairing and in-chat exact approvals bound to a hash
-(token from STYX_TELEGRAM_TOKEN only; WhatsApp is an honest seam,
+narrow allow rule pre-authorizes them, Telegram and Discord
+gateways with allowlist pairing and in-chat exact approvals
+bound to a hash (tokens from STYX_TELEGRAM_TOKEN /
+STYX_DISCORD_TOKEN only, Discord channels from
+STYX_DISCORD_CHANNELS; WhatsApp is an honest seam,
 not implemented), YAML or JSON recipes with a deterministic DAG
 runner and verifier retries, MCP user/project/local scopes with
 whole-entry precedence, limits, env filtering, and HTTP
@@ -2249,7 +2252,7 @@ SLASH_HELP = """Slash commands:
   /profile       show the active isolated profile and its paths
   /cron          list cron jobs for this profile
   /recipes       list recipes for this profile
-  /gateway       gateway status (telegram, whatsapp seam)
+  /gateway       gateway status (telegram, discord, whatsapp seam)
   /plugins       list code plugins and refusals
   /mcp           list MCP servers and deferred tools
   /model [name]  show provider and model, or switch model mid-session
@@ -2421,7 +2424,8 @@ def cmd_repl(args) -> int:
                         recipe["description"][:100]))
             elif command == "/gateway":
                 from styx_harness.gateway import (
-                    GatewayStore, TelegramAdapter, WhatsAppAdapter)
+                    DiscordAdapter, GatewayStore, TelegramAdapter,
+                    WhatsAppAdapter)
 
                 adapter = TelegramAdapter()
                 store = GatewayStore(os.path.join(
@@ -2429,6 +2433,12 @@ def cmd_repl(args) -> int:
                 print("Telegram: %s (token from "
                       "STYX_TELEGRAM_TOKEN only)"
                       % ("configured" if adapter.configured
+                         else "not configured"))
+                discord = DiscordAdapter()
+                print("Discord: %s (token from "
+                      "STYX_DISCORD_TOKEN, channels from "
+                      "STYX_DISCORD_CHANNELS)"
+                      % ("configured" if discord.configured
                          else "not configured"))
                 print("Allowlisted principals: %d"
                       % len(store.principals()))
@@ -2931,7 +2941,7 @@ def build_parser() -> argparse.ArgumentParser:
     cron_p.add_argument("--delivery", default="file",
                         choices=["file", "log", "gateway", "none"])
     cron_p.add_argument("--delivery-target", default="",
-                        help="log path or telegram:<chat_id>")
+                        help="log path, telegram:<chat_id> or discord:<channel_id>")
     cron_p.add_argument("--overlap", default="skip",
                         choices=["skip", "queue"])
     cron_p.add_argument("--missed", default="skip",
@@ -2957,10 +2967,10 @@ def build_parser() -> argparse.ArgumentParser:
     cron_p.set_defaults(func=cmd_cron)
 
     gateway_p = sub.add_parser(
-        "gateway", help="Messaging gateway: telegram run, status, pair; whatsapp status")
+        "gateway", help="Messaging gateway: telegram/discord run, status, pair; whatsapp status")
     _add_global_args(gateway_p, suppress=True)
     gateway_p.add_argument("channel",
-                           choices=["telegram", "whatsapp"])
+                           choices=["telegram", "discord", "whatsapp"])
     gateway_p.add_argument("action",
                            choices=["run", "status", "pair"])
     gateway_p.add_argument("--pair-permission-mode", default="ask",
@@ -2968,7 +2978,7 @@ def build_parser() -> argparse.ArgumentParser:
     gateway_p.add_argument("--tool", action="append", default=[],
                            help="allowed tool for the paired user")
     gateway_p.add_argument("--api-base", default="",
-                           help="Telegram API base (stub servers)")
+                           help="gateway API base (stub servers)")
     gateway_p.add_argument("--max-rounds", type=int, default=None,
                            help="stop after N poll rounds (tests)")
     gateway_p.add_argument("--poll-timeout", type=int, default=25)

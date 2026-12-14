@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.5.0
+
+Stage 10 parity push: gateway breadth (ranked gap 3).
+
+- Discord gateway adapter over the REST API with stdlib urllib:
+  `styx gateway discord run|status|pair`, token from
+  `STYX_DISCORD_TOKEN`, polled channels from
+  `STYX_DISCORD_CHANNELS`. Same allowlist pairing, per-channel
+  tool restrictions, and hash-bound in-chat exact approvals as
+  Telegram. Receiving polls configured channels instead of
+  holding a gateway websocket (latency bounded by the poll
+  interval; the bot needs Discord's Message Content intent).
+  The first poll per channel seeds the cursor and never replays
+  history as new tasks; bot and empty messages are skipped;
+  HTTP 429 waits the server-stated retry delay. Cron gateway
+  delivery accepts `discord:<channel_id>` alongside
+  `telegram:<chat_id>`.
+- PARITY-LATEST.md baseline refreshed: Claude Code still
+  2.1.346; Hermes Agent moved to v1.0.4 (14 Dec 2026) plus
+  canary.20261214T150348Z-v1.0.4.
+
 ## 0.4.0
 
 Stage 9 parity program: audit and benchmark against Claude Code

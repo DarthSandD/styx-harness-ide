@@ -370,3 +370,18 @@ under Xvfb on Linux.
 Deliberate non-parity (unchanged): no ungated learned writes, no
 proprietary code, prompts, or assets, no runtime GEPA or RL
 training, no voice, HUD, or marketplace.
+
+Stage 10 gateway breadth (15 Dec 2026, 0.5.0): Discord gateway
+adapter alongside Telegram, same allowlist pairing, per-channel
+tool restrictions, and hash-bound in-chat exact approvals.
+Receiving polls configured channels over the Discord REST API
+(STYX_DISCORD_TOKEN, STYX_DISCORD_CHANNELS) instead of holding a
+gateway websocket; latency is bounded by the poll interval and
+the bot needs the Message Content intent. First poll seeds the
+cursor and never replays history. Cron delivery accepts
+discord:<channel_id>. Evidence: unit/test_discord_gateway.py
+against a stub Discord REST server; no live bot token on the VM,
+so no live-channel claim. Slack/Signal/Email adapters and a real
+WhatsApp implementation remain open. Competitor baseline moved
+to Hermes v1.0.4 (Claude Code still 2.1.346); see
+PARITY-LATEST.md.

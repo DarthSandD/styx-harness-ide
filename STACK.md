@@ -50,7 +50,7 @@ open equivalent.
 | Ideas tab | learning inbox and journey; no idea cards | partial |
 | Notifications | notify queue, desktop /api/stack, gateway delivery | done |
 | Scheduled work and watches | cron jobs, hooks | done |
-| Side chats, group chats | sessions, profiles, Telegram gateway; WhatsApp seam | partial |
+| Side chats, group chats | sessions, profiles, Telegram + Discord gateways; WhatsApp seam | partial |
 | Voice notes and live voice | speak/transcribe tools via operator-configured TTS/STT commands, honest unconfigured error; no live voice | partial |
 | Avatar and identity | STYX.md, MEMORY.md, USER.md hierarchy; no avatar image | partial |
 | Reactions | none; terminal has no reaction surface | n/a |
@@ -77,6 +77,7 @@ open equivalent.
 | Electron desktop IDE (bundled Electron doubles as the browser) | done, installer not built |
 | DarrenCode phone extension | dashboard exists; harness runtime not bundled in APK |
 | Gateway (Telegram) | done |
+| Gateway (Discord) | done, REST polling of configured channels (no gateway websocket; Message Content intent required) |
 | Gateway (WhatsApp) | seam only |
 
 ## Next stack work, in order
@@ -85,6 +86,6 @@ open equivalent.
    agenda) reusing the artifact store.
 2. OS-level computer use beyond the browser, per-platform,
    approval-gated per app.
-3. WhatsApp gateway implementation.
+3. WhatsApp and Slack gateway implementations.
 4. Media generation connector pack.
 5. Live voice and bundled voice providers.
