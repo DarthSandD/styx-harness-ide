@@ -232,7 +232,10 @@ class TestSandboxPlans(unittest.TestCase):
     def test_macos_profile(self):
         with tempfile.TemporaryDirectory() as tmp:
             ws = os.path.join(tmp, "ws")
-            escaped = ws.replace("\\", "\\\\")
+            # SBPL profiles carry POSIX paths on any host OS.
+            escaped = ws.replace(os.sep, "/")
+            if len(escaped) > 2 and escaped[1] == ":":
+                escaped = escaped[2:]
             profile = Sandbox(mode="workspace-write",
                               workspace=ws).macos_profile()
             self.assertIn(escaped, profile)
@@ -268,8 +271,7 @@ class TestSandboxPlans(unittest.TestCase):
             self.assertEqual(argv[0], "sandbox-exec")
             self.assertEqual(argv[1], "-p")
             self.assertEqual(argv[3:], ["sh", "-c", "echo hi"])
-            self.assertIn(os.path.abspath("/tmp/ws")
-                          .replace("\\", "\\\\"), argv[2])
+            self.assertIn("/tmp/ws", argv[2])
 
 
 @unittest.skipUnless(HAS_BWRAP, "bubblewrap not available on this platform")
