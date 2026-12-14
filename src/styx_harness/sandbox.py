@@ -88,7 +88,7 @@ def credential_paths(home=None, extra=()) -> list:
     """
     home_dir = os.path.abspath(os.path.expanduser(
         str(home))) if home else os.path.expanduser("~")
-    paths = [os.path.join(home_dir, rel)
+    paths = [os.path.join(home_dir, *rel.split("/"))
              for rel in _CREDENTIAL_HOME_DIRS + _CREDENTIAL_HOME_FILES]
     paths.append(os.path.join(home_dir, ".styx"))
     for item in extra or ():
@@ -216,7 +216,7 @@ class Sandbox:
 
     def macos_profile(self) -> str:
         """The sandbox-exec profile for this mode. Pure string building."""
-        workspace = _sbpl_string(self.workspace)
+        workspace = _sbpl_string(_posix_path(self.workspace))
         lines = [
             "(version 1)",
             f"; styx sandbox mode={self.mode} workspace={self.workspace}",
@@ -246,8 +246,8 @@ class Sandbox:
                 self.home, self.extra_credential_paths):
             lines.append(
                 f"(deny file-read* file-write* "
-                f"(subpath \"{_sbpl_string(path)}\") "
-                f"(literal \"{_sbpl_string(path)}\"))")
+                f"(subpath \"{_sbpl_string(_posix_path(path))}\") "
+                f"(literal \"{_sbpl_string(_posix_path(path))}\"))")
         if self.allow_network:
             lines.append("(allow network*)")
         else:
@@ -349,6 +349,14 @@ class Sandbox:
         except (OSError, subprocess.TimeoutExpired):
             return False
         return result.returncode == 0
+
+
+def _posix_path(value: str) -> str:
+    """Path as macOS sees it, whatever host generated the profile."""
+    text = str(value).replace(os.sep, "/")
+    if len(text) > 2 and text[1] == ":" and text[2] == "/":
+        text = text[2:]
+    return text
 
 
 def _sbpl_string(value: str) -> str:

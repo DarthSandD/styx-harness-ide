@@ -65,6 +65,11 @@ class VoiceOptions:
 def _argv_template(command: str) -> list:
     try:
         argv = shlex.split(command, posix=(os.name != "nt"))
+        if os.name == "nt":
+            # Non-POSIX shlex keeps the quotes; strip one pair so
+            # quoted templates work the same on Windows.
+            argv = [a[1:-1] if len(a) >= 2 and a[0] == a[-1]
+                    and a[0] in ('"', "'") else a for a in argv]
     except ValueError as exc:
         raise VoiceError(
             "voice_misconfigured",
