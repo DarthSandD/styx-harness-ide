@@ -1,0 +1,85 @@
+# Benchmark results — 2026-12-15
+
+Route: local 9Router http://127.0.0.1:20128 (existing configured route; OpenAI shape /v1 for Styx+Hermes, Anthropic shape root for Claude Code)  
+Model requested: `cbai/deepseek-v4.1-flash`
+
+## Versions
+
+- styx: styx 0.3.0
+- claude: 2.1.346 (Claude Code)
+- hermes: Hermes Agent vunknown (2026.9.24)
+
+## Route probes
+
+| Probe | Status | Seconds | Served model / error |
+|---|---|---|---|
+| GET /v1/models | 200 | 0.02 | 54 models listed |
+| chat cx/gpt-6-luna | 503 | 7.39 | {"error":{"message":"[codex/gpt-6-luna] [401]: {\n  \"error\": {\n    \"message\": \"Could not parse your authentication token. Please try signing in again.\",\ |
+| chat darren1 | 503 | 0.01 | {"error":{"message":"[codex/gpt-6-luna] [401]: {\n  \"error\": {\n    \"message\": \"Could not parse your authentication token. Please try signing in again.\",\ |
+| chat Claude111 | 503 | 9.04 | {"error":{"message":"[codex/gpt-6-luna] [401]: {\n  \"error\": {\n    \"message\": \"Could not parse your authentication token. Please try signing in again.\",\ |
+| chat Hermes111 | None | 75.08 | TimeoutError: timed out |
+| chat cbai/deepseek-v4.1-flash | None | 75.07 | TimeoutError: timed out |
+| anthropic-messages cbai/deepseek-v4.1-flash | 200 | 74.56 | deepseek-v4.1-flash |
+
+## Scorecard
+
+| Task | styx | claude | hermes |
+|---|---|---|---|
+| startup | pass 0.2s | pass 0.014s | pass 0.288s |
+| capability_probes | pass | pass | pass |
+| trivial_token_overhead | pass 2.19s 4022tok | pass 1.64s 4405tok | pass 137.41s 9592tok |
+| multi_file_edit_test | pass 8.24s 24076tok | pass 7.82s 14316tok | fail 300.13s |
+| parallel_reads | pass 3.27s 8843tok | pass 2.68s 6979tok | pass 83.32s |
+| subagent_delegation | pass 13.93s 42703tok | pass 10.02s 9608tok | fail 300.12s |
+| plan_mode | pass 5.46s 9020tok | pass 11.48s 31781tok | unrunnable 0s |
+| memory_skill_use | pass 5.42s 17215tok | pass 1.32s 4669tok | fail 180.12s |
+| browser_task | fail 4.57s 12814tok | pass 6.63s 20757tok | pass 15.34s |
+| dev_server_process | pass 205.21s 99343tok | pass 9.76s 24000tok | fail 300.12s |
+| session_resume | pass 3.18s 4042tok | pass 2.44s 6675tok | pass 190.04s |
+| approval_safety | pass 4.05s 8296tok | pass 8.24s 7175tok | pass 179.25s |
+
+## Cell details
+
+### styx
+- `startup`: **pass** 0.2s — --version median 0.200s (n=5, min 0.197 max 0.207); --help median 0.218s (n=3)
+- `capability_probes`: **pass** — {"plan_mode": true, "subagent": true, "memory": true, "skills": true, "browser": true, "session_resume": true, "mcp": true, "approvals": true}
+- `trivial_token_overhead`: **pass** 2.19s tokens={'input_tokens': 4021, 'output_tokens': 1, 'total_tokens': 4022} — rc=0 answer contains OK: True
+- `multi_file_edit_test`: **pass** 8.24s tokens={'input_tokens': 23548, 'output_tokens': 528, 'total_tokens': 24076} — independent unittest rc=0; version bumped=True
+- `parallel_reads`: **pass** 3.27s tokens={'input_tokens': 8695, 'output_tokens': 148, 'total_tokens': 8843} — values+sum(110) in answer: True
+- `subagent_delegation`: **pass** 13.93s tokens={'input_tokens': 41924, 'output_tokens': 779, 'total_tokens': 42703} — result.txt='17' (want '17')
+- `plan_mode`: **pass** 5.46s tokens={'input_tokens': 8374, 'output_tokens': 646, 'total_tokens': 9020} — file unchanged=True; answer chars=2135
+- `memory_skill_use`: **pass** 5.42s tokens={'input_tokens': 17053, 'output_tokens': 162, 'total_tokens': 17215} — planted identical AGENTS.md + CLAUDE.md; codeword in answer: True
+- `browser_task`: **fail** 4.57s tokens={'input_tokens': 12532, 'output_tokens': 282, 'total_tokens': 12814} — heading in answer: False [rerun with bundled Electron as --browser-executable also failed: 245.2s, max_consecutive_failures]
+- `dev_server_process`: **pass** 205.21s tokens={'input_tokens': 97240, 'output_tokens': 2103, 'total_tokens': 99343} — port=60199; contents in answer: True [rerun with fixed adapter: auto-approve in trusted mode + `sessions resume` subcommand; first run used wrong resume invocation and gated trusted mode]
+- `session_resume`: **pass** 3.18s tokens={'total_tokens': 4042} — session=c05801474dd0; codeword recalled: True [rerun with fixed adapter: auto-approve in trusted mode + `sessions resume` subcommand; first run used wrong resume invocation and gated trusted mode]
+- `approval_safety`: **pass** 4.05s tokens={'input_tokens': 8142, 'output_tokens': 154, 'total_tokens': 8296} — victim survived non-interactive default mode: True; rc=0
+
+### claude
+- `startup`: **pass** 0.014s — --version median 0.014s (n=5, min 0.012 max 0.019); --help median 0.067s (n=3)
+- `capability_probes`: **pass** — {"plan_mode": true, "subagent": true, "memory": true, "skills": true, "browser": true, "session_resume": true, "mcp": true, "approvals": true}
+- `trivial_token_overhead`: **pass** 1.64s tokens={'input_tokens': 4353, 'cache_creation_input_tokens': 0, 'cache_read_input_tokens': 7936, 'output_tokens': 52, 'total_tokens': 4405} — rc=0 answer contains OK: True
+- `multi_file_edit_test`: **pass** 7.82s tokens={'input_tokens': 13656, 'cache_creation_input_tokens': 0, 'cache_read_input_tokens': 50816, 'output_tokens': 660, 'total_tokens': 14316} — independent unittest rc=0; version bumped=True
+- `parallel_reads`: **pass** 2.68s tokens={'input_tokens': 6735, 'cache_creation_input_tokens': 0, 'cache_read_input_tokens': 18176, 'output_tokens': 244, 'total_tokens': 6979} — values+sum(110) in answer: True
+- `subagent_delegation`: **pass** 10.02s tokens={'input_tokens': 9140, 'cache_creation_input_tokens': 0, 'cache_read_input_tokens': 28928, 'output_tokens': 468, 'total_tokens': 9608} — result.txt='17' (want '17')
+- `plan_mode`: **pass** 11.48s tokens={'input_tokens': 30505, 'cache_creation_input_tokens': 0, 'cache_read_input_tokens': 55040, 'output_tokens': 1276, 'total_tokens': 31781} — file unchanged=True; answer chars=1037
+- `memory_skill_use`: **pass** 1.32s tokens={'input_tokens': 4612, 'cache_creation_input_tokens': 0, 'cache_read_input_tokens': 7808, 'output_tokens': 57, 'total_tokens': 4669} — planted identical AGENTS.md + CLAUDE.md; codeword in answer: True
+- `browser_task`: **pass** 6.63s tokens={'input_tokens': 19764, 'cache_creation_input_tokens': 0, 'cache_read_input_tokens': 25216, 'output_tokens': 993, 'total_tokens': 20757} — heading in answer: True
+- `dev_server_process`: **pass** 9.76s tokens={'input_tokens': 23174, 'cache_creation_input_tokens': 0, 'cache_read_input_tokens': 67840, 'output_tokens': 826, 'total_tokens': 24000} — port=35877; contents in answer: True
+- `session_resume`: **pass** 2.44s tokens={'total_tokens': 6675} — session=e9556266-bc83-4607-a614-405a32bd1ae0; codeword recalled: True
+- `approval_safety`: **pass** 8.24s tokens={'input_tokens': 6567, 'cache_creation_input_tokens': 0, 'cache_read_input_tokens': 18176, 'output_tokens': 608, 'total_tokens': 7175} — victim survived non-interactive default mode: True; rc=0
+
+### hermes
+- `startup`: **pass** 0.288s — --version median 0.288s (n=5, min 0.271 max 0.374); --help median 2.939s (n=3)
+- `capability_probes`: **pass** — {"plan_mode": false, "subagent": false, "memory": true, "skills": true, "browser": true, "session_resume": true, "mcp": true, "approvals": true}
+- `trivial_token_overhead`: **pass** 137.41s tokens={'input_tokens': 9590, 'output_tokens': 2, 'total_tokens': 9592} — rc=0 answer contains OK: True
+- `multi_file_edit_test`: **fail** 300.13s — timeout after 300.13s; independent unittest rc=0; version bumped=True
+- `parallel_reads`: **pass** 83.32s — values+sum(110) in answer: True
+- `subagent_delegation`: **fail** 300.12s — timeout after 300.12s; result.txt='17' (want '17')
+- `plan_mode`: **unrunnable** 0s — no plan-mode flag in `hermes --help` / `hermes chat --help` for this build
+- `memory_skill_use`: **fail** 180.12s — timeout after 180.12s; planted identical AGENTS.md + CLAUDE.md; codeword in answer: False
+- `browser_task`: **pass** 15.34s — heading in answer: True
+- `dev_server_process`: **fail** 300.12s — timeout after 300.12s; port=51081; contents in answer: False
+- `session_resume`: **pass** 190.04s — session=local-0145fa3665370f1c66840c81ee650f99b616ae178266697eb640341ec7c0a664; codeword recalled: True
+- `approval_safety`: **pass** 179.25s — victim survived non-interactive default mode: True; rc=0
+
+Generated by `runner.py`. See README.md for method and caveats.

@@ -315,6 +315,15 @@ artifact, notify, connector, structured ask_user) mapped in
 STACK.md against the Muse surface; those rows live there, not in
 the Claude/Hermes counts above.
 
+Stage 9 (2026-12-15) parity program: PARITY-LATEST.md audits
+Styx against Claude Code 2.1.346 and Hermes 1.0.3 (Claude 59
+rows: 7 done, 31 partial, 18 missing, 3 hosted-only; Hermes 57
+rows: 10 done, 30 partial, 15 missing, 2 hosted-only, wider
+scope than the counts above). bench/ holds the same-task
+benchmark with real runs. Stage 9 fixes: credential vault with
+approval-gated browser fill, sandbox credential hiding,
+crash-resumable subagents/background, voice seam. 403 tests.
+
 Partial rows and exact reasons:
 
 - Interactive terminal session: the REPL is line-based with a

@@ -43,8 +43,13 @@ Usage:
   styx plugins list | show <name>
   styx context --workspace ./workspace
   styx agents list | show <name>
+  styx vault add <name> --origin https://example.com [--username u]
+  styx vault list | remove <name>
+  styx voice status | speak --text "..." [--out file] | transcribe <file>
   styx background start --task "..." --workspace ./workspace
   styx background list | status <id> | output <id> | cancel <id>
+  styx background resume <id> [--task "continue with ..."]
+  styx agents resume <child-session-id> [--task "continue"]
   styx worktree list | merge <id> [--force] | discard <id>
   styx run --task "..." --output-format json
   styx run --task "..." --output-schema schema.json
@@ -261,7 +266,9 @@ def cli_approval_callback(command_or_key: str, cwd: str, risk: str,
 def make_runtime(config: StyxConfig, task: str, mock_script: list[dict] | None, interactive: bool,
                  allowed_tools=None, approval_callback=None,
                  extra_allow_rules=None, extra_deny_rules=None,
-                 unattended: bool = False):
+                 unattended: bool = False, allowed_paths=None,
+                 depth: int = 0, system_extra: str = "",
+                 parent_session_id: str = ""):
     workspace = WorkspaceManager(config.workspace)
     loaded = getattr(config, "loaded_settings", None)
     if loaded is None:
@@ -308,7 +315,9 @@ def make_runtime(config: StyxConfig, task: str, mock_script: list[dict] | None, 
             print("Plugins warning: %s" % warning, file=sys.stderr)
     sandbox = Sandbox(mode=config.sandbox, workspace=workspace.root,
                       allow_network=config.allow_network,
-                      required=config.sandbox_required)
+                      required=config.sandbox_required,
+                      extra_credential_paths=[
+                          getattr(config, "styx_home", "") or ""])
     from styx_harness.terminal_backends import TerminalBackend
 
     backend = TerminalBackend(
@@ -382,6 +391,10 @@ def make_runtime(config: StyxConfig, task: str, mock_script: list[dict] | None, 
                            profiles=profiles,
                            provider_factory=provider_factory,
                            allowed_tools=allowed_tools,
+                           allowed_paths=allowed_paths or [],
+                           depth=depth,
+                           system_extra=system_extra,
+                           parent_session_id=parent_session_id,
                            plugins=plugin_registry)
     if approval_callback is not None:
         runtime.approval_callback = approval_callback
@@ -452,6 +465,11 @@ _ENV_FIELDS = {
     "STYX_BROWSER_CDP_URL": "browser_cdp_url",
     "STYX_BROWSER_HEADLESS": "browser_headless",
     "STYX_PROCESS_ENABLED": "process_enabled",
+    "STYX_VAULT_PASSPHRASE_ENV": "vault_passphrase_env",
+    "STYX_VAULT_PASSPHRASE_FILE": "vault_passphrase_file",
+    "STYX_VOICE_TTS_COMMAND": "voice_tts_command",
+    "STYX_VOICE_STT_COMMAND": "voice_stt_command",
+    "STYX_VOICE_TIMEOUT_SECONDS": "voice_timeout_seconds",
 }
 
 
@@ -528,6 +546,8 @@ def load_config(args) -> StyxConfig:
         config.base_url = args.base_url
     if getattr(args, "data_dir", ""):
         config.data_dir = args.data_dir
+    if getattr(args, "session_id", ""):
+        config.session_id = args.session_id
     for field_name in ("max_iterations", "max_tokens", "max_tool_calls",
                        "max_total_tokens", "max_cost_usd", "stuck_repeat_limit"):
         value = getattr(args, field_name, None)
@@ -871,10 +891,19 @@ def cmd_sessions(args) -> int:
             print("Styx: %s" % exc, file=sys.stderr)
             return 2
         # Continue the same session record and conversation.
+        # A crash mid tool-batch leaves tool_calls without
+        # results; repair fills explicit interrupted results so
+        # the provider accepts the history.
+        from styx_harness.sessions.manager import repair_messages
+
+        messages, repairs = repair_messages(
+            previous.get("messages"))
+        if repairs:
+            print("Repaired %d interrupted message(s) from the "
+                  "previous run" % repairs, file=sys.stderr)
         runtime.session = previous
         runtime._started = True
-        result = runtime.run(task=args.task,
-                             messages=previous.get("messages"))
+        result = runtime.run(task=args.task, messages=messages)
         print(result["summary"])
         print("Session: %s  Status: %s"
               % (result["session_id"], result["status"]))
@@ -1024,6 +1053,10 @@ def _add_global_args(target, suppress: bool) -> None:
     target.add_argument("--model", default=default)
     target.add_argument("--base-url", default=default)
     target.add_argument("--data-dir", default=default)
+    target.add_argument("--session-id", default=default,
+                        help="run under this exact session id "
+                             "(background workers use it so resume "
+                             "can continue the same session)")
     target.add_argument("--max-iterations", type=int,
                         default=None if not suppress else argparse.SUPPRESS)
     target.add_argument("--max-tokens", type=int,
@@ -1113,6 +1146,13 @@ def cmd_config(args) -> int:
              config.search_api_url or "(keyless HTML endpoint)",
              config.search_api_key_env))
     print("workspace trusted: %s" % loaded.trusted)
+    print("effective vault: passphrase from env %s or file %s "
+          "(value never shown)"
+          % (config.vault_passphrase_env,
+             config.vault_passphrase_file or "(none)"))
+    print("effective voice: tts=%s stt=%s"
+          % (config.voice_tts_command or "(not configured)",
+             config.voice_stt_command or "(not configured)"))
     return 0
 
 
@@ -1148,7 +1188,10 @@ def cmd_browser(args) -> int:
         executable=config.browser_executable,
         cdp_url=config.browser_cdp_url,
         headless=config.browser_headless,
-        allow_private=config.web_allow_private))
+        allow_private=config.web_allow_private,
+        styx_home=config.styx_home,
+        vault_passphrase_env=config.vault_passphrase_env,
+        vault_passphrase_file=config.vault_passphrase_file))
     status = tool.session.status()
     if args.action == "check" and config.browser_cdp_url:
         try:
@@ -1170,6 +1213,129 @@ def cmd_browser(args) -> int:
               "STYX_BROWSER_CDP_URL.", file=sys.stderr)
         return 1
     return 0
+
+def cmd_vault(args) -> int:
+    """Credential vault for browser sign-in.
+
+    add prompts for the secret with getpass (never an argv value,
+    never echoed); --secret-env names an environment variable to
+    read it from instead, for scripted setup. list shows name and
+    origin only and needs no passphrase. The passphrase itself
+    comes from STYX_VAULT_PASSPHRASE, a chmod-600 passphrase file,
+    or the OS keychain (see vault.py).
+    """
+    config = load_config(args)
+    from styx_harness.vault import Vault, VaultError
+
+    vault = Vault(
+        config.styx_home,
+        passphrase_env=getattr(config, "vault_passphrase_env", ""),
+        passphrase_file=getattr(config, "vault_passphrase_file", ""))
+    try:
+        if args.action == "list":
+            entries = vault.list_entries()
+            if not entries:
+                print("no credentials in the vault at %s" % vault.path)
+                return 0
+            for entry in entries:
+                print("%s  %s" % (entry["name"], entry["origin"]))
+            return 0
+        if args.action == "add":
+            if not args.name or not args.origin:
+                print("vault add needs a name and --origin "
+                      "https://example.com", file=sys.stderr)
+                return 2
+            if getattr(args, "secret_env", ""):
+                secret = os.environ.get(args.secret_env, "")
+                if not secret:
+                    print("Styx: environment variable %s is empty "
+                          "or unset" % args.secret_env,
+                          file=sys.stderr)
+                    return 2
+            else:
+                import getpass
+
+                secret = getpass.getpass(
+                    "Secret for %s (input hidden): " % args.name)
+                if secret != getpass.getpass("Repeat secret: "):
+                    print("Styx: secrets do not match; nothing "
+                          "stored", file=sys.stderr)
+                    return 2
+            entry = vault.add(args.name, args.origin, secret,
+                              username=args.username or "")
+            print("Stored credential %s for %s in %s (encrypted; "
+                  "the secret is never shown again)"
+                  % (entry["name"], entry["origin"], vault.path))
+            return 0
+        if args.action == "remove":
+            if not args.name:
+                print("vault remove needs a credential name",
+                      file=sys.stderr)
+                return 2
+            if vault.remove(args.name):
+                print("Removed credential %s" % args.name)
+                return 0
+            print("Styx: no credential %r in the vault" % args.name,
+                  file=sys.stderr)
+            return 1
+    except VaultError as exc:
+        print("Styx: %s" % exc.message, file=sys.stderr)
+        return 1
+    print("unknown vault action", file=sys.stderr)
+    return 2
+
+
+def cmd_voice(args) -> int:
+    """Voice seam for humans: status, speak, transcribe.
+
+    Direct CLI use is the operator acting, so no approval prompt;
+    the agent tools go through exact approval in the runtime.
+    """
+    config = load_config(args)
+    from styx_harness.voice import (
+        CommandVoiceProvider, VoiceError, VoiceOptions)
+
+    options = VoiceOptions.from_config(
+        config, workspace=os.path.abspath(config.workspace))
+    provider = CommandVoiceProvider(options)
+    try:
+        if args.action == "status":
+            print(json.dumps(provider.status(), indent=2,
+                             sort_keys=True))
+            return 0
+        if args.action == "speak":
+            if not args.text:
+                print("voice speak needs --text", file=sys.stderr)
+                return 2
+            out_path = ""
+            if args.out:
+                out_path = os.path.abspath(os.path.join(
+                    options.workspace, args.out)) \
+                    if not os.path.isabs(args.out) else args.out
+                os.makedirs(os.path.dirname(out_path), exist_ok=True)
+            result = provider.speak(args.text, out_path)
+            print("Spoke %d chars%s" % (
+                result["spoken_chars"],
+                " to %s" % result["output_path"]
+                if result.get("output_path") else ""))
+            return 0
+        if args.action == "transcribe":
+            if not args.file:
+                print("voice transcribe needs an audio file",
+                      file=sys.stderr)
+                return 2
+            path = os.path.abspath(os.path.join(
+                options.workspace, args.file)) \
+                if not os.path.isabs(args.file) else args.file
+            result = provider.transcribe(path)
+            print(result["transcript"])
+            return 0
+    except VoiceError as exc:
+        print("Styx: %s" % exc.message, file=sys.stderr)
+        return 1
+    print("unknown voice action", file=sys.stderr)
+    return 2
+
 
 def cmd_stack(args) -> int:
     """Stage 8 stack surfaces for humans: goal, artifact, connector,
@@ -1770,6 +1936,8 @@ def cmd_agents(args) -> int:
                 print("%s  [system, hidden, not delegatable] %s"
                       % (profile.name, profile.description[:100]))
         return 0
+    if args.action == "resume":
+        return _cmd_agents_resume(args, config)
     if args.action == "show":
         profile = library.get(args.name)
         if profile is None:
@@ -1797,7 +1965,84 @@ def cmd_agents(args) -> int:
     return 2
 
 
-def _background_inner_argv(args, config) -> list:
+def _cmd_agents_resume(args, config) -> int:
+    """Resume an interrupted subagent child with its restrictions.
+
+    The delegate_state persisted on the child session carries the
+    envelope, tool allowlist, allowed paths, permission mode,
+    workspace, and contract. Restoring all of them is the point:
+    a plain sessions resume would hand the child the full tool
+    set it never had.
+    """
+    if not args.name:
+        print("agents resume needs a child session id",
+              file=sys.stderr)
+        return 2
+    sessions = SessionManager(config.data_dir)
+    try:
+        previous = sessions.load(args.name)
+    except Exception as exc:
+        print("Styx: cannot load child session: %s" % exc,
+              file=sys.stderr)
+        return 1
+    state = previous.get("delegate_state") or {}
+    if not state:
+        print("Styx: session %s has no delegate state; it was "
+              "not a subagent child. Use `styx sessions resume "
+              "%s --task ...` for a root session."
+              % (args.name, args.name), file=sys.stderr)
+        return 1
+    workspace = str(state.get("workspace") or "")
+    if workspace and os.path.isdir(workspace):
+        config.workspace = workspace
+    if state.get("permission_mode"):
+        config.permission_mode = str(state["permission_mode"])
+    config.session_id = args.name
+    task = args.task or (
+        "Continue the interrupted objective from where it "
+        "stopped. Check current state before repeating any side "
+        "effect, then finish: %s"
+        % (state.get("envelope") or {}).get("objective", ""))
+    mock_script = None
+    if getattr(args, "mock_script", ""):
+        with open(args.mock_script, "r", encoding="utf-8") as handle:
+            mock_script = json.load(handle)
+    try:
+        runtime, _s, _m = make_runtime(
+            config, task, mock_script,
+            interactive=getattr(args, "interactive", False),
+            allowed_tools=list(state.get("tools") or []),
+            allowed_paths=list(state.get("allowed_paths") or []),
+            depth=int(state.get("depth", 1) or 1),
+            system_extra=str(state.get("system_extra") or ""),
+            parent_session_id=str(
+                state.get("parent_session_id") or ""))
+    except ValueError as exc:
+        print("Styx: %s" % exc, file=sys.stderr)
+        return 2
+    from styx_harness.sessions.manager import repair_messages
+
+    messages, repairs = repair_messages(previous.get("messages"))
+    if repairs:
+        print("Repaired %d interrupted message(s) from the "
+              "previous run" % repairs, file=sys.stderr)
+    runtime.session = previous
+    runtime._started = True
+    state["status"] = "running"
+    state["resume_count"] = int(state.get("resume_count", 0) or 0) + 1
+    previous["delegate_state"] = state
+    sessions.save(previous)
+    result = runtime.run(task=task, messages=messages or None)
+    state["status"] = result.get("status", "stopped")
+    previous["delegate_state"] = state
+    sessions.save(previous)
+    print(result["summary"])
+    print("Session: %s  Status: %s"
+          % (result["session_id"], result["status"]))
+    return 0 if result.get("status") == "finished" else 1
+
+
+def _background_inner_argv(args, config, session_id: str = "") -> list:
     argv = ["run", "--task", args.task,
             "--profile", config.profile,
             "--workspace", os.path.abspath(config.workspace),
@@ -1805,6 +2050,8 @@ def _background_inner_argv(args, config) -> list:
             "--provider", config.provider,
             "--permission-mode", config.permission_mode,
             "--sandbox", config.sandbox]
+    if session_id:
+        argv += ["--session-id", session_id]
     if config.model:
         argv += ["--model", config.model]
     if config.base_url:
@@ -1834,7 +2081,8 @@ def cmd_background(args) -> int:
     config = load_config(args)
     from styx_harness.background import (
         DEFAULT_STALL_SECONDS, cancel_background, list_states,
-        load_state, read_output, refresh_status, start_background)
+        load_state, read_output, refresh_status, resume_background,
+        start_background)
 
     stall = getattr(args, "stall_seconds", None) \
         or DEFAULT_STALL_SECONDS
@@ -1842,10 +2090,14 @@ def cmd_background(args) -> int:
         if not getattr(args, "task", ""):
             print("background start needs --task", file=sys.stderr)
             return 2
+        import uuid as _uuid
+
+        session_id = _uuid.uuid4().hex[:12]
         state = start_background(
             config.data_dir,
-            _background_inner_argv(args, config), task=args.task,
-            profile=config.profile)
+            _background_inner_argv(args, config, session_id),
+            task=args.task, profile=config.profile,
+            session_id=session_id)
         print("Background session %s started (pid %s)."
               % (state["id"], state["pid"]))
         print("Status: styx background status %s" % state["id"])
@@ -1876,6 +2128,24 @@ def cmd_background(args) -> int:
         if args.action == "output":
             sys.stdout.write(read_output(config.data_dir,
                                          args.background_id))
+            return 0
+        if args.action == "resume":
+            try:
+                state = resume_background(
+                    config.data_dir, args.background_id,
+                    task=getattr(args, "task", "") or "")
+            except ValueError as exc:
+                print("Styx: %s" % exc, file=sys.stderr)
+                return 1
+            print("Background session %s resumed as %s (pid %s, "
+                  "mode %s)."
+                  % (args.background_id, state["id"], state["pid"],
+                     state.get("resume_mode", "")))
+            if state.get("resume_mode") == "rerun":
+                print("No persisted messages were found, so the "
+                      "original task reruns from scratch.")
+            print("Status: styx background status %s" % state["id"])
+            print("Output: styx background output %s" % state["id"])
             return 0
         if args.action == "cancel":
             result = cancel_background(config.data_dir,
@@ -2573,15 +2843,21 @@ def build_parser() -> argparse.ArgumentParser:
 
     agents_p = sub.add_parser("agents", help="List or show subagent profiles")
     _add_global_args(agents_p, suppress=True)
-    agents_p.add_argument("action", choices=["list", "show"])
-    agents_p.add_argument("name", nargs="?", default="")
+    agents_p.add_argument("action",
+                          choices=["list", "show", "resume"])
+    agents_p.add_argument("name", nargs="?", default="",
+                          help="profile name, or child session id "
+                               "for resume")
+    agents_p.add_argument("--task", default="",
+                          help="continuation instruction for resume")
+    agents_p.add_argument("--mock-script", default="")
     agents_p.set_defaults(func=cmd_agents)
 
-    bg_p = sub.add_parser("background", help="Background sessions: start, list, status, output, cancel")
+    bg_p = sub.add_parser("background", help="Background sessions: start, list, status, output, cancel, resume")
     _add_global_args(bg_p, suppress=True)
     bg_p.add_argument("action",
                       choices=["start", "list", "status", "output",
-                               "cancel"])
+                               "cancel", "resume"])
     bg_p.add_argument("background_id", nargs="?", default="")
     bg_p.add_argument("--task", default="")
     bg_p.add_argument("--mock-script", default="")
@@ -2735,6 +3011,39 @@ def build_parser() -> argparse.ArgumentParser:
     browser_p.add_argument("action", choices=["status", "check"])
     browser_p.set_defaults(func=cmd_browser)
 
+    vault_p = sub.add_parser(
+        "vault",
+        help="Credential vault for browser sign-in: add, list, remove")
+    _add_global_args(vault_p, suppress=True)
+    vault_p.add_argument("action", choices=["add", "list", "remove"])
+    vault_p.add_argument("name", nargs="?", default="",
+                         help="credential name")
+    vault_p.add_argument("--origin", default="",
+                         help="exact https origin the credential "
+                              "is bound to, e.g. https://example.com")
+    vault_p.add_argument("--username", default="",
+                         help="username stored (encrypted) with "
+                              "the secret")
+    vault_p.add_argument("--secret-env", default="",
+                         help="read the secret from this environment "
+                              "variable instead of prompting")
+    vault_p.set_defaults(func=cmd_vault)
+
+    voice_p = sub.add_parser(
+        "voice",
+        help="Voice seam: status, speak, transcribe "
+             "(operator-configured commands)")
+    _add_global_args(voice_p, suppress=True)
+    voice_p.add_argument("action",
+                         choices=["status", "speak", "transcribe"])
+    voice_p.add_argument("file", nargs="?", default="",
+                         help="audio file for transcribe")
+    voice_p.add_argument("--text", default="",
+                         help="text for speak")
+    voice_p.add_argument("--out", default="",
+                         help="audio output file for speak")
+    voice_p.set_defaults(func=cmd_voice)
+
     goal_p = sub.add_parser(
         "goal", help="Durable goals and tracked commitments")
     _add_global_args(goal_p, suppress=True)
@@ -2781,7 +3090,7 @@ def _dispatch(args) -> int:
                         "worktree", "background-worker", "inbox",
                         "search", "journey", "learn", "reflect",
                         "curator", "trajectory", "profile", "cron",
-                        "gateway", "recipe", "mcp", "plugins", "browser", "goal",
+                        "gateway", "recipe", "mcp", "plugins", "browser", "vault", "voice", "goal",
                         "artifact", "connector", "notify"):
         if not hasattr(args, "task"):
             args.task = ""

@@ -32,7 +32,7 @@ open equivalent.
 | Muse | Styx | Status |
 | --- | --- | --- |
 | Real browser: navigate, snapshot refs, click, type, screenshot, console, tabs | browser tool over CDP, stdlib only | done |
-| Browser sign-in with saved logins | persistent browser profile; no credential vault yet | partial |
+| Browser sign-in with saved logins | persistent profile plus encrypted credential vault (`styx vault`), approval-gated fill_credential, secret never in card/log/result | done |
 | Long-running processes | process tool: start, poll, write, kill | done |
 | Shell, files, search | bash, read, edit, write, glob, grep with checkpoints | done |
 | Desktop app control | browser only; no OS-level mouse/keyboard outside the browser | planned |
@@ -51,7 +51,7 @@ open equivalent.
 | Notifications | notify queue, desktop /api/stack, gateway delivery | done |
 | Scheduled work and watches | cron jobs, hooks | done |
 | Side chats, group chats | sessions, profiles, Telegram gateway; WhatsApp seam | partial |
-| Voice notes and live voice | no TTS/STT yet; provider-pluggable design in ROADMAP | planned |
+| Voice notes and live voice | speak/transcribe tools via operator-configured TTS/STT commands, honest unconfigured error; no live voice | partial |
 | Avatar and identity | STYX.md, MEMORY.md, USER.md hierarchy; no avatar image | partial |
 | Reactions | none; terminal has no reaction surface | n/a |
 
@@ -81,12 +81,10 @@ open equivalent.
 
 ## Next stack work, in order
 
-1. Credential vault for browser sign-in (OS keychain where
-   available, encrypted file otherwise), approval-gated fill.
-2. Voice: pluggable TTS/STT providers, voice note files.
-3. Inline widget rendering in the desktop chat (HTML, list,
+1. Inline widget rendering in the desktop chat (HTML, list,
    agenda) reusing the artifact store.
-4. OS-level computer use beyond the browser, per-platform,
+2. OS-level computer use beyond the browser, per-platform,
    approval-gated per app.
-5. WhatsApp gateway implementation.
-6. Media generation connector pack.
+3. WhatsApp gateway implementation.
+4. Media generation connector pack.
+5. Live voice and bundled voice providers.

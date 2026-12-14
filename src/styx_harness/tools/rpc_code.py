@@ -146,13 +146,14 @@ def run_code_script(script: str, execute_tool, cwd: str,
         except Exception as exc:
             return {"ok": False, "data": {},
                     "error": "sandbox unavailable for code tool: %s" % exc}
-    env = dict(os.environ)
+    # Do not hand secrets to arbitrary script code: the same
+    # scrubbed environment sandboxed bash gets, HOME included.
+    # STYX_RPC_SCRIPT is added after scrubbing; it is the script
+    # itself, not a credential.
+    from styx_harness.sandbox import scrubbed_env
+
+    env = scrubbed_env(home=os.environ.get("HOME", "/tmp"))
     env["STYX_RPC_SCRIPT"] = script
-    # Do not hand provider keys to arbitrary script code.
-    for key in list(env):
-        if key.endswith("_API_KEY") or key in (
-                "ANTHROPIC_API_KEY", "STYX_API_KEY"):
-            del env[key]
     try:
         process = subprocess.Popen(
             argv, cwd=cwd, env=env,

@@ -40,8 +40,11 @@ HIGH_PATTERNS = [
     (re.compile(r"\bssh-keygen\b|\bgpg\b"), "credential or key material"),
     (re.compile(r"/etc/"), "system configuration path"),
     (re.compile(r"\.ssh/"), "SSH credential path"),
-    (re.compile(r"\.env\b"), "environment or credential file"),
+    (re.compile(r"\.env(?!\.(example|sample|template)\b)\b"),
+     "environment or credential file"),
     (re.compile(r"\bhistory\b"), "shell history, may contain secrets"),
+    (re.compile(r"(?:^|[;|&]\s*)(env|printenv|export\s+-p|set)(\s|$)"),
+     "environment dump, may contain secrets"),
     (re.compile(r"\beval\b|\bexec\b"), "dynamic code execution"),
     (re.compile(r"\$\([^)]*\)"), "subshell or command substitution"),
     (re.compile(r"`[^`]+`"), "backtick command substitution"),
@@ -200,6 +203,93 @@ def _is_git_push(command: str) -> bool:
     return "push" in _git_subcommands(command)
 
 
+# Credential paths a command may never read, even with approval
+# (Stage 9). The sandbox masks these stores and scrubs secret
+# environment variables; the classifier is the layer that also
+# holds when the sandbox dial is off. Private-key filenames and
+# credential-store directories are denied anywhere. A workspace
+# .env stays high-risk-with-approval (ordinary dev workflow), but
+# an .env outside the workspace, under home, or in a credential
+# directory (~/.hermes/.env) is denied outright.
+_CREDENTIAL_DIR_SEGMENTS = (
+    ".ssh", ".aws", ".gnupg", ".azure", ".kube",
+    ".password-store", ".styx",
+)
+_CREDENTIAL_FILE_NAMES = {
+    "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", "id_ecdsa_sk",
+    "id_ed25519_sk", ".git-credentials", ".netrc", "vault.json",
+    ".credentials.json",
+}
+_CREDENTIAL_PATH_PAIRS = (
+    (".config", "gcloud"), (".config", "gh"), (".docker", "config.json"),
+    (".hermes", ".env"), (".claude", ".credentials.json"),
+)
+
+
+def _credential_path_reason(command: str,
+                            workspace_root: str) -> str:
+    home = os.path.realpath(os.path.expanduser("~"))
+    root = os.path.realpath(workspace_root) if workspace_root else ""
+    for segment in _split_segments(command):
+        for raw in _tokenize(segment):
+            token = _clean_token(raw)
+            # --flag=value, VAR=value, and redirection prefixes
+            # still carry the path as the value part.
+            if "=" in token and not token.startswith("="):
+                token = token.split("=", 1)[1]
+            token = token.lstrip("<>")
+            if not token or token.startswith("-"):
+                continue
+            expanded = token
+            for prefix in ("~/", "$HOME/", "${HOME}/"):
+                if expanded.startswith(prefix):
+                    expanded = os.path.join(home, expanded[len(prefix):])
+                    break
+            else:
+                if expanded in ("~", "$HOME", "${HOME}"):
+                    continue
+            parts = [part for part in
+                     expanded.replace("\\", "/").split("/")
+                     if part not in ("", ".")]
+            if not parts:
+                continue
+            basename = parts[-1]
+            is_private_key = basename in _CREDENTIAL_FILE_NAMES \
+                and not basename.endswith(".pub")
+            in_credential_dir = any(
+                part in _CREDENTIAL_DIR_SEGMENTS for part in parts)
+            pair_hit = any(
+                tuple(parts[i:i + 2]) == pair
+                for pair in _CREDENTIAL_PATH_PAIRS
+                for i in range(len(parts) - 1))
+            # Where does this token resolve? Absolute and home
+            # paths resolve as written; relative paths resolve
+            # against the workspace root (the terminal cwd floor).
+            if os.path.isabs(expanded):
+                resolved = os.path.realpath(expanded)
+            elif root:
+                resolved = os.path.realpath(
+                    os.path.join(root, expanded))
+            else:
+                resolved = ""
+            outside = bool(resolved) and bool(root) and \
+                resolved != root and \
+                not resolved.startswith(root + os.sep)
+            under_home = bool(resolved) and \
+                (resolved == home
+                 or resolved.startswith(home + os.sep))
+            env_file = basename == ".env" or (
+                basename.startswith(".env.")
+                and not basename.endswith(
+                    (".example", ".sample", ".template")))
+            if is_private_key or in_credential_dir or pair_hit:
+                return ("credential path is hard-denied: %s" % token)
+            if env_file and (outside or under_home):
+                return ("credential path outside the workspace "
+                        "is hard-denied: %s" % token)
+    return ""
+
+
 def classify(command: str, workspace_root: str = "", allow_network: bool = False) -> Classification:
     text = command.strip()
     if not text:
@@ -215,6 +305,10 @@ def classify(command: str, workspace_root: str = "", allow_network: bool = False
     for pattern, reason in PROHIBITED_PATTERNS:
         if pattern.search(text):
             return Classification("high", [reason], prohibited=True)
+    credential_reason = _credential_path_reason(text, workspace_root)
+    if credential_reason:
+        return Classification("high", [credential_reason],
+                              prohibited=True)
     reasons: list[str] = []
     # Absolute paths: check whether any absolute path escapes the workspace.
     outside = False

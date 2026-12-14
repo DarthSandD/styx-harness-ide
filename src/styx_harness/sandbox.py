@@ -17,6 +17,20 @@ Two bubblewrap details worth knowing:
 - --unshare-user-try is always passed. Unprivileged users need a user
   namespace for the mounts, and when the harness itself runs as root the
   network namespace cannot be set up without one.
+Credential hiding (Stage 9, matching the Claude Code sandbox
+stance): a sandboxed command must not read the operator's
+credential stores even when the workspace is the home directory.
+Known credential paths under home (~/.ssh, ~/.aws, ~/.gnupg,
+cloud CLI config, ~/.hermes/.env, the Styx profile home with the
+vault, and friends) are masked in bubblewrap (empty read-only
+tmpfs over directories, /dev/null over files) and denied in the
+macOS profile. The environment handed to a sandboxed command is
+scrubbed of secret-shaped variables (see scrubbed_env), and the
+policy classifier hard-denies credential-path reads outside the
+workspace, so the layers agree. Sandbox off means none of this:
+approvals and the classifier still apply, and the plan label
+says isolation is off.
+
 - A fresh proc mount is preferred, but some container setups mask parts
   of /proc, which makes mounting a new proc fail when pid and user
   namespaces are combined. plan() probes once with a trivial command and,
@@ -27,6 +41,7 @@ Two bubblewrap details worth knowing:
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -35,6 +50,73 @@ from dataclasses import dataclass
 MODES = ("off", "workspace-write", "read-only")
 
 _SYSTEM_DIRS = ("/usr", "/lib", "/lib64", "/bin", "/sbin", "/etc")
+
+# Credential stores under the operator home, relative to home.
+# Directories get an empty read-only mask; files get /dev/null.
+_CREDENTIAL_HOME_DIRS = (
+    ".ssh", ".aws", ".gnupg", ".azure", ".kube", ".docker",
+    ".config/gcloud", ".config/gh", ".config/hub",
+    ".password-store", ".local/share/keyrings",
+    "Library/Keychains",
+)
+_CREDENTIAL_HOME_FILES = (
+    ".env", ".netrc", ".npmrc", ".pypirc", ".git-credentials",
+    ".hermes/.env", ".claude/.credentials.json",
+    ".config/claude/.credentials.json",
+)
+
+# Environment variables a sandboxed command never receives: exact
+# names plus secret-shaped patterns. PATH, LANG, TERM, and other
+# ordinary variables pass through; HOME is reset by the caller.
+_SECRET_ENV_EXACT = {
+    "SSH_AUTH_SOCK", "GPG_AGENT_INFO", "GNUPGHOME",
+    "GOOGLE_APPLICATION_CREDENTIALS", "AWS_SESSION_TOKEN",
+    "STYX_VAULT_PASSPHRASE", "STYX_VAULT_PASSPHRASE_FILE",
+}
+_SECRET_ENV_RE = re.compile(
+    r"(?i)(api[_-]?key|access[_-]?key|secret|token|password|passwd|"
+    r"credential|private[_-]?key|auth|session|cookie|bearer|"
+    r"^AWS_|^AZURE_|^GCP_|^GOOGLE_.*(KEY|CREDENTIAL)|"
+    r"^(GH|GITHUB|GITLAB|NPM|PYPI|DOCKER|KUBE)_)")
+
+
+def credential_paths(home=None, extra=()) -> list:
+    """Absolute credential paths to hide from sandboxed commands.
+
+    ``extra`` carries operator paths the sandbox cannot guess,
+    notably the Styx profile home (vault.json lives there).
+    """
+    home_dir = os.path.abspath(os.path.expanduser(
+        str(home))) if home else os.path.expanduser("~")
+    paths = [os.path.join(home_dir, rel)
+             for rel in _CREDENTIAL_HOME_DIRS + _CREDENTIAL_HOME_FILES]
+    paths.append(os.path.join(home_dir, ".styx"))
+    for item in extra or ():
+        if item:
+            paths.append(os.path.abspath(os.path.expanduser(str(item))))
+    seen = []
+    for path in paths:
+        if path not in seen:
+            seen.append(path)
+    return seen
+
+
+def is_secret_env_name(name: str) -> bool:
+    return name in _SECRET_ENV_EXACT or bool(_SECRET_ENV_RE.search(name))
+
+
+def scrubbed_env(environ=None, home: str = "/tmp") -> dict:
+    """Environment for a sandboxed command: no secret-shaped vars.
+
+    HOME points at the sandbox tmp home so tools that resolve
+    ~/.ssh and friends land in the empty masked home, not the
+    operator's. Everything non-secret passes through unchanged.
+    """
+    source = os.environ if environ is None else environ
+    env = {k: v for k, v in source.items()
+           if not is_secret_env_name(k)}
+    env["HOME"] = home
+    return env
 
 
 class SandboxUnavailable(Exception):
@@ -53,7 +135,8 @@ class Sandbox:
     """Builds argv lists that run a shell command under the chosen mode."""
 
     def __init__(self, mode: str = "off", workspace=".",
-                 allow_network: bool = False, required: bool = False):
+                 allow_network: bool = False, required: bool = False,
+                 home=None, extra_credential_paths=()):
         if mode not in MODES:
             raise ValueError(
                 f"invalid sandbox mode {mode!r}: expected one of {MODES}")
@@ -61,6 +144,10 @@ class Sandbox:
         self.workspace = os.path.abspath(os.fspath(workspace))
         self.allow_network = bool(allow_network)
         self.required = bool(required)
+        self.home = (os.path.abspath(os.path.expanduser(str(home)))
+                     if home else os.path.expanduser("~"))
+        self.extra_credential_paths = tuple(
+            extra_credential_paths or ())
         self._plan = None
         self._proc_fallback = False
 
@@ -82,7 +169,8 @@ class Sandbox:
             else:
                 reach = "the workspace is read-only and only /tmp is writable"
             label = (f"sandbox {self.mode} via bubblewrap ({network}): "
-                     f"{reach}")
+                     f"{reach}; credential paths masked and secret "
+                     f"environment scrubbed")
             if self._proc_fallback:
                 label += ("; host /proc is bound read-only because a fresh "
                           "proc mount is unavailable here")
@@ -96,7 +184,8 @@ class Sandbox:
             plan = SandboxPlan(
                 mode=self.mode, backend="sandbox-exec", available=True,
                 label=(f"sandbox {self.mode} via sandbox-exec ({network}): "
-                       f"{reach}"))
+                       f"{reach}; credential paths denied and secret "
+                       f"environment scrubbed"))
         else:
             plan = SandboxPlan(
                 mode=self.mode, backend="none", available=False,
@@ -149,6 +238,16 @@ class Sandbox:
             lines.append(
                 "(allow file-write* (subpath \"/tmp\") "
                 "(subpath \"/private/tmp\"))")
+        # Credential hiding: SBPL is last-match-wins, so these
+        # denies come last, after the broad read allow and any
+        # workspace write allow, carving the credential stores
+        # back out even when the workspace is the home directory.
+        for path in credential_paths(
+                self.home, self.extra_credential_paths):
+            lines.append(
+                f"(deny file-read* file-write* "
+                f"(subpath \"{_sbpl_string(path)}\") "
+                f"(literal \"{_sbpl_string(path)}\"))")
         if self.allow_network:
             lines.append("(allow network*)")
         else:
@@ -192,10 +291,53 @@ class Sandbox:
             argv += ["--bind", self.workspace, self.workspace]
         else:
             argv += ["--ro-bind", self.workspace, self.workspace]
+        argv += self._credential_mask_args()
         argv += ["--chdir", self._resolve_cwd(cwd),
                  "--setenv", "HOME", "/tmp",
                  "sh", "-c", command]
         return argv
+
+    def _credential_mask_args(self) -> list:
+        """Bubblewrap masks for credential paths in the sandbox view.
+
+        Only paths that would otherwise be visible need masking:
+        under the workspace bind or a system bind. A credential
+        path elsewhere is simply not mounted. Only existing paths
+        are masked, because masking a missing directory would
+        create it on the host workspace as a side effect; a
+        missing path has nothing to hide.
+        """
+        visible_roots = [self.workspace] + [
+            path for path in _SYSTEM_DIRS if os.path.exists(path)]
+        args = []
+        for path in credential_paths(
+                self.home, self.extra_credential_paths):
+            if path == self.workspace:
+                continue
+            if not any(path == root
+                       or path.startswith(root + os.sep)
+                       for root in visible_roots):
+                continue
+            if os.path.isdir(path):
+                args += ["--tmpfs", path, "--remount-ro", path]
+            elif os.path.exists(path):
+                args += ["--ro-bind", "/dev/null", path]
+        return args
+
+    def command_env(self, environ=None) -> dict:
+        """Environment for a command under this sandbox dial.
+
+        Mode off passes the operator environment through (the
+        plan label says isolation is off); any sandbox mode
+        scrubs secret-shaped variables, including when the
+        backend is missing and the command runs unsandboxed with
+        a warning label, so the fallback never leaks more than
+        the real sandbox would.
+        """
+        if self.mode == "off":
+            source = os.environ if environ is None else environ
+            return dict(source)
+        return scrubbed_env(environ)
 
     def _probe_fresh_proc(self) -> bool:
         """True when bubblewrap can mount a fresh /proc in this setup."""

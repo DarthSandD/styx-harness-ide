@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.4.0
+
+Stage 9 parity program: audit and benchmark against Claude Code
+2.1.346 and Hermes Agent 1.0.3, plus the top feasible fixes.
+
+- PARITY-LATEST.md: feature-by-feature audit from primary
+  sources with ranked gaps. bench/: same-task benchmark runner
+  and real results (Styx vs Claude Code 2.1.346 vs Hermes 1.0.3,
+  one run per cell, route and blockers recorded honestly).
+- Credential vault: encrypted-at-rest store in the Styx home,
+  `styx vault add|list|remove`, browser `fill_credential` with
+  exact approval on every fill; the secret never appears in an
+  approval card, log, or tool result.
+- Sandbox credential hiding: sandboxed commands cannot read
+  SSH/cloud/agent credential paths, secret-shaped environment
+  variables are scrubbed, and the policy classifier hard-denies
+  credential-path reads.
+- Crash-resumable subagents and background tasks: interrupted
+  children resume with their stored restrictions as the ceiling.
+- Voice seam: `speak`/`transcribe` tools and `styx voice` via
+  operator-configured TTS/STT commands, no bundled keys.
+
 ## 0.3.0
 
 Stage 8 wrapper stack: the Muse-style product surfaces on the

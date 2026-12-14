@@ -95,8 +95,9 @@ WEB_TOOLS = {"web_fetch", "web_search"}
 DELEGATION_TOOLS = {"delegate", "code"}
 COMPUTER_TOOLS = {"browser", "process"}
 STACK_TOOLS = {"todo", "goal", "artifact", "notify", "connector"}
+VOICE_TOOLS = {"speak", "transcribe"}
 KNOWN_TOOLS = FILE_TOOLS | {"bash"} | WEB_TOOLS | DELEGATION_TOOLS \
-    | COMPUTER_TOOLS | STACK_TOOLS
+    | COMPUTER_TOOLS | STACK_TOOLS | VOICE_TOOLS
 CONTEXT_TOOL_NAMES = {"skill", "tool_search", "mcp_call",
                       "memory_propose", "skill_propose",
                       "session_search"}
@@ -108,7 +109,7 @@ MAX_CHILD_SUMMARY_CHARS = 8000
 _OBSERVE_READ_ONLY = {
     "ls", "cat", "pwd", "echo", "head", "tail", "wc", "grep", "rg",
     "find", "file", "stat", "du", "df", "which", "whoami", "date",
-    "env", "printenv", "tree",
+    "tree",
 }
 _OBSERVE_GIT_READ_ONLY = {"status", "diff", "log", "show", "branch", "rev-parse"}
 
@@ -165,7 +166,16 @@ class AgentRuntime:
                                            False)),
                 network_blocked_reason=self._sandbox_network_block(),
                 max_output_chars=config.max_output_chars,
-                profile_dir=profile_dir)
+                profile_dir=profile_dir,
+                styx_home=str(getattr(config, "styx_home", "") or ""),
+                vault_passphrase_env=str(getattr(
+                    config, "vault_passphrase_env", "") or ""),
+                vault_passphrase_file=str(getattr(
+                    config, "vault_passphrase_file", "") or ""))
+        from styx_harness.voice import VoiceOptions
+
+        self.voice_options = VoiceOptions.from_config(
+            config, workspace=getattr(workspace, "root", str(workspace)))
         self.registry = build_native_registry(
             workspace, terminal, max_output_chars=config.max_output_chars,
             web_options=self.web_options,
@@ -175,7 +185,8 @@ class AgentRuntime:
                 "data_dir": config.data_dir,
                 "styx_home": str(getattr(config, "styx_home", "") or ""),
                 "session_id": str(session.get("id") or ""),
-            })
+            },
+            voice_options=self.voice_options)
         # Kept for callers that inspected the old attribute.
         self.file_tools = {name: self.registry.get(name) for name in sorted(FILE_TOOLS)}
         self.event_log_path = os.path.join(config.data_dir, "events.sqlite3")
@@ -728,6 +739,18 @@ class AgentRuntime:
                     # Approving page code means seeing the code.
                     detail["diff"] = str(
                         args.get("expression", ""))[:cap]
+                elif action == "fill_credential":
+                    # Name, field, and target only. The secret is
+                    # read from the vault inside the tool and never
+                    # reaches this card.
+                    detail["diff"] = (
+                        "fill credential %r (%s) into %s; the "
+                        "secret stays in the vault and is never "
+                        "shown" % (
+                            args.get("credential", ""),
+                            args.get("field") or "password",
+                            args.get("ref") or args.get("selector")
+                            or "focused element"))
                 elif action == "type":
                     # Never show typed text on a card or in the log;
                     # the target and length are the exact detail.
@@ -749,6 +772,15 @@ class AgentRuntime:
                 if name == "connector" and action == "call":
                     detail["diff"] += " " + str(
                         args.get("operation", ""))
+            elif name == "speak":
+                # The human approves exactly what will be spoken.
+                detail["diff"] = "speak: %s" % redact_text(
+                    str(args.get("text", "")))[:cap]
+                if args.get("output_path"):
+                    detail["path"] = str(args["output_path"])
+            elif name == "transcribe":
+                detail["path"] = str(args.get("path", ""))
+                detail["diff"] = "transcribe %s" % args.get("path", "")
             elif name == "process":
                 detail["diff"] = "$ %s" % str(
                     args.get("command")
@@ -1093,6 +1125,8 @@ class AgentRuntime:
             return self._execute_process(call, tool, args)
         if name in STACK_TOOLS:
             return self._execute_stack(call, tool, name, args)
+        if name in VOICE_TOOLS:
+            return self._execute_voice(call, tool, name, args)
         if name in ("edit", "write"):
             mode = self._permission_mode()
             if mode in ("observe", "plan"):
@@ -1293,6 +1327,61 @@ class AgentRuntime:
         result = self._run_tool(tool, args)
         return result, "ok" if result["ok"] else "error"
 
+    def _execute_voice(self, call: dict, tool, name: str,
+                       args: dict) -> tuple[dict, str]:
+        """Voice tools through rules, mode, exact approval.
+
+        Both run an operator-configured command, so plan and
+        observe modes block them and auto-approve settings never
+        wave them through (force=True). speak binds to a hash of
+        the exact text plus output path; the card shows the text.
+        transcribe binds to the exact audio path.
+        """
+        mode = self._permission_mode()
+        if mode in ("observe", "plan"):
+            error = ("%s mode: %s is blocked (it runs an "
+                     "operator-configured command)" % (mode, name))
+            self._record({"type": "policy_blocked",
+                          "command": name, "risk_level": "medium",
+                          "reasons": ["%s mode" % mode],
+                          "error": error})
+            return self._blocked_result(error), "blocked"
+        if name == "speak":
+            digest = hashlib.sha256(
+                str(args.get("text") or "").encode("utf-8")
+            ).hexdigest()[:16]
+            key = "speak sha256:%s %s" % (
+                digest, args.get("output_path") or "aloud")
+            subject = "speak"
+            reasons = ["speak %d chars through the configured "
+                       "TTS command"
+                       % len(str(args.get("text") or ""))]
+        else:
+            key = "transcribe %s" % args.get("path", "")
+            subject = str(args.get("path", ""))
+            reasons = ["transcribe %s through the configured "
+                       "STT command" % subject]
+        decision, rule = self._rule_decision(name, subject)
+        if decision == "deny":
+            return self._blocked_result(
+                "permission rule denied: %s" % rule), "blocked"
+        allowed, outcome = self._approve_exact(
+            call, key, "medium", reasons, force=True)
+        if not allowed:
+            if outcome == "cancel":
+                return self._blocked_result("cancelled by user"), "cancel"
+            if outcome == "rejected":
+                self._record({"type": "approval_rejected",
+                              "command": key, "risk_level": "medium",
+                              "reasons": reasons})
+                return self._blocked_result(
+                    "approval rejected for %s" % key), "rejected"
+            return self._blocked_result(
+                "approval required for %s; no approval callback"
+                % key), "blocked"
+        result = self._run_tool(tool, args)
+        return result, "ok" if result["ok"] else "error"
+
     def _execute_browser(self, call: dict, tool, args: dict) -> tuple[dict, str]:
         """Browser use through rules, mode, sandbox, exact approval.
 
@@ -1341,6 +1430,43 @@ class AgentRuntime:
                 if not allowed:
                     return self._blocked_result(
                         "approval rejected for browser %s" % action), outcome
+            result = self._run_tool(tool, args)
+            return result, "ok" if result["ok"] else "error"
+        if action == "fill_credential":
+            # Exact approval on every fill, bound to origin +
+            # credential name only. force=True: auto-approve
+            # settings and permission allow rules never wave a
+            # credential fill through; a deny rule still blocks.
+            # The tool re-checks the origin against the vault
+            # binding at fill time.
+            origin = tool.session.current_origin()
+            name = str(args.get("credential") or "")
+            key = "browser fill_credential %s %s" % (
+                origin or "no page open", name)
+            decision, rule = self._rule_decision("browser", origin)
+            if decision == "deny":
+                return self._blocked_result(
+                    "permission rule denied: %s" % rule), "blocked"
+            allowed, outcome = self._approve_exact(
+                call, key, "high",
+                ["fill credential %r on %s; the secret is typed "
+                 "from the vault and never shown"
+                 % (name, origin or "no page open")],
+                force=True)
+            if not allowed:
+                if outcome == "cancel":
+                    return self._blocked_result(
+                        "cancelled by user"), "cancel"
+                if outcome == "rejected":
+                    self._record({
+                        "type": "approval_rejected", "command": key,
+                        "risk_level": "high",
+                        "reasons": ["credential fill rejected"]})
+                    return self._blocked_result(
+                        "approval rejected for %s" % key), "rejected"
+                return self._blocked_result(
+                    "approval required for %s; no approval "
+                    "callback" % key), "blocked"
             result = self._run_tool(tool, args)
             return result, "ok" if result["ok"] else "error"
         if action == "evaluate":
@@ -1535,6 +1661,13 @@ class AgentRuntime:
                 "depth is assigned by the harness: this child would "
                 "run at depth %d, not %d"
                 % (self.depth + 1, envelope["depth"])), "error"
+        resume_session = None
+        if envelope.get("resume_session_id"):
+            resume_session, error = self._load_resume_session(
+                envelope)
+            if error:
+                return self._blocked_result(error), "blocked"
+            envelope = resume_session.pop("_envelope")
         profile = self.profiles.get(envelope["profile"])
         if profile is None:
             return self._blocked_result(
@@ -1581,9 +1714,54 @@ class AgentRuntime:
                     return self._blocked_result("cancelled by user"), "cancel"
                 return self._blocked_result(
                     "approval rejected for %s" % key), "rejected"
-        return self._run_child(envelope, profile)
+        return self._run_child(envelope, profile,
+                               resume_session=resume_session)
 
-    def _run_child(self, envelope: dict, profile) -> tuple[dict, str]:
+    def _load_resume_session(self, envelope: dict):
+        """Stored child session + envelope for a delegate resume.
+
+        Only this session's own children resume through the
+        delegate tool; a human resumes any child from the CLI
+        (`styx agents resume`), which restores the same stored
+        restrictions. The stored envelope wins over new arguments
+        except the objective, which becomes the continuation
+        instruction, so resume can never widen tools or paths.
+        """
+        child_id = envelope["resume_session_id"]
+        try:
+            stored = self.sessions.load(child_id)
+        except Exception:
+            return None, ("no child session %r to resume" % child_id)
+        state = stored.get("delegate_state") or {}
+        if not state:
+            return None, (
+                "session %r has no delegate state; it was not a "
+                "subagent child (use `styx sessions resume` for a "
+                "root session)" % child_id)
+        if stored.get("parent_session_id") != self.session.get("id"):
+            return None, (
+                "child session %r belongs to another parent; "
+                "resume it from the CLI with `styx agents resume "
+                "%s`" % (child_id, child_id))
+        if state.get("status") == "running" and \
+                child_id in getattr(self, "_resuming_children", set()):
+            return None, "child session %r is already resuming" % child_id
+        merged = dict(state.get("envelope") or {})
+        merged["objective"] = envelope["objective"] or (
+            "Continue the interrupted objective from where it "
+            "stopped. Check current state before repeating any "
+            "side effect, then finish: %s"
+            % merged.get("objective", ""))
+        merged["resume_session_id"] = child_id
+        # Stored restrictions are the ceiling.
+        merged["allowed_tools"] = list(state.get("tools") or [])
+        merged["allowed_paths"] = list(
+            state.get("allowed_paths") or [])
+        stored["_envelope"] = merged
+        return stored, ""
+
+    def _run_child(self, envelope: dict, profile,
+                   resume_session: dict | None = None) -> tuple[dict, str]:
         from dataclasses import replace as _replace
 
         from styx_harness.delegation import intersect_mode, intersect_tools
@@ -1591,11 +1769,21 @@ class AgentRuntime:
         from styx_harness.sandbox import Sandbox
 
         started = time.monotonic()
-        child_id = uuid.uuid4().hex[:12]
+        resume_state = (resume_session or {}).get(
+            "delegate_state") or {}
+        child_id = (str(resume_session.get("id"))
+                    if resume_session else uuid.uuid4().hex[:12])
         isolation = envelope["isolation"] or profile.isolation or "none"
         worktree_record = None
         child_root = self.workspace.root
-        if isolation == "worktree":
+        if resume_session:
+            # Resume in the child's original workspace (its
+            # worktree when isolated), never a fresh checkout.
+            isolation = resume_state.get("isolation") or "none"
+            stored_root = str(resume_state.get("workspace") or "")
+            if stored_root and os.path.isdir(stored_root):
+                child_root = stored_root
+        if isolation == "worktree" and not resume_session:
             from styx_harness.worktree import create_isolation
 
             try:
@@ -1685,7 +1873,9 @@ class AgentRuntime:
                 self.config.allow_network)),
             required=bool(getattr(
                 parent_sandbox, "required",
-                self.config.sandbox_required)))
+                self.config.sandbox_required)),
+            extra_credential_paths=[
+                str(getattr(self.config, "styx_home", "") or "")])
         child_terminal = TerminalTool(
             child_workspace,
             timeout_seconds=self.config.command_timeout_seconds,
@@ -1702,8 +1892,12 @@ class AgentRuntime:
         child_policy = PolicyEngine(
             child_root, child_approvals,
             allow_network=self.config.allow_network)
-        child_session = self.sessions.new_session(
-            envelope["objective"], session_id=child_id)
+        if resume_session:
+            child_session = resume_session
+            child_session.pop("_envelope", None)
+        else:
+            child_session = self.sessions.new_session(
+                envelope["objective"], session_id=child_id)
         child_session["parent_session_id"] = self.session.get("id", "")
         child_session["profile"] = profile.name
         # The isolated Stage 5 profile travels with every subagent;
@@ -1711,6 +1905,26 @@ class AgentRuntime:
         child_session["styx_profile"] = getattr(
             self.config, "profile", "default")
         child_session["depth"] = self.depth + 1
+        # Crash-resumable delegate state: everything needed to
+        # continue this child with the same restrictions, saved
+        # before it runs and updated when it finishes. Messages
+        # persist per turn via _sync_session.
+        child_session["delegate_state"] = {
+            "envelope": {k: v for k, v in envelope.items()
+                         if k != "resume_session_id"},
+            "profile": profile.name,
+            "parent_session_id": self.session.get("id", ""),
+            "workspace": child_root,
+            "permission_mode": effective_mode,
+            "tools": list(child_tools),
+            "allowed_paths": list(envelope["allowed_paths"]),
+            "depth": self.depth + 1,
+            "isolation": isolation,
+            "status": "running",
+            "resume_count": int(
+                resume_state.get("resume_count", 0) or 0)
+                + (1 if resume_session else 0),
+        }
         self.sessions.save(child_session)
 
         child_engine = None
@@ -1753,7 +1967,7 @@ class AgentRuntime:
                 "Allowed paths: %s. File tools outside these "
                 "prefixes are blocked."
                 % ", ".join(envelope["allowed_paths"]))
-        if isolation == "worktree":
+        if isolation == "worktree" and not resume_session:
             contract.append(
                 "You are working in an isolated %s at %s. Edits "
                 "land there, not in the parent workspace; merge-back "
@@ -1772,6 +1986,14 @@ class AgentRuntime:
         if "delegate" in child_tools:
             contract.append(self.profiles.render_index())
         system_extra = "\n\n".join(part for part in contract if part)
+        # Persist the contract too, so a CLI resume after a crash
+        # restores the same child instructions, not a bare task.
+        try:
+            child_session["delegate_state"]["system_extra"] = \
+                system_extra
+            self.sessions.save(child_session)
+        except Exception:
+            pass
 
         task_parts = ["Objective: %s" % envelope["objective"]]
         if envelope["context"]:
@@ -1837,8 +2059,17 @@ class AgentRuntime:
         try:
             deadline = started + child_time_cap \
                 if budget["time_seconds"] else None
+            resume_messages = None
+            if resume_session:
+                from styx_harness.sessions.manager import (
+                    repair_messages)
+
+                resume_messages, _repairs = repair_messages(
+                    child_session.get("messages"))
+                if not resume_messages:
+                    resume_messages = None
             result, timed_out = self._run_child_once(
-                child, child_task, None, deadline)
+                child, child_task, resume_messages, deadline)
             if envelope["output_schema"] is not None \
                     and result is not None \
                     and result.get("status") == "finished":
@@ -1867,6 +2098,14 @@ class AgentRuntime:
             if child_engine is not None:
                 child_engine.close()
         duration = round(time.monotonic() - started, 3)
+        try:
+            final_status = (result or {}).get("status", "stopped")
+            child_session["delegate_state"]["status"] = final_status
+            child_session["delegate_state"]["system_extra"] = \
+                system_extra
+            self.sessions.save(child_session)
+        except Exception:
+            pass
         if result is None:
             status = "stopped"
             summary = ("child stopped: time budget exceeded "
@@ -2702,6 +2941,11 @@ class AgentRuntime:
             self._append_event("user_message",
                                {"content": task, "text": task})
         self.state.messages = messages
+        # Persist before the first provider call and after every
+        # assistant turn, so a crash at any point leaves a
+        # resumable session (repair_messages fills any tool
+        # results the crash ate).
+        self._sync_session(messages)
         if not self._started:
             self._started = True
             self._append_event("session_started", {
@@ -2835,6 +3079,7 @@ class AgentRuntime:
                 continue
 
             budget = self._budget_exceeded()
+            self._sync_session(messages)
             self._execute_batch(turn["calls"], messages, ask_callback,
                                 budget_reason=budget)
             # Just-in-time subdirectory instructions: when a tool

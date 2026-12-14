@@ -44,6 +44,12 @@ UNTRUSTED_BLOCKED_KEYS = (
     # browser/process tools on.
     "browser_enabled", "browser_executable", "browser_cdp_url",
     "browser_headless", "process_enabled",
+    # Stage 9 vault + voice: an untrusted repo must not point the
+    # vault at its own passphrase source or register a voice
+    # command (which is operator command execution by design).
+    "vault_passphrase_env", "vault_passphrase_file", "vault",
+    "voice_tts_command", "voice_stt_command",
+    "voice_timeout_seconds", "voice",
 )
 
 

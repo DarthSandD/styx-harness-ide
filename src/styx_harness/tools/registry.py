@@ -24,7 +24,9 @@ from styx_harness.tools.files import (
 )
 from styx_harness.tools.browser import BrowserOptions, BrowserTool
 from styx_harness.tools.process_tool import ProcessTool
+from styx_harness.tools.voice_tool import SpeakTool, TranscribeTool
 from styx_harness.tools.web import WebFetchTool, WebOptions, WebSearchTool
+from styx_harness.voice import VoiceOptions
 from styx_harness.stack import build_stack_tools
 
 
@@ -152,7 +154,8 @@ def build_native_registry(workspace, terminal, state=None,
                           web_options: WebOptions | None = None,
                           browser_options: BrowserOptions | None = None,
                           process_enabled: bool = True,
-                          stack_options: dict | None = None) -> ToolRegistry:
+                          stack_options: dict | None = None,
+                          voice_options: VoiceOptions | None = None) -> ToolRegistry:
     """Build the native registry around one shared FileState.
 
     Web tools are always registered; whether they may reach the
@@ -184,6 +187,12 @@ def build_native_registry(workspace, terminal, state=None,
         registry.register(BrowserTool(browser_options))
     if terminal is not None and process_enabled:
         registry.register(ProcessTool(terminal, max_output_chars))
+    # Stage 9 voice seam. Registered even when unconfigured, so
+    # the model gets the honest not-configured error and the
+    # operator hint instead of a missing tool.
+    if voice_options is not None:
+        registry.register(SpeakTool(voice_options))
+        registry.register(TranscribeTool(voice_options))
     # Stage 8 wrapper stack: todo, goal, artifact, notify, connector.
     if stack_options:
         for tool in build_stack_tools(

@@ -5,7 +5,12 @@ entry point (`styx background-worker <id>`), so it survives the
 starting CLI exiting. State lives under
 <data_dir>/background/<id>.json plus an output log and a heartbeat
 file the worker touches while it runs. The supervisor commands
-(list, status, output, cancel) read and act on that state; status
+(list, status, output, cancel, resume) read and act on that
+state; resume restarts a failed, stalled-out, cancelled, or
+completed session as a new background session that continues the
+same agent session (sessions resume) when its messages were
+persisted, and honestly reruns the original task when they were
+not. Status
 reports "stalled" when the process is alive but the heartbeat is
 older than the threshold, and "failed" when the process died
 without recording completion. Completion is also appended to the
@@ -127,7 +132,9 @@ def list_states(data_dir: str,
 
 
 def start_background(data_dir: str, inner_argv: list,
-                     task: str = "", profile: str = "default") -> dict:
+                     task: str = "", profile: str = "default",
+                     session_id: str = "",
+                     resume_of: str = "") -> dict:
     """Spawn the detached worker. inner_argv is a styx CLI argv
     (for example ["run", "--task", ..., "--workspace", ...])."""
     background_id = uuid.uuid4().hex[:12]
@@ -146,6 +153,10 @@ def start_background(data_dir: str, inner_argv: list,
         "created_at": _now(),
         "pid": None,
         "exit_code": None,
+        # The agent session this worker runs, known up front so
+        # resume can continue the same conversation after a crash.
+        "session_id": session_id,
+        "resume_of": resume_of,
     }
     save_state(data_dir, state)
     with open(heartbeat_path, "w", encoding="utf-8") as handle:
@@ -174,6 +185,107 @@ def start_background(data_dir: str, inner_argv: list,
     state["started_at"] = _now()
     save_state(data_dir, state)
     return state
+
+
+# Global CLI flags a resumed argv may carry over from the
+# original run argv. Anything else (run-only flags such as
+# --output-format) is dropped, because the resume argv targets
+# `sessions resume`, which does not define them.
+_RESUME_VALUE_FLAGS = {
+    "--profile", "--workspace", "--data-dir", "--provider",
+    "--model", "--base-url", "--config", "--permission-mode",
+    "--sandbox", "--terminal-backend", "--docker-image",
+    "--ssh-target", "--browser-executable", "--browser-cdp-url",
+    "--search-api-url", "--reflection-mode", "--mock-script",
+    "--max-iterations", "--max-tokens", "--max-tool-calls",
+    "--max-total-tokens", "--max-cost-usd", "--stuck-repeat-limit",
+    "--max-delegation-depth", "--max-parallel-children",
+}
+_RESUME_BOOL_FLAGS = {
+    "--auto-approve-medium", "--auto-approve-high",
+    "--allow-network", "--no-stream", "--interactive",
+    "--sandbox-required", "--trust-workspace",
+    "--web-allow-private", "--no-delegation", "--no-code-tool",
+    "--no-browser", "--browser-headed", "--no-process",
+}
+DEFAULT_RESUME_TASK = (
+    "Continue the interrupted task from where it stopped. Check "
+    "the current state of the workspace before repeating any "
+    "side effect, then finish the original objective.")
+
+
+def _carry_over_flags(argv: list) -> list:
+    carried = []
+    index = 0
+    while index < len(argv):
+        token = argv[index]
+        if token in _RESUME_VALUE_FLAGS and index + 1 < len(argv):
+            carried += [token, argv[index + 1]]
+            index += 2
+        elif token in _RESUME_BOOL_FLAGS:
+            carried.append(token)
+            index += 1
+        else:
+            index += 1
+    return carried
+
+
+def resume_background(data_dir: str, background_id: str,
+                      task: str = "") -> dict:
+    """Restart an interrupted background session as a new one.
+
+    When the original agent session persisted messages, the new
+    worker runs `sessions resume` on that same session, so the
+    conversation continues. When it did not (crash before the
+    first sync, or a state file from before session ids were
+    recorded), the original task reruns from scratch and the
+    returned state says mode="rerun" instead of pretending.
+    A session that is still running or stalled-but-alive is
+    refused: cancel it first, so two workers never share one
+    agent session.
+    """
+    state = load_state(data_dir, background_id)
+    view = refresh_status(data_dir, state)
+    if view["status"] in ("running", "stalled", "starting"):
+        raise ValueError(
+            "background session %s is %s; cancel it before "
+            "resuming so two workers never share one session"
+            % (background_id, view["status"]))
+    argv = list(state.get("argv") or [])
+    if not argv:
+        raise ValueError(
+            "background session %s recorded no command to resume"
+            % background_id)
+    prompt = task.strip() or DEFAULT_RESUME_TASK
+    session_id = str(state.get("session_id") or "")
+    session_messages = []
+    if session_id:
+        session_path = os.path.join(
+            data_dir, "sessions",
+            "%s.json" % _safe_id(session_id))
+        try:
+            with open(session_path, "r", encoding="utf-8") as handle:
+                session_messages = json.load(handle).get(
+                    "messages") or []
+        except (OSError, ValueError):
+            session_messages = []
+    if session_id and session_messages:
+        inner = ["sessions", "resume", session_id,
+                 "--task", prompt] + _carry_over_flags(argv)
+        mode = "session"
+    else:
+        inner = list(argv)
+        if task.strip() and "--task" in inner:
+            inner[inner.index("--task") + 1] = prompt
+        mode = "rerun"
+    new_state = start_background(
+        data_dir, inner,
+        task=state.get("task", ""),
+        profile=state.get("styx_profile", "default"),
+        session_id=session_id, resume_of=background_id)
+    new_state["resume_mode"] = mode
+    save_state(data_dir, new_state)
+    return new_state
 
 
 def cancel_background(data_dir: str, background_id: str) -> dict:
@@ -258,6 +370,7 @@ def run_worker(data_dir: str, background_id: str, run_inner) -> int:
             "status": current.get("status"),
             "exit_code": exit_code,
             "task": current.get("task", ""),
+            "session_id": current.get("session_id", ""),
         })
     except Exception:
         pass

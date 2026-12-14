@@ -163,6 +163,18 @@ class StyxConfig:
     browser_cdp_url: str = ""
     browser_headless: bool = True
     process_enabled: bool = True
+    # Stage 9 credential vault + voice seam. The vault passphrase
+    # itself never lives in config: vault_passphrase_env names the
+    # environment variable holding it, vault_passphrase_file names
+    # a chmod-600 file. Voice commands are operator-configured
+    # argv templates (see voice.py); empty means unconfigured and
+    # the tools say so. All of these are blocked from untrusted
+    # workspace settings.
+    vault_passphrase_env: str = "STYX_VAULT_PASSPHRASE"
+    vault_passphrase_file: str = ""
+    voice_tts_command: str = ""
+    voice_stt_command: str = ""
+    voice_timeout_seconds: float = 120.0
 
     @classmethod
     def from_env(cls) -> "StyxConfig":
@@ -266,6 +278,19 @@ class StyxConfig:
                 "STYX_BROWSER_HEADLESS", defaults.browser_headless),
             process_enabled=_env_bool(
                 "STYX_PROCESS_ENABLED", defaults.process_enabled),
+            vault_passphrase_env=os.environ.get(
+                "STYX_VAULT_PASSPHRASE_ENV",
+                defaults.vault_passphrase_env),
+            vault_passphrase_file=os.environ.get(
+                "STYX_VAULT_PASSPHRASE_FILE",
+                defaults.vault_passphrase_file),
+            voice_tts_command=os.environ.get(
+                "STYX_VOICE_TTS_COMMAND", defaults.voice_tts_command),
+            voice_stt_command=os.environ.get(
+                "STYX_VOICE_STT_COMMAND", defaults.voice_stt_command),
+            voice_timeout_seconds=_env_float(
+                "STYX_VOICE_TIMEOUT_SECONDS",
+                defaults.voice_timeout_seconds),
         )
 
     def effective_model(self) -> str:

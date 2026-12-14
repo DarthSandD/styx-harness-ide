@@ -356,8 +356,13 @@ def normalize_envelope(args) -> dict:
         raise ValueError("delegate arguments must be an object")
     objective = str(args.get("objective") or args.get("task")
                     or "").strip()
-    if not objective:
+    resume_session_id = str(
+        args.get("resume_session_id") or "").strip()
+    if not objective and not resume_session_id:
         raise ValueError("delegate needs a non-empty objective")
+    if resume_session_id and not all(
+            c.isalnum() or c in "-_" for c in resume_session_id):
+        raise ValueError("resume_session_id is not a session id")
     profile_name = str(args.get("profile") or args.get("agent")
                        or "general").strip() or "general"
     budget_raw = args.get("budget") or {}
@@ -417,6 +422,7 @@ def normalize_envelope(args) -> dict:
         raise ValueError("depth must be a non-negative integer")
     return {
         "objective": objective,
+        "resume_session_id": resume_session_id,
         "context": str(args.get("context") or "").strip(),
         "profile": profile_name,
         "allowed_tools": allowed_tools,
@@ -446,7 +452,11 @@ DELEGATE_SCHEMA = {
             "a summary plus metadata, not its transcript. Batch "
             "several delegate calls in one turn to run children in "
             "parallel. Use explore for read-only investigation, "
-            "plan for a plan, general for bounded work."),
+            "plan for a plan, general for bounded work. To "
+            "continue an interrupted child of this session, pass "
+            "resume_session_id with its child_session_id; the "
+            "stored envelope, tools, and conversation are "
+            "restored, never widened."),
         "parameters": {
             "type": "object",
             "properties": {
@@ -473,8 +483,9 @@ DELEGATE_SCHEMA = {
                 "output_schema": {"type": "object"},
                 "verification": {"type": "string"},
                 "keep_worktree": {"type": "boolean"},
+                "resume_session_id": {"type": "string"},
             },
-            "required": ["objective"],
+            "required": [],
             "additionalProperties": False,
         },
     },

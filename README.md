@@ -26,7 +26,7 @@ styx --help
 From a release tarball:
 
 ```
-npm install -g ./styx-harness-0.3.0.tgz
+npm install -g ./styx-harness-0.4.0.tgz
 styx demo --workspace ./workspace --data-dir ./data
 ```
 
@@ -82,6 +82,11 @@ First run is local-only: the desktop defaults to the offline mock.
   operator-defined API `connector`s, and structured `ask_user`
   choices, on the same runtime as everything else. STACK.md maps
   the full Muse-style wrapper surface to its Styx status.
+- Parity program: PARITY-LATEST.md audits Styx against Claude
+  Code 2.1.346 and Hermes 1.0.3; bench/ runs the same tasks on
+  all three with real numbers. Credential vault with
+  approval-gated browser fill, sandbox credential hiding,
+  crash-resumable subagents, and a voice seam landed in 0.4.0.
 - Exact approvals. A bash approval covers the exact command in the
   exact directory. An edit approval shows the exact diff and binds
   the exact old and new content. `git push` is hard-blocked.

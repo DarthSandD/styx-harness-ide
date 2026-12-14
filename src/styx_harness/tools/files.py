@@ -29,6 +29,43 @@ from styx_harness.workspace.manager import WorkspaceError, WorkspaceManager
 
 MAX_READ = 20000
 SKIP_DIRS = {".git", "node_modules", "__pycache__"}
+# Credential stores are never walked, globbed, or grepped, even
+# when the workspace is the home directory (Stage 9 credential
+# hiding; the sandbox masks the same paths for bash).
+CREDENTIAL_SKIP_DIRS = {".ssh", ".aws", ".gnupg", ".azure", ".kube",
+                        ".password-store", ".styx"}
+_CREDENTIAL_FILE_NAMES = {
+    "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", "id_ecdsa_sk",
+    "id_ed25519_sk", ".git-credentials", ".netrc", "vault.json",
+    ".credentials.json",
+}
+
+
+def is_credential_relpath(rel: str) -> bool:
+    """True for workspace-relative paths the read tools refuse.
+
+    Covers credential-store directories, private-key filenames,
+    the vault file, and .env files (but not .env.example and
+    friends, which are documentation).
+    """
+    parts = [part for part in str(rel).replace("\\", "/").split("/")
+             if part not in ("", ".")]
+    if not parts:
+        return False
+    if any(part in CREDENTIAL_SKIP_DIRS for part in parts):
+        return True
+    basename = parts[-1]
+    if basename in _CREDENTIAL_FILE_NAMES:
+        return True
+    if basename == ".env" or (
+            basename.startswith(".env.")
+            and not basename.endswith((".example", ".sample",
+                                       ".template"))):
+        return True
+    pairs = ((".config", "gcloud"), (".config", "gh"),
+             (".hermes", ".env"), (".claude", ".credentials.json"))
+    return any(tuple(parts[i:i + 2]) == pair
+               for pair in pairs for i in range(len(parts) - 1))
 DEFAULT_GLOB_LIMIT = 1000
 DEFAULT_GREP_LIMIT = 100
 
@@ -255,7 +292,7 @@ def _walk_files(workspace: WorkspaceManager, base: str):
     for dirpath, dirnames, filenames in os.walk(base):
         dirnames[:] = sorted(
             d for d in dirnames
-            if d not in SKIP_DIRS
+            if d not in SKIP_DIRS and d not in CREDENTIAL_SKIP_DIRS
             and not os.path.islink(os.path.join(dirpath, d))
         )
         for name in sorted(filenames):
@@ -293,6 +330,10 @@ class ReadFileTool(Tool):
     def execute(self, args: dict) -> ToolResult:
         try:
             target = self.workspace.resolve(args["path"])
+            if is_credential_relpath(self.workspace.relative(target)):
+                return ToolResult(
+                    False, {},
+                    "credential file is never readable by the agent")
             with open(target, "r", encoding="utf-8", errors="replace") as handle:
                 content = handle.read(MAX_READ + 1)
             truncated = len(content) > MAX_READ
@@ -443,6 +484,11 @@ class ReadTool(_NativeFileTool):
             self.validate(args)
             target = self.workspace.resolve(args["path"])
             rel = self.workspace.relative(target)
+            if is_credential_relpath(rel):
+                return ToolResult(
+                    False, {},
+                    "credential file is never readable by the "
+                    "agent: %s" % rel)
             if not os.path.isfile(target):
                 return ToolResult(False, {}, "not a file: %s" % rel)
             with open(target, "rb") as handle:
@@ -521,6 +567,11 @@ class EditTool(_NativeFileTool):
             self.validate(args)
             target = self.workspace.resolve(args["path"])
             rel = self.workspace.relative(target)
+            if is_credential_relpath(rel):
+                return ToolResult(
+                    False, {},
+                    "credential file is never readable by the "
+                    "agent: %s" % rel)
             if not os.path.isfile(target):
                 return ToolResult(False, {}, "not a file: %s" % rel)
             self.state.check_unchanged(self.workspace, args["path"])
@@ -752,6 +803,8 @@ class GrepTool(_NativeFileTool):
             used_chars = 0
 
             for full, rel in _walk_files(self.workspace, base):
+                if is_credential_relpath(rel):
+                    continue
                 if glob_regex is not None:
                     rel_to_base = rel
                     if base_rel != "." and rel.startswith(base_rel + "/"):

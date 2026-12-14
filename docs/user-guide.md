@@ -154,6 +154,53 @@ Localhost and private hosts need `--web-allow-private` (local
 development opt-in); file URLs and screenshots stay inside the
 workspace. `--no-browser` and `--no-process` disable the tools.
 
+## Credential vault, sandbox credential hiding, resume, voice
+
+Browser sign-in uses the credential vault, so the model never sees
+a secret. `styx vault add <name> --origin https://example.com
+--username <user>` prompts for the secret with hidden input (or
+reads it from `--secret-env <VAR>`) and stores it encrypted in
+`<styx_home>/vault.json` (mode 0600; scrypt key derivation,
+encrypt-then-MAC, stdlib only). `styx vault list` shows name and
+origin only; `styx vault remove <name>` deletes an entry. The
+passphrase comes from `STYX_VAULT_PASSPHRASE`, a chmod-600 file
+named by `STYX_VAULT_PASSPHRASE_FILE` / `vault_passphrase_file`, or
+the OS keychain under service `styx-vault` (macOS `security`, Linux
+`secret-tool`). In the browser, the `fill_credential` action types
+a named credential into a field only on its bound origin, after an
+exact approval bound to origin and credential name on every fill;
+the secret never appears on the card, in logs, or in tool results,
+and plan/observe modes block it.
+
+Sandboxed bash and process commands cannot read credential stores:
+known paths under home (`~/.ssh`, `~/.aws`, `~/.gnupg`, cloud CLI
+config, `~/.hermes/.env`, the Styx profile home, and friends) are
+masked in bubblewrap and denied in the macOS profile, secret-shaped
+environment variables are scrubbed, and the policy classifier
+hard-denies credential-path reads outside the workspace even with
+the sandbox off. The read and grep tools refuse credential files
+and `.env` files inside the workspace too (`.env.example` is fine).
+
+Interrupted work resumes. Background sessions record their agent
+session id up front; `styx background resume <id>` continues the
+same conversation when messages were persisted and honestly reruns
+the task when they were not. Subagent children persist their
+delegate state (envelope, tools, paths, mode, workspace,
+contract); the delegate tool accepts `resume_session_id` for a
+child of the same parent, and `styx agents resume
+<child-session-id>` resumes any child from the CLI with its
+original restrictions restored, never widened. Tool calls a crash
+interrupted come back as explicit interrupted results.
+
+Voice is a seam, not a bundled provider: set
+`STYX_VOICE_TTS_COMMAND` (for example `espeak-ng {text}` or
+`piper --output_file {out}`, text on stdin when `{text}` is absent)
+and `STYX_VOICE_STT_COMMAND` (for example `whisper-cli -f {file}
+-nt`, transcript on stdout). The `speak` and `transcribe` tools and
+`styx voice status|speak|transcribe` run those operator commands;
+unconfigured voice errors honestly with the exact setting to add.
+Untrusted workspace settings cannot configure the vault or voice.
+
 ## Wrapper stack: todo, goal, artifact, notify, connector
 
 The same runtime carries the product surfaces around the agent.

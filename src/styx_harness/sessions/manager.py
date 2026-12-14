@@ -15,6 +15,70 @@ import uuid
 from datetime import datetime, timezone
 
 
+def repair_messages(messages) -> tuple:
+    """Make a crashed conversation resumable. Returns (messages, repairs).
+
+    A crash mid tool-batch leaves an assistant message whose
+    tool_calls have no tool results; providers reject that shape.
+    Missing results are filled with an explicit interrupted
+    observation (never a fake success), and orphan tool messages
+    with no preceding call are dropped. The model is told to
+    check state before repeating side effects.
+    """
+    if not isinstance(messages, list):
+        return [], 0
+    repaired = []
+    repairs = 0
+    index = 0
+    while index < len(messages):
+        message = messages[index]
+        if not isinstance(message, dict):
+            index += 1
+            repairs += 1
+            continue
+        if message.get("role") == "tool":
+            # Orphan: tool results are consumed with their
+            # assistant message below, so one reaching here has
+            # no call to answer.
+            repairs += 1
+            index += 1
+            continue
+        repaired.append(message)
+        index += 1
+        calls = message.get("tool_calls") or []
+        if message.get("role") != "assistant" or not calls:
+            continue
+        call_ids = []
+        for call in calls:
+            if isinstance(call, dict) and call.get("id"):
+                call_ids.append(str(call["id"]))
+        answered = {}
+        while index < len(messages) and isinstance(
+                messages[index], dict) \
+                and messages[index].get("role") == "tool":
+            tool_message = messages[index]
+            answered[str(tool_message.get("tool_call_id", ""))] = \
+                tool_message
+            index += 1
+        for call_id in call_ids:
+            if call_id in answered:
+                repaired.append(answered.pop(call_id))
+            else:
+                repairs += 1
+                repaired.append({
+                    "role": "tool",
+                    "tool_call_id": call_id,
+                    "content": (
+                        '{"ok": false, "data": {}, "error": '
+                        '"interrupted: the previous run stopped '
+                        'before this tool call completed; check '
+                        'current state before repeating any side '
+                        'effect"}'),
+                })
+        repairs += len(answered)  # answers to unknown calls
+    return repaired, repairs
+
+
 class SessionManager:
     def __init__(self, data_dir: str):
         self.data_dir = data_dir

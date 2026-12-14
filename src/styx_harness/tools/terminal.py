@@ -147,13 +147,22 @@ class TerminalTool:
             elif self.sandbox is not None:
                 argv = self.sandbox.wrap(command, self.current_dir)
                 sandbox_label = self.sandbox.describe()
+            # Sandboxed commands get a scrubbed environment (no
+            # secret-shaped variables, HOME at the sandbox tmp);
+            # sandbox off passes the operator environment, and
+            # the result label says isolation is off.
+            if self.sandbox is not None and \
+                    getattr(self.backend, "kind", "local") == "local":
+                command_env = self.sandbox.command_env()
+            else:
+                command_env = dict(os.environ)
             proc = subprocess.run(
                 argv,
                 cwd=self.current_dir,
                 capture_output=True,
                 text=True,
                 timeout=timeout,
-                env={k: v for k, v in os.environ.items()},
+                env=command_env,
             )
             duration = int((time.monotonic() - start) * 1000)
             stdout, trunc_out = self._truncate(proc.stdout or "")

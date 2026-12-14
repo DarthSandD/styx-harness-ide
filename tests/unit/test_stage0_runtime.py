@@ -124,7 +124,8 @@ class TestStage0Runtime(unittest.TestCase):
                               "browser", "process",
                               "todo", "goal", "artifact", "notify",
                               "connector", "ask_user",
-                              "delegate", "code"})
+                              "delegate", "code",
+                              "speak", "transcribe"})
 
     def test_multi_file_edit_and_write_flow(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -173,11 +173,19 @@ class ProcessManager:
             group_kwargs = (
                 {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
                 if os.name == "nt" else {"start_new_session": True})
+            # Same env rule as bash: sandboxed processes never
+            # receive secret-shaped variables.
+            if sandbox is not None and (
+                    backend is None
+                    or getattr(backend, "kind", "local") == "local"):
+                command_env = sandbox.command_env()
+            else:
+                command_env = dict(os.environ)
             proc = subprocess.Popen(
                 argv, cwd=cwd, stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 text=True, bufsize=1,
-                env=dict(os.environ), **group_kwargs)
+                env=command_env, **group_kwargs)
             session_id = "proc-" + uuid.uuid4().hex[:8]
             managed = _ManagedProcess(session_id, command, proc, cwd)
             self._processes[session_id] = managed
