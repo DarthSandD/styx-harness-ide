@@ -306,8 +306,16 @@ class SlackAdapterTests(unittest.TestCase):
         while time.time() < deadline and not results:
             time.sleep(0.02)
         self.assertEqual(results[0]["reply"], "verdict True")
-        self.assertEqual(self.stub.posts()[-1][4]["text"],
-                         "verdict True")
+        # The approval ack and the verdict reply race; either
+        # order is correct, so wait for the verdict post itself.
+        deadline = time.time() + 10
+        texts = []
+        while time.time() < deadline:
+            texts = [c[4]["text"] for c in self.stub.posts()]
+            if "verdict True" in texts:
+                break
+            time.sleep(0.02)
+        self.assertIn("verdict True", texts)
 
     def test_send_splits_at_4000_and_returns_last(self):
         result = self.adapter.send_message(CHANNEL, "x" * 9000)
