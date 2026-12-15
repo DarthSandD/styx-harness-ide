@@ -1,7 +1,7 @@
 # Styx parity audit: latest competitor baseline
 
-Date: 15 December 2026 (Asia/Jakarta)
-Styx: v0.9.0 (Stage 14, this run; audit rows below were tagged
+Date: 16 December 2026 (Asia/Jakarta)
+Styx: v0.10.0 (Stage 15, this run; audit rows below were tagged
 against v0.3.0 and re-tagged only where a later addendum says so)
 Claude Code baseline: 2.1.347, released 14 December 2026 [C1]
 (moved from 2.1.346; re-checked 15 Dec 2026 via the GitHub
@@ -480,3 +480,37 @@ OpenAI shape, 1.9s Anthropic shape) but full-prompt latency
 exceeded the 60s provider timeout in three auto-mode smokes,
 so no real-model auto-approval is claimed; one smoke reached
 review and escalated on reviewer timeout as designed.
+
+## Addendum 2026-12-16: Stage 15 doctor
+
+Landed in the 16 Dec 2026 parity run (0.10.0): `styx doctor
+[--json]` (ranked gap 10, doctor half; onboarding row moves
+from missing to partial — doctor exists, setup wizard and
+migration import still do not). Read-only health checks with
+fix hints and exit 1 on any fail: Python version, workspace,
+styx home/data writability (creates nothing), settings JSON
+validity per scope, workspace trust, provider route and key
+env presence (names only, never values), event DB integrity
+and hash-chain verification, sandbox backend availability
+(fail only when sandbox is required), browser, git, gateway
+env presence per platform, voice configuration, memory caps,
+MCP config shape. Each check is isolated; an exception
+becomes a fail entry, never a crash. Honest limits: no
+network probes (browser CDP reachability stays with `styx
+browser check`), sandbox presence is a PATH lookup, not a
+probe run. Verified by 11 new tests (full suite 476 green
+locally), including a sentinel-secret absence check over
+human and JSON output.
+
+Version watch this run: Claude Code still 2.1.347 latest
+stable and Hermes still v1.0.4 plus
+canary.20261215T065603Z-v1.0.4 (GitHub releases API, 16 Dec
+2026); no baseline movement.
+
+Benchmark this run (bench/RESULTS.md Stage 15 rerun): local
+cells only. Codex OAuth model `cx/gpt-6-luna` still 503
+(dead); fallback `cbai/deepseek-v4.1-flash` timed out on the
+OpenAI shape (75s) and answered the Anthropic shape (200,
+47.21s). Model cells not rerun; doctor does not touch the
+model loop. Startup cell passed but was VM-load-inflated
+and is recorded as not comparable.

@@ -26,6 +26,7 @@ open equivalent.
 | Memory search and save | bounded memory, inbox-gated learning, session_search | done |
 | Skills catalog and routing | skill tool, curator, proposals | done |
 | Slash commands | REPL slash palette | done |
+| Health check / doctor | `styx doctor [--json]`, read-only checks with fix hints, no secret values | done |
 
 ## Computer and browser use
 

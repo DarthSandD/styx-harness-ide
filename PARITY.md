@@ -466,3 +466,20 @@ timeout; one run escalated on reviewer timeout as designed),
 so no real-model auto-approval is claimed. Competitor baseline
 unchanged: Claude Code 2.1.347, Hermes v1.0.4 plus canary
 canary.20261215T065603Z-v1.0.4; see PARITY-LATEST.md.
+
+Stage 15 doctor (16 Dec 2026, 0.10.0): `styx doctor [--json]`
+read-only health checks with fix hints (ranked gap 10 in
+PARITY-LATEST.md). Checks Python, workspace, home/data
+writability without creating anything, settings JSON per
+scope, trust, provider route and key env presence by name
+only, event DB integrity plus hash chain, sandbox backend
+(fail only when required), browser, git, gateway env
+presence, voice, memory caps, MCP config shape; exit 1 on
+any fail, warns do not fail, each check isolated so a broken
+check degrades to a fail entry. No network probes and no
+secret values in output. Evidence: unit/test_doctor.py
+(11 tests, full suite 476 green). Setup wizard and migration
+import remain open, so onboarding is partial, not done.
+Competitor baseline unchanged: Claude Code 2.1.347, Hermes
+v1.0.4 plus canary canary.20261215T065603Z-v1.0.4; see
+PARITY-LATEST.md.

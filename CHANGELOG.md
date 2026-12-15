@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.10.0
+
+Stage 15 parity push: `styx doctor` onboarding diagnostics.
+
+- New `styx doctor [--json] [--workspace ...]` command
+  (`src/styx_harness/doctor.py`): one ok/warn/fail check per
+  subsystem with a concrete fix. Checks Python >= 3.10, Styx
+  version, workspace, profile home and data directory
+  exist-or-creatable/writable, settings files parsing (invalid
+  JSON fails with the path), workspace trust, provider route and
+  key-env presence (mock is ok offline; a missing key only warns),
+  event-log `integrity_check` plus hash-chain verification,
+  sandbox backend availability (fails only when
+  `--sandbox-required` and unavailable), browser executable/CDP,
+  git, gateway tokens per platform, voice TTS/STT, bounded-memory
+  caps, and MCP config shape. Exit 0 when nothing fails, 1 when
+  any check fails; `--json` prints `{checks, summary, version}`.
+- Doctor is read-only and secret-safe: it creates no directories
+  (writability of a missing directory is judged from its nearest
+  existing ancestor), opens the event database read-only, launches
+  no browser or sandbox probe, touches no network, and reports
+  environment variables by name plus present/absent only. Each
+  check is isolated: an exception in one becomes a fail entry
+  instead of crashing the report.
+- Benchmark capability probes now report `doctor: true`.
+- Verified with 11 new tests (full suite 476 green locally):
+  healthy mock setup exits 0 and creates nothing, invalid
+  settings JSON fails with exit 1, missing provider key warns
+  without failing, secret sentinel never appears in human or JSON
+  output, --json shape, a broken check degrades to a fail entry,
+  required-but-unavailable sandbox fails, event-log absent/valid/
+  corrupt, memory over cap, and MCP shape problems.
+
 ## 0.9.0
 
 Stage 14 parity push: auto mode, classifier-reviewed approvals

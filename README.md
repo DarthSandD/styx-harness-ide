@@ -39,7 +39,10 @@ cd styx-harness-ide
 ```
 
 The demo runs offline on a scripted mock provider. No key, no
-network, no spend.
+network, no spend. `styx doctor --workspace .` diagnoses a setup
+(settings, trust, provider key presence, event log, sandbox,
+browser, gateway, voice) read-only, with a fix per problem and
+`--json` for scripts; it exits 1 only when a check fails.
 
 ## Quickstart
 

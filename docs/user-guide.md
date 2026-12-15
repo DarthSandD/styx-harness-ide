@@ -47,6 +47,7 @@ table is checked against that help.
 | `styx context` | Context budget by category (estimates). |
 | `styx repomap --budget N` | Ranked repository map within a token budget. |
 | `styx config explain` | Settings scopes and where each value came from. |
+| `styx doctor [--json]` | Read-only setup diagnostics: Python, workspace, settings, trust, provider route and key presence, event-log integrity and hash chain, sandbox backend, browser, git, gateway, voice, memory caps, and MCP config. Exit 1 only when a check fails. |
 | `styx trust` | Trust this workspace for project hooks, allow rules, skills, MCP, and plugins. |
 | `styx checkpoints list\|restore <id>` | Shadow-git checkpoints, files-only restore. |
 | `styx agents list\|show <name>` | Subagent profiles. |
@@ -127,6 +128,24 @@ deny over ask over allow with specifiers such as `Bash(git *)`,
 (`--sandbox`) is separate from approvals; add
 `--sandbox-required` to fail closed when no sandbox backend is
 available.
+
+## Doctor: setup diagnostics
+
+`styx doctor --workspace ./workspace` checks the setup a run would
+actually use and prints one `[ok]` / `[warn]` / `[FAIL]` line per
+subsystem with a concrete fix for anything that is not ok: Python
+version, workspace, profile home and data directory writability,
+settings files parsing, workspace trust, provider route and whether
+its key environment variable is present, event-log integrity and
+hash chain, sandbox backend availability, browser, git, gateway
+tokens, voice commands, bounded-memory caps, and MCP config shape.
+It is read-only: it creates no directories, launches nothing, and
+touches no network, and secret values are never printed (env var
+names plus present/absent only). Exit code is 1 only when a check
+fails (for example invalid settings JSON or a corrupt event log);
+warnings are optional subsystems or degraded features, so a healthy
+offline mock setup exits 0. `--json` prints
+`{checks, summary, version}` for wrappers and CI.
 
 ## Computer use: browser and process tools
 

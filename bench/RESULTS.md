@@ -211,3 +211,28 @@ approval callback rather than silently approved. Recorded as
 a route-latency blocker, not a pass: no real-model
 auto-approval is claimed this stage. Auto-mode logic is
 verified by unit/test_auto_mode.py with a scripted reviewer.
+
+## Stage 15 rerun (2026-12-16 Asia/Jakarta, Styx 0.10.0, local cells only)
+
+Route probes against local 9Router http://127.0.0.1:20128
+(names/status only, no secret values): GET /v1/models 200;
+chat cx/gpt-6-luna 503 (8.89s, Codex OAuth route still
+dead); chat cbai/deepseek-v4.1-flash timeout (75.08s);
+anthropic-messages cbai/deepseek-v4.1-flash 200 (47.21s,
+served deepseek-v4.1-flash). Model cells were not rerun: the
+doctor change does not touch the model loop, and no model
+movement is claimed.
+
+Affected local cells rerun after `styx doctor` landed:
+`capability_probes` pass, now also reporting `doctor: true`
+alongside all previous probes including auto_mode and
+gateway_telegram/discord/slack/email/signal. `startup` pass
+but load-inflated and not comparable: --version median
+3.490s (n=5, min 1.302 max 3.994), --help median 0.803s
+(n=3) under VM load average ~5 (bare `import
+styx_harness.cli` alone measured 0.68s median in the same
+window); no regression or improvement is claimed against
+the ~0.2s Stage 9-14 figures. Versions: Styx 0.10.0;
+Claude Code baseline 2.1.347 and Hermes v1.0.4 plus
+canary.20261215T065603Z-v1.0.4 re-checked via the GitHub
+releases API on 16 Dec 2026, no movement, not rerun.

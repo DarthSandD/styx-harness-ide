@@ -9,6 +9,7 @@ Usage:
   styx sessions replay <id>
   styx sessions resume <id> --task "continue"
   styx config explain --workspace ./workspace
+  styx doctor [--json] --workspace ./workspace
   styx checkpoints list --workspace ./workspace
   styx checkpoints restore <id> --workspace ./workspace
   styx trust --workspace ./workspace
@@ -1426,6 +1427,27 @@ def cmd_stack(args) -> int:
                                      entry.get("body", "")))
         return 0
     return 2
+
+
+def cmd_doctor(args) -> int:
+    """Setup diagnostics: one ok/warn/fail line per subsystem.
+
+    Read-only (doctor.py): no directories created, no browser or
+    sandbox launched, no network, secret values never printed (env
+    names plus present/absent only). Exit 0 when nothing fails,
+    1 when any check fails; warnings are optional subsystems or
+    degraded features and do not fail the command. --json prints
+    {checks, summary, version} for wrappers and CI.
+    """
+    config = load_config(args)
+    from styx_harness.doctor import doctor_report, format_human
+
+    report = doctor_report(config)
+    if getattr(args, "json", False):
+        print(json.dumps(report, indent=2, sort_keys=True))
+    else:
+        print(format_human(report))
+    return 1 if report["summary"]["fail"] else 0
 
 
 def cmd_trust(args) -> int:
@@ -2934,6 +2956,17 @@ def build_parser() -> argparse.ArgumentParser:
     _add_global_args(trust_p, suppress=True)
     trust_p.set_defaults(func=cmd_trust)
 
+    doctor_p = sub.add_parser(
+        "doctor",
+        help="Diagnose setup: python, workspace, settings, trust, "
+             "provider route, event log, sandbox, browser, git, "
+             "gateway, voice, memory, MCP (read-only)")
+    _add_global_args(doctor_p, suppress=True)
+    doctor_p.add_argument("--json", action="store_true",
+                          help="print {checks, summary, version} "
+                               "as JSON")
+    doctor_p.set_defaults(func=cmd_doctor)
+
     from styx_harness.persistence_cli import (
         cmd_cron, cmd_gateway, cmd_mcp, cmd_plugins, cmd_profile,
         cmd_recipe)
@@ -3135,7 +3168,7 @@ def _dispatch(args) -> int:
         args.output_format = "text"
         args.output_schema = ""
         args.schema_repair_retries = 2
-    if args.command in ("config", "checkpoints", "trust", "repomap",
+    if args.command in ("config", "checkpoints", "trust", "doctor", "repomap",
                         "skills", "context", "memory", "agents",
                         "worktree", "background-worker", "inbox",
                         "search", "journey", "learn", "reflect",
