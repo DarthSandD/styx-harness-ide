@@ -426,3 +426,20 @@ live-mailbox claim. Signal adapter and a real WhatsApp
 implementation remain open. Competitor baseline unchanged:
 Claude Code 2.1.347, Hermes v1.0.4 plus canary; see
 PARITY-LATEST.md.
+
+Stage 13 gateway breadth (15 Dec 2026, 0.8.0): Signal gateway
+adapter alongside Telegram, Discord, Slack, and Email, same
+allowlist pairing, per-channel tool restrictions, and
+hash-bound exact approvals. Receiving polls a local
+signal-cli-rest-api instance (STYX_SIGNAL_NUMBER,
+STYX_SIGNAL_API_BASE default http://127.0.0.1:8080) that the
+operator runs and registers themselves; Styx bundles no
+Signal registration. First poll discards the backlog; own,
+sync, receipt, and typing envelopes are skipped; repeats are
+deduplicated in memory. Cron delivery accepts
+signal:<recipient>. Evidence: unit/test_signal_gateway.py
+(14 tests) against a stub signal-cli-rest-api server; no
+live Signal number on the VM, so no live-Signal claim. A
+real WhatsApp implementation remains open. Competitor
+baseline: Claude Code 2.1.347, Hermes v1.0.4 plus canary
+canary.20261215T065603Z-v1.0.4; see PARITY-LATEST.md.

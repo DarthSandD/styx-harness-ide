@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.8.0
+
+Stage 13 parity push: gateway breadth (ranked gap 3, last
+named adapter).
+
+- Signal gateway adapter over a local signal-cli-rest-api
+  instance with stdlib urllib: `styx gateway signal
+  run|status|pair`, number from `STYX_SIGNAL_NUMBER`, API
+  base from `STYX_SIGNAL_API_BASE` (default
+  http://127.0.0.1:8080). The operator runs and registers
+  signal-cli themselves; Styx bundles no Signal registration
+  and holds no Signal credentials. Same allowlist pairing,
+  per-channel tool restrictions, and hash-bound exact
+  approvals as Telegram, Discord, Slack, and Email.
+  Receiving polls the receive endpoint (latency bounded by
+  the poll interval, no websocket); first poll discards the
+  backlog; own, sync, receipt, and typing envelopes are
+  skipped; repeats are deduplicated in memory; text only.
+  Cron gateway delivery accepts `signal:<recipient>`.
+  Verified against a stub signal-cli-rest-api server (14 new
+  tests); no live Signal number was available, so no
+  live-Signal claim is made.
+- PARITY-LATEST.md version watch: Claude Code still 2.1.347;
+  Hermes stable still v1.0.4, canary moved to
+  canary.20261215T065603Z-v1.0.4; no row status changes.
+- Benchmark local cells rerun (startup, capability probes:
+  `gateway_signal: true`). Model route probes: Codex OAuth
+  route still dead (503); fallback
+  `cbai/deepseek-v4.1-flash` timed out at 75s on both
+  shapes, so model cells were not rerun.
+
 ## 0.7.0
 
 Stage 12 parity push: gateway breadth (ranked gap 3, continued).

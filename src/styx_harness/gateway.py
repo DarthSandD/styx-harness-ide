@@ -31,7 +31,14 @@ provider does not enforce SPF/DKIM/DMARC, so a dedicated
 mailbox on a provider that enforces them is the safe setup;
 messages whose Authentication-Results header reports a DMARC
 failure are dropped, and auto-submitted mail is ignored so
-replies cannot loop.
+replies cannot loop. Signal is implemented over a locally
+running signal-cli-rest-api instance (STYX_SIGNAL_NUMBER,
+STYX_SIGNAL_API_BASE, default http://127.0.0.1:8080): receive
+polls GET /v1/receive, send posts to /v2/send, and the same
+pairing and hash-bound exact approvals apply. Honest limit:
+the operator must run and register signal-cli themselves;
+Styx bundles no Signal registration, linking, or key material,
+and the registered number is an identifier, not a credential.
 
 WhatsApp has no clean standard-library path: the official API
 needs Meta business platform credentials and a public webhook
@@ -80,6 +87,7 @@ from styx_harness.logging.audit import redact_text
 DEFAULT_TELEGRAM_API_BASE = "https://api.telegram.org"
 DEFAULT_DISCORD_API_BASE = "https://discord.com/api/v10"
 DEFAULT_SLACK_API_BASE = "https://slack.com/api"
+DEFAULT_SIGNAL_API_BASE = "http://127.0.0.1:8080"
 APPROVAL_TIMEOUT_SECONDS = 300.0
 PAIRING_CODE_TTL_SECONDS = 600.0
 
@@ -1443,6 +1451,256 @@ class EmailAdapter:
 
     def run(self, core: GatewayCore, max_rounds: int | None = None,
             poll_interval: float = 30.0) -> int:
+        self._require()
+        rounds = 0
+        while max_rounds is None or rounds < max_rounds:
+            self.poll_once(core)
+            rounds += 1
+            if max_rounds is None or rounds < max_rounds:
+                self._sleep(float(poll_interval))
+        return rounds
+
+
+# -- Signal adapter -------------------------------------------------------------
+
+
+class SignalError(RuntimeError):
+    pass
+
+
+class SignalAdapter:
+    """Signal over a local signal-cli-rest-api with stdlib urllib.
+
+    Receiving polls ``GET /v1/receive/{number}`` on a locally
+    running signal-cli-rest-api (bbernhard) instance instead of
+    holding a websocket: same poll-interval latency trade-off as
+    the Discord and Slack adapters, stated plainly. Sending
+    posts to ``/v2/send``. The first poll seeds and discards
+    whatever backlog the instance returns, so starting the
+    gateway never replays history (old approval replies
+    included) as new tasks; envelopes are also deduplicated
+    in memory by (source, timestamp), because a receive round
+    can repeat an envelope the core already handled.
+
+    Identity is the sender's Signal UUID when present
+    (``sourceUuid``), else the sender number. A direct chat id
+    is the sender number (or UUID when no number is shared);
+    a group chat id is ``group.<groupId>``, which is also the
+    recipient form signal-cli-rest-api accepts for groups.
+
+    Honest limit: the operator must run and register (or link)
+    signal-cli themselves and keep signal-cli-rest-api up;
+    Styx bundles no Signal registration, linking, or key
+    material. Configuration is the environment only:
+    ``STYX_SIGNAL_NUMBER`` (the registered number, required)
+    and ``STYX_SIGNAL_API_BASE`` (default
+    http://127.0.0.1:8080; can point at a local stub server
+    for tests). The number is an identifier, not a credential,
+    but errors still pass through ``redact_text``.
+    """
+
+    def __init__(self, number: str = "", api_base: str = "",
+                 timeout: float = 35.0, sleep_fn=None):
+        self.number = (number or os.environ.get(
+            "STYX_SIGNAL_NUMBER", "")).strip()
+        self.api_base = (api_base or os.environ.get(
+            "STYX_SIGNAL_API_BASE", "")
+            or DEFAULT_SIGNAL_API_BASE).rstrip("/")
+        self.timeout = float(timeout)
+        self._sleep = sleep_fn or time.sleep
+        self._seeded = False
+        # Insertion-ordered dedup set, pruned oldest-first so a
+        # long-running gateway does not grow it without bound.
+        self._seen: dict[tuple, bool] = {}
+
+    @property
+    def configured(self) -> bool:
+        return bool(self.number)
+
+    def status(self) -> dict:
+        return {
+            "channel": "signal",
+            "configured": self.configured,
+            "number": self.number,
+            "number_source": "STYX_SIGNAL_NUMBER environment"
+                             if self.number else "not set",
+            "api_base": self.api_base,
+            "receive": "polling a locally running "
+                       "signal-cli-rest-api (GET /v1/receive); "
+                       "the operator must run and register "
+                       "signal-cli themselves; no bundled "
+                       "registration",
+        }
+
+    def _require(self) -> None:
+        if not self.number:
+            raise SignalError(
+                "STYX_SIGNAL_NUMBER is not set; the Signal "
+                "gateway cannot run. Set it to the number "
+                "registered with your local signal-cli-rest-api "
+                "instance; it comes from the environment only, "
+                "never a config file.")
+
+    def _call(self, method: str, path: str, label: str,
+              payload: dict | None = None):
+        self._require()
+        request = urllib.request.Request(
+            self.api_base + path,
+            data=(json.dumps(payload).encode("utf-8")
+                  if payload is not None else None),
+            headers={"Content-Type": "application/json",
+                     "User-Agent": "StyxHarness (gateway)"},
+            method=method)
+        try:
+            with urllib.request.urlopen(
+                    request, timeout=self.timeout) as response:
+                body = response.read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as exc:
+            detail = ""
+            try:
+                data = json.loads(
+                    exc.read().decode("utf-8", "replace"))
+                if isinstance(data, dict):
+                    detail = str(data.get("error", "") or "")
+            except Exception:
+                pass
+            raise SignalError(
+                "Signal %s failed with HTTP %d%s"
+                % (label, exc.code,
+                   (": " + redact_text(detail)) if detail else ""))
+        except (urllib.error.URLError, OSError) as exc:
+            raise SignalError(
+                "Signal %s failed: %s"
+                % (label, redact_text(str(
+                    exc.reason if hasattr(exc, "reason") else exc))))
+        if not body.strip():
+            return {}
+        try:
+            return json.loads(body)
+        except ValueError:
+            raise SignalError(
+                "Signal %s returned invalid JSON" % label)
+
+    def send_message(self, chat_id: str, text: str) -> dict:
+        recipient = str(chat_id).strip()
+        if not recipient:
+            raise SignalError(
+                "Signal send needs a recipient number, UUID, "
+                "or group.<groupId>")
+        # Split long text into <=4000-char chunks honestly
+        # rather than sending one oversized message.
+        chunks = [text[i:i + 4000]
+                  for i in range(0, max(len(text), 1), 4000)]
+        result = {}
+        for chunk in chunks:
+            result = self._call("POST", "/v2/send", "send", {
+                "message": redact_text(chunk),
+                "number": self.number,
+                "recipients": [recipient]})
+        return result if isinstance(result, dict) else {}
+
+    def _mark_seen(self, key: tuple) -> bool:
+        """True when the envelope is new, False for a repeat."""
+        if key in self._seen:
+            return False
+        self._seen[key] = True
+        while len(self._seen) > 10000:
+            self._seen.pop(next(iter(self._seen)))
+        return True
+
+    def _parse(self, item) -> InboundMessage | None:
+        if not isinstance(item, dict):
+            return None
+        envelope = item.get("envelope")
+        if not isinstance(envelope, dict):
+            return None
+        # Sync/sent copies of our own traffic, receipts, and
+        # typing indicators carry no dataMessage text.
+        if envelope.get("syncMessage") or \
+                envelope.get("sentMessage"):
+            return None
+        source = str(envelope.get("source", "") or "")
+        source_number = str(
+            envelope.get("sourceNumber", "") or "")
+        source_uuid = str(envelope.get("sourceUuid", "") or "")
+        if self.number in (source, source_number):
+            return None
+        data = envelope.get("dataMessage")
+        if not isinstance(data, dict):
+            return None
+        text = str(data.get("message", "") or "")
+        if not text.strip():
+            return None
+        platform_user_id = source_uuid or source_number or source
+        if not platform_user_id:
+            return None
+        group = data.get("groupInfo")
+        group_id = str(group.get("groupId", "") or "") \
+            if isinstance(group, dict) else ""
+        chat_id = ("group." + group_id) if group_id else (
+            source_number or source_uuid or source)
+        return InboundMessage(
+            channel="signal",
+            platform_user_id=platform_user_id,
+            chat_id=chat_id,
+            text=text,
+            platform_username=str(
+                envelope.get("sourceName", "") or ""),
+            message_id=str(envelope.get("timestamp", "") or ""))
+
+    def poll_once(self, core: GatewayCore,
+                  wait: bool = False) -> list[dict]:
+        """One receive round against signal-cli-rest-api.
+
+        Messages run on threads for the same reason as the
+        other adapters: an approval reply arrives in a later
+        round while the task thread waits, so the poll loop
+        must not join task threads.
+        """
+        self._require()
+        items = self._call(
+            "GET", "/v1/receive/%s" % urllib.parse.quote(
+                self.number, safe=""), "receive")
+        if not isinstance(items, list):
+            raise SignalError(
+                "Signal receive returned %s, expected a JSON "
+                "list of envelopes" % type(items).__name__)
+        results = []
+        threads = []
+        for item in items:
+            envelope = item.get("envelope") \
+                if isinstance(item, dict) else None
+            if isinstance(envelope, dict):
+                timestamp = envelope.get("timestamp")
+                if timestamp:
+                    source = str(
+                        envelope.get("source", "")
+                        or envelope.get("sourceNumber", "")
+                        or envelope.get("sourceUuid", "") or "")
+                    if not self._mark_seen(
+                            (source, str(timestamp))):
+                        continue
+            if not self._seeded:
+                # Seed round: discard the backlog, never replay
+                # history as new tasks.
+                continue
+            inbound = self._parse(item)
+            if inbound is None:
+                continue
+            thread = threading.Thread(
+                target=lambda m=inbound: results.append(
+                    core.handle_message(m)),
+                daemon=True)
+            thread.start()
+            threads.append(thread)
+        self._seeded = True
+        if wait:
+            for thread in threads:
+                thread.join()
+        return results
+
+    def run(self, core: GatewayCore, max_rounds: int | None = None,
+            poll_interval: float = 5.0) -> int:
         self._require()
         rounds = 0
         while max_rounds is None or rounds < max_rounds:

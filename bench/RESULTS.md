@@ -148,3 +148,30 @@ line with the Stage 9/11 figures; no regression or
 improvement claimed. Versions: Styx 0.7.0; Claude Code
 baseline 2.1.347 and Hermes v1.0.4 were not rerun this
 stage.
+
+## Stage 13 rerun (2026-12-15, Styx 0.8.0, local cells only)
+
+Route probes against local 9Router http://127.0.0.1:20128
+(names/status only, no secret values): GET /v1/models 200
+(0.03s, 54 models); chat cx/gpt-6-luna 503 (8.29s, Codex
+OAuth route still dead); chat darren1 503 (0.01s); chat
+Claude111 503 (9.03s); chat Hermes111 timeout (75.08s);
+chat cbai/deepseek-v4.1-flash timeout (75.08s);
+anthropic-messages cbai/deepseek-v4.1-flash timeout
+(75.05s). No model route answered within the probe timeout
+this run, so model cells were not rerun and no model
+movement is claimed; the gateway change does not touch the
+model loop.
+
+Affected local cells rerun after the Signal gateway landed:
+`capability_probes` pass, now also reporting
+`gateway_signal: true` alongside `gateway_telegram: true,
+gateway_discord: true, gateway_slack: true,
+gateway_email: true` (all previous probes still true).
+`startup` pass, --version median 0.197s (n=5, min 0.196 max
+0.224), --help median 0.202s (n=3), in line with the Stage
+9/11/12 figures; no regression or improvement claimed.
+Versions: Styx 0.8.0 (local cells run just before the
+version bump, same code); Claude Code baseline 2.1.347 and
+Hermes v1.0.4 plus canary.20261215T065603Z-v1.0.4 were not
+rerun this stage.

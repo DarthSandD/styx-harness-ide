@@ -40,6 +40,7 @@ Usage:
   styx gateway discord run | status | pair
   styx gateway slack run | status | pair
   styx gateway email run | status | pair
+  styx gateway signal run | status | pair
   styx gateway whatsapp status
   styx recipe list | show <name> | validate <name> | run <name>
   styx mcp list | health | tools
@@ -89,12 +90,15 @@ Persistence surfaces (Stage 5): isolated profiles (--profile or
 STYX_PROFILE on every command; the default profile keeps the
 legacy ~/.styx and ./data paths), durable cron jobs that run
 unattended with exact approvals denied and recorded unless a
-narrow allow rule pre-authorizes them, Telegram, Discord
-and Slack gateways with allowlist pairing and in-chat exact
-approvals bound to a hash (tokens from STYX_TELEGRAM_TOKEN /
-STYX_DISCORD_TOKEN / STYX_SLACK_TOKEN only, Discord channels
-from STYX_DISCORD_CHANNELS, Slack channels from
-STYX_SLACK_CHANNELS; WhatsApp is an honest seam,
+narrow allow rule pre-authorizes them, Telegram, Discord,
+Slack, email and Signal gateways with allowlist pairing and
+in-chat exact approvals bound to a hash (tokens from
+STYX_TELEGRAM_TOKEN / STYX_DISCORD_TOKEN / STYX_SLACK_TOKEN
+only, Discord channels from STYX_DISCORD_CHANNELS, Slack
+channels from STYX_SLACK_CHANNELS, email credentials from
+STYX_EMAIL_* only, Signal via a locally run
+signal-cli-rest-api with the registered number in
+STYX_SIGNAL_NUMBER; WhatsApp is an honest seam,
 not implemented), YAML or JSON recipes with a deterministic DAG
 runner and verifier retries, MCP user/project/local scopes with
 whole-entry precedence, limits, env filtering, and HTTP
@@ -2256,7 +2260,7 @@ SLASH_HELP = """Slash commands:
   /cron          list cron jobs for this profile
   /recipes       list recipes for this profile
   /gateway       gateway status (telegram, discord, slack,
-                 email, whatsapp seam)
+                 email, signal, whatsapp seam)
   /plugins       list code plugins and refusals
   /mcp           list MCP servers and deferred tools
   /model [name]  show provider and model, or switch model mid-session
@@ -2429,7 +2433,7 @@ def cmd_repl(args) -> int:
             elif command == "/gateway":
                 from styx_harness.gateway import (
                     DiscordAdapter, EmailAdapter, GatewayStore,
-                    SlackAdapter, TelegramAdapter,
+                    SignalAdapter, SlackAdapter, TelegramAdapter,
                     WhatsAppAdapter)
 
                 adapter = TelegramAdapter()
@@ -2456,6 +2460,13 @@ def cmd_repl(args) -> int:
                       "STYX_EMAIL_* environment only)"
                       % ("configured"
                          if email_adapter.configured
+                         else "not configured"))
+                signal_adapter = SignalAdapter()
+                print("Signal: %s (number from "
+                      "STYX_SIGNAL_NUMBER, local "
+                      "signal-cli-rest-api)"
+                      % ("configured"
+                         if signal_adapter.configured
                          else "not configured"))
                 print("Allowlisted principals: %d"
                       % len(store.principals()))
@@ -2958,7 +2969,7 @@ def build_parser() -> argparse.ArgumentParser:
     cron_p.add_argument("--delivery", default="file",
                         choices=["file", "log", "gateway", "none"])
     cron_p.add_argument("--delivery-target", default="",
-                        help="log path, telegram:<chat_id>, discord:<channel_id>, slack:<channel_id> or email:<address>")
+                        help="log path, telegram:<chat_id>, discord:<channel_id>, slack:<channel_id>, email:<address> or signal:<recipient>")
     cron_p.add_argument("--overlap", default="skip",
                         choices=["skip", "queue"])
     cron_p.add_argument("--missed", default="skip",
@@ -2984,11 +2995,11 @@ def build_parser() -> argparse.ArgumentParser:
     cron_p.set_defaults(func=cmd_cron)
 
     gateway_p = sub.add_parser(
-        "gateway", help="Messaging gateway: telegram/discord/slack/email run, status, pair; whatsapp status")
+        "gateway", help="Messaging gateway: telegram/discord/slack/email/signal run, status, pair; whatsapp status")
     _add_global_args(gateway_p, suppress=True)
     gateway_p.add_argument("channel",
                            choices=["telegram", "discord", "slack", "email",
-                                    "whatsapp"])
+                                    "signal", "whatsapp"])
     gateway_p.add_argument("action",
                            choices=["run", "status", "pair"])
     gateway_p.add_argument("--pair-permission-mode", default="ask",

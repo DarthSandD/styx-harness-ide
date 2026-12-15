@@ -63,7 +63,7 @@ table is checked against that help.
 | `styx trajectory export <session\|all> --out file` | Deterministic redacted JSONL export. |
 | `styx profile list\|create\|show\|use\|clone\|delete` | Isolated profiles. |
 | `styx cron add\|list\|show\|remove\|enable\|disable\|run-now\|tick\|daemon\|history` | Durable cron jobs. |
-| `styx gateway telegram\|discord\|slack\|email run\|status\|pair`, `styx gateway whatsapp status` | Messaging gateway. |
+| `styx gateway telegram\|discord\|slack\|email\|signal run\|status\|pair`, `styx gateway whatsapp status` | Messaging gateway. |
 | `styx recipe list\|show\|validate\|run` | Recipes and the deterministic DAG runner. |
 | `styx mcp list\|health\|tools` | MCP servers, health, deferred tools. |
 | `styx plugins list\|show` | Checksum-pinned code plugins and refusals. |
@@ -275,7 +275,16 @@ header can be spoofed where the receiving provider does not
 enforce SPF/DKIM/DMARC, so use a dedicated mailbox on a
 provider that does; mail reporting `dmarc=fail` in
 Authentication-Results and auto-submitted mail are dropped.
-Cron delivery accepts `email:<address>`.
+Cron delivery accepts `email:<address>`. The Signal gateway
+uses `STYX_SIGNAL_NUMBER` (the registered number) plus
+optional `STYX_SIGNAL_API_BASE` (default
+`http://127.0.0.1:8080`) pointing at a signal-cli-rest-api
+instance the operator runs and registers themselves; Styx
+bundles no Signal registration. It polls the receive endpoint
+(latency bounded by the poll interval, no websocket), seeds
+by discarding the backlog on first poll, skips own, sync,
+receipt, and typing envelopes, and deduplicates repeats in
+memory. Cron delivery accepts `signal:<recipient>`.
 WhatsApp is an honest seam: webhook payload validation exists,
 sending and receiving are not implemented, and Styx does not fake
 them.

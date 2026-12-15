@@ -261,18 +261,26 @@ def _gateway_deliver_fn(args):
         target = str(job.get("delivery_target", "") or "")
         channel, _, chat_id = target.partition(":")
         if channel not in ("telegram", "discord", "slack",
-                           "email") or not chat_id:
+                           "email", "signal") or not chat_id:
             raise ValueError(
                 "gateway delivery target must be "
                 "telegram:<chat_id>, discord:<channel_id>, "
-                "slack:<channel_id> or email:<address>"
+                "slack:<channel_id>, email:<address> or "
+                "signal:<recipient>"
                 " (got %r); WhatsApp delivery is not implemented"
                 % target)
         from styx_harness.gateway import (
-            DiscordAdapter, EmailAdapter, SlackAdapter,
-            TelegramAdapter)
+            DiscordAdapter, EmailAdapter, SignalAdapter,
+            SlackAdapter, TelegramAdapter)
 
-        if channel == "email":
+        if channel == "signal":
+            adapter = SignalAdapter(
+                api_base=getattr(args, "api_base", "") or "")
+            if not adapter.configured:
+                raise ValueError(
+                    "STYX_SIGNAL_NUMBER is not set; gateway "
+                    "delivery cannot send")
+        elif channel == "email":
             adapter = EmailAdapter()
             if not adapter.configured:
                 raise ValueError(
@@ -554,27 +562,33 @@ def cmd_gateway(args) -> int:
     config = cli.load_config(args)
     from styx_harness.gateway import (
         DiscordAdapter, DiscordError, EmailAdapter, EmailError,
-        GatewayCore, GatewayStore, SlackAdapter, SlackError,
-        TelegramAdapter, TelegramError, WhatsAppAdapter)
+        GatewayCore, GatewayStore, SignalAdapter, SignalError,
+        SlackAdapter, SlackError, TelegramAdapter, TelegramError,
+        WhatsAppAdapter)
 
     store = GatewayStore(os.path.join(config.styx_home, "gateway"))
     if channel == "whatsapp":
         print(json.dumps(WhatsAppAdapter().status(), indent=2))
         return 0
     if channel not in ("telegram", "discord", "slack",
-                       "email"):
+                       "email", "signal"):
         print("Styx: unknown gateway channel %r" % channel,
               file=sys.stderr)
         return 2
-    adapter = (EmailAdapter() if channel == "email"
-        else SlackAdapter(
-        api_base=getattr(args, "api_base", "") or "")
-        if channel == "slack" else DiscordAdapter(
-            api_base=getattr(args, "api_base", "") or "")
-        if channel == "discord" else TelegramAdapter(
-            api_base=getattr(args, "api_base", "") or ""))
+    api_base = getattr(args, "api_base", "") or ""
+    if channel == "email":
+        adapter = EmailAdapter()
+    elif channel == "signal":
+        adapter = SignalAdapter(api_base=api_base)
+    elif channel == "slack":
+        adapter = SlackAdapter(api_base=api_base)
+    elif channel == "discord":
+        adapter = DiscordAdapter(api_base=api_base)
+    else:
+        adapter = TelegramAdapter(api_base=api_base)
     token_env = {"slack": "STYX_SLACK_TOKEN",
                  "discord": "STYX_DISCORD_TOKEN",
+                 "signal": "STYX_SIGNAL_NUMBER",
                  "email": "STYX_EMAIL_ADDRESS, "
                           "STYX_EMAIL_PASSWORD, "
                           "STYX_EMAIL_IMAP_HOST and "
@@ -601,13 +615,24 @@ def cmd_gateway(args) -> int:
             allowed_tools=list(getattr(args, "tool", []) or []))
         print("Pairing code: %s" % record["code"])
         print("Send this to the %s within 10 minutes as:"
-              % ("mailbox" if channel == "email" else "bot"))
+              % ("mailbox" if channel == "email"
+                 else "Signal number" if channel == "signal"
+                 else "bot"))
         print("  pair %s" % record["code"])
         print("It allowlists that %s user for profile %s "
               "only, once." % (channel, config.profile))
         return 0
     if action == "run":
         if not adapter.configured:
+            if channel == "signal":
+                print("Styx: STYX_SIGNAL_NUMBER is not set. "
+                      "Set it to the number registered with "
+                      "your local signal-cli-rest-api instance "
+                      "(STYX_SIGNAL_API_BASE, default "
+                      "http://127.0.0.1:8080); Styx bundles no "
+                      "Signal registration.",
+                      file=sys.stderr)
+                return 2
             print("Styx: %s is not set%s. The token comes from "
                   "the environment only, never a config file."
                   % (token_env,
@@ -643,7 +668,8 @@ def cmd_gateway(args) -> int:
               "Ctrl-C to stop."
               % (channel.capitalize(), config.profile))
         try:
-            if channel in ("discord", "slack", "email"):
+            if channel in ("discord", "slack", "email",
+                           "signal"):
                 rounds = adapter.run(
                     core,
                     max_rounds=getattr(args, "max_rounds", None))
@@ -654,7 +680,7 @@ def cmd_gateway(args) -> int:
                     poll_timeout=getattr(args, "poll_timeout", 25)
                     or 25)
         except (TelegramError, DiscordError, SlackError,
-                EmailError) as exc:
+                EmailError, SignalError) as exc:
             print("Styx: %s" % redact_text(str(exc)),
                   file=sys.stderr)
             return 1
