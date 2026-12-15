@@ -112,7 +112,10 @@ def make_adapter(mailbox=None, sent=None, **kwargs):
 
 class EmailGatewayTests(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
+        # Background approval threads may still write gateway
+        # state during teardown; cleanup must not race them.
+        self.tmp = tempfile.TemporaryDirectory(
+            ignore_cleanup_errors=True)
         self.store = GatewayStore(
             os.path.join(self.tmp.name, "gateway"))
         self.sent = []

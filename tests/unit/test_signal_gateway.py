@@ -124,7 +124,10 @@ def envelope(ts, text="hello", number=SENDER_NUMBER,
 
 class SignalAdapterTests(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
+        # Background approval threads may still write gateway
+        # state during teardown; cleanup must not race them.
+        self.tmp = tempfile.TemporaryDirectory(
+            ignore_cleanup_errors=True)
         self.stub = StubSignal()
         self.store = GatewayStore(os.path.join(self.tmp.name, "gw"))
         self.adapter = SignalAdapter(

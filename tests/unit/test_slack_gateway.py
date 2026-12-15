@@ -156,7 +156,10 @@ def msg(ts, text, user="U42", **extra):
 
 class SlackAdapterTests(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
+        # Background approval threads may still write gateway
+        # state during teardown; cleanup must not race them.
+        self.tmp = tempfile.TemporaryDirectory(
+            ignore_cleanup_errors=True)
         self.stub = StubSlack()
         self.store = GatewayStore(os.path.join(self.tmp.name, "gw"))
         self.adapter = SlackAdapter(
