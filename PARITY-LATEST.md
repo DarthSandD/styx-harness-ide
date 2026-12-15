@@ -1,11 +1,11 @@
 # Styx parity audit: latest competitor baseline
 
 Date: 15 December 2026 (Asia/Jakarta)
-Styx: v0.5.0 (Stage 10, this run; audit rows below were tagged
+Styx: v0.6.0 (Stage 11, this run; audit rows below were tagged
 against v0.3.0 and re-tagged only where a later addendum says so)
-Claude Code baseline: 2.1.346, released 11 December 2026 [C1]
-(re-checked 15 Dec 2026 via the GitHub releases API: still the
-latest stable)
+Claude Code baseline: 2.1.347, released 14 December 2026 [C1]
+(moved from 2.1.346; re-checked 15 Dec 2026 via the GitHub
+releases API: latest stable)
 Hermes Agent baseline: v1.0.4, released 14 December 2026, plus
 canary `canary.20261214T150348Z-v1.0.4`, 14 December 2026 [H1]
 (moved from v1.0.3; re-checked 15 Dec 2026 via the GitHub
@@ -42,7 +42,7 @@ v1.0.4 notes changes a row status. Claude Code remains at
 
 | Competitor | Rows | Done | Partial | Missing | Hosted-only |
 |---|---|---|---|---|---|
-| Claude Code 2.1.346 | 59 | 7 | 31 | 18 | 3 |
+| Claude Code 2.1.347 | 59 | 7 | 31 | 18 | 3 |
 | Hermes v1.0.4 + canary 14 Dec | 57 | 10 | 30 | 15 | 2 |
 
 Reading: Styx's core loop, approvals, context engine, delegation, and
@@ -342,3 +342,37 @@ Version watch this run: Claude Code 2.1.346 still latest stable
 (GitHub releases API, 15 Dec 2026); Hermes moved to v1.0.4
 (14 Dec 2026) plus canary.20261214T150348Z-v1.0.4, baseline
 updated above.
+
+## Addendum 2026-12-15: Stage 11 Slack gateway
+
+Landed in the 15 Dec 2026 parity run (0.6.0): Slack gateway
+adapter (ranked gap 3, continued). `styx gateway slack
+run|status|pair`, token from `STYX_SLACK_TOKEN`, polled
+channels from `STYX_SLACK_CHANNELS`, same allowlist pairing
+and hash-bound in-chat exact approvals as Telegram and
+Discord, cron delivery to `slack:<channel_id>`. Honest
+limits: receiving polls `conversations.history` instead of
+holding a Socket Mode or Events API connection, so latency
+is bounded by the poll interval and thread replies are not
+polled; first poll per channel seeds the cursor and never
+replays history. Verified against a stub Slack Web API
+server (13 new tests, full suite 423 tests green locally);
+no live Slack workspace token was available on the VM, so
+no live-workspace claim is made. Gateway row stays partial
+(Signal/Email missing, WhatsApp seam only); scorecard
+counts unchanged.
+
+Version watch this run: Claude Code moved to 2.1.347
+(14 Dec 2026, GitHub releases API; notes add /eval-builder
+beta, auto-mode blocked-action prompt, rm home/disk refusal,
+MCP skills/tasks beta surfaces — no row status changes,
+auto mode and MCP rows already partial); Hermes still
+v1.0.4 plus canary.20261214T150348Z-v1.0.4. Baseline updated
+above.
+
+Benchmark this run (bench/RESULTS.md Stage 11 rerun): local
+cells only. Route probes against local 9Router: Codex OAuth
+model `cx/gpt-6-luna` still 503 (dead), combos 503/timeout,
+and fallback `cbai/deepseek-v4.1-flash` timed out at 75s on
+both OpenAI and Anthropic shapes, so model cells were not
+rerun and no model movement is claimed.

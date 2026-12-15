@@ -15,7 +15,12 @@ https://api.telegram.org. Discord is implemented over its REST
 API (STYX_DISCORD_TOKEN, STYX_DISCORD_CHANNELS): configured
 channels are polled instead of holding a gateway websocket, so
 receive latency is bounded by the poll interval, and the bot
-needs Discord's Message Content intent for message text.
+needs Discord's Message Content intent for message text. Slack
+is implemented over the Web API (STYX_SLACK_TOKEN,
+STYX_SLACK_CHANNELS): configured channels are polled with
+conversations.history instead of holding a Socket Mode or
+Events API connection, with the same poll-interval latency
+trade-off, stated plainly rather than hidden.
 
 WhatsApp has no clean standard-library path: the official API
 needs Meta business platform credentials and a public webhook
@@ -47,14 +52,17 @@ import secrets
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
 
 from styx_harness.logging.audit import redact_text
 
 DEFAULT_TELEGRAM_API_BASE = "https://api.telegram.org"
 DEFAULT_DISCORD_API_BASE = "https://discord.com/api/v10"
+DEFAULT_SLACK_API_BASE = "https://slack.com/api"
 APPROVAL_TIMEOUT_SECONDS = 300.0
 PAIRING_CODE_TTL_SECONDS = 600.0
 
@@ -811,6 +819,289 @@ class DiscordAdapter:
             try:
                 self.poll_once(core)
             except DiscordError as exc:
+                if exc.retry_after <= 0:
+                    raise
+                # Rate limited: wait the server-stated delay
+                # (capped) and keep polling.
+                self._sleep(min(exc.retry_after, 60.0))
+            rounds += 1
+            if max_rounds is None or rounds < max_rounds:
+                self._sleep(float(poll_interval))
+        return rounds
+
+
+# -- Slack adapter --------------------------------------------------------------
+
+
+class SlackError(RuntimeError):
+    def __init__(self, message: str, retry_after: float = 0.0):
+        super().__init__(message)
+        self.retry_after = float(retry_after or 0.0)
+
+
+def _slack_ts_key(ts) -> Decimal:
+    """Sort key for a Slack ts; Decimal keeps microsecond order
+    exact where float would blur close timestamps."""
+    try:
+        return Decimal(str(ts))
+    except InvalidOperation:
+        return Decimal(0)
+
+
+class SlackAdapter:
+    """Slack bot over the Web API with stdlib urllib.
+
+    Receiving polls the configured channels
+    (``STYX_SLACK_CHANNELS``, comma-separated channel ids) with
+    ``conversations.history`` instead of holding a Socket Mode
+    websocket or receiving Events API callbacks: no third-party
+    websocket stack and no public endpoint in the stdlib core,
+    and polling keeps the same approval-reply threading model
+    as Telegram and Discord. The trade-offs are latency bounded
+    by the poll interval and Slack's Web API rate limits (a 429
+    backs off for the server-stated Retry-After), stated plainly
+    rather than hidden. Only top-level channel messages are
+    polled; thread replies (conversations.replies) are not.
+    The bot token comes from
+    ``STYX_SLACK_TOKEN`` only, is sent as an ``Authorization:
+    Bearer`` header, and never appears in URLs, state, or
+    errors. ``STYX_SLACK_API_BASE`` can point at a local stub
+    server for tests; the default is https://slack.com/api.
+
+    First poll per channel seeds the cursor at the newest
+    message and processes nothing, so starting the gateway never
+    replays channel history (old approval replies included) as
+    new tasks. The bot's own user id is resolved once via
+    ``auth.test`` and cached, so its own posts are never
+    treated as inbound tasks.
+    """
+
+    def __init__(self, token: str = "", api_base: str = "",
+                 channels=None, timeout: float = 35.0,
+                 cursors: dict | None = None, sleep_fn=None):
+        self.token = token or os.environ.get(
+            "STYX_SLACK_TOKEN", "")
+        self.api_base = (api_base or os.environ.get(
+            "STYX_SLACK_API_BASE", "")
+            or DEFAULT_SLACK_API_BASE).rstrip("/")
+        if channels is None:
+            channels = os.environ.get(
+                "STYX_SLACK_CHANNELS", "").split(",")
+        self.channels = [str(c).strip() for c in channels
+                         if str(c).strip()]
+        self.timeout = float(timeout)
+        self.cursors: dict[str, str] = dict(cursors or {})
+        self.bot_user_id = ""
+        self._sleep = sleep_fn or time.sleep
+
+    @property
+    def configured(self) -> bool:
+        return bool(self.token and self.channels)
+
+    def status(self) -> dict:
+        return {
+            "channel": "slack",
+            "configured": self.configured,
+            "token_source": "STYX_SLACK_TOKEN environment"
+                            if self.token else "not set",
+            "channels": list(self.channels),
+            "api_base": self.api_base,
+            "receive": "REST polling of configured channels "
+                       "(conversations.history); no Socket Mode "
+                       "or Events API connection",
+        }
+
+    def _redact(self, text: str) -> str:
+        # redact_text has no Slack-token pattern, so strip the
+        # exact token value first, then apply the shared rules.
+        if self.token:
+            text = text.replace(self.token, "[REDACTED]")
+        return redact_text(text)
+
+    def _call(self, method: str, payload: dict | None = None,
+              http_method: str = "POST") -> dict:
+        if not self.token:
+            raise SlackError(
+                "STYX_SLACK_TOKEN is not set; the Slack gateway "
+                "cannot run. The token comes from the "
+                "environment only, never a config file.")
+        url = "%s/%s" % (self.api_base, method)
+        data = None
+        if http_method == "GET":
+            if payload:
+                url += "?" + urllib.parse.urlencode(payload)
+        elif payload is not None:
+            data = json.dumps(payload).encode("utf-8")
+        request = urllib.request.Request(
+            url, data=data,
+            headers={"Content-Type": "application/json",
+                     "Authorization": "Bearer " + self.token,
+                     "User-Agent": "StyxHarness (gateway)"},
+            method=http_method)
+        try:
+            with urllib.request.urlopen(
+                    request, timeout=self.timeout) as response:
+                body = response.read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as exc:
+            retry_after = 0.0
+            detail = ""
+            header = ""
+            if exc.headers is not None:
+                header = exc.headers.get("Retry-After", "") or ""
+            try:
+                retry_after = float(header)
+            except (TypeError, ValueError):
+                pass
+            try:
+                data = json.loads(
+                    exc.read().decode("utf-8", "replace"))
+                if isinstance(data, dict):
+                    detail = str(data.get("error", "") or "")
+                    if retry_after <= 0:
+                        retry_after = float(
+                            data.get("retry_after") or 0)
+            except Exception:
+                pass
+            raise SlackError(
+                "Slack %s failed with HTTP %d%s"
+                % (method, exc.code,
+                   (": " + self._redact(detail)) if detail else ""),
+                retry_after=retry_after)
+        except (urllib.error.URLError, OSError) as exc:
+            raise SlackError(
+                "Slack %s failed: %s"
+                % (method, self._redact(str(
+                    exc.reason if hasattr(exc, "reason") else exc))))
+        try:
+            data = json.loads(body)
+        except ValueError:
+            raise SlackError(
+                "Slack %s returned invalid JSON" % method)
+        if not isinstance(data, dict) or not data.get("ok"):
+            error = ""
+            retry_after = 0.0
+            if isinstance(data, dict):
+                error = str(data.get("error", "") or "")
+                try:
+                    retry_after = float(
+                        data.get("retry_after") or 0)
+                except (TypeError, ValueError):
+                    retry_after = 0.0
+            raise SlackError(
+                "Slack %s error: %s"
+                % (method, self._redact(error or "unknown")),
+                retry_after=retry_after)
+        return data
+
+    def _own_user_id(self) -> str:
+        if not self.bot_user_id:
+            data = self._call("auth.test", {}, http_method="GET")
+            user_id = str(data.get("user_id", "") or "")
+            if not user_id:
+                raise SlackError(
+                    "Slack auth.test did not return a user_id; "
+                    "cannot tell the bot's own messages apart")
+            self.bot_user_id = user_id
+        return self.bot_user_id
+
+    def send_message(self, chat_id: str, text: str) -> dict:
+        # Split long text into <=4000-char chunks honestly
+        # rather than letting Slack truncate or reject it.
+        chunks = [text[i:i + 4000]
+                  for i in range(0, max(len(text), 1), 4000)]
+        result = {}
+        for chunk in chunks:
+            result = self._call("chat.postMessage", {
+                "channel": chat_id,
+                "text": self._redact(chunk)})
+        return result if isinstance(result, dict) else {}
+
+    def poll_once(self, core: GatewayCore,
+                  wait: bool = False) -> list[dict]:
+        """One polling round over every configured channel.
+
+        Messages run on threads for the same reason as Telegram:
+        an approval reply arrives in a later round while the task
+        thread waits, so the poll loop must not join task threads.
+        """
+        if not self.channels:
+            raise SlackError(
+                "STYX_SLACK_CHANNELS is not set; name at least "
+                "one channel id for the Slack gateway to poll.")
+        own_user_id = self._own_user_id()
+        results = []
+        threads = []
+        for channel_id in self.channels:
+            cursor = self.cursors.get(channel_id, "")
+            payload = {"channel": channel_id, "limit": 100}
+            if cursor:
+                payload["oldest"] = cursor
+                payload["inclusive"] = "false"
+            data = self._call("conversations.history", payload,
+                              http_method="GET")
+            messages = data.get("messages")
+            if not isinstance(messages, list):
+                messages = []
+            # Slack returns newest first; handle oldest first.
+            messages = sorted(
+                (m for m in messages if isinstance(m, dict)),
+                key=lambda m: _slack_ts_key(m.get("ts", "")))
+            if messages:
+                # Advance past everything seen, skipped or not,
+                # so nothing is reprocessed next round.
+                self.cursors[channel_id] = str(
+                    messages[-1].get("ts", "") or cursor)
+            if not cursor:
+                # Seed round: never replay history as new tasks.
+                # An empty channel seeds at 0 so its first real
+                # message is handled, not swallowed as history.
+                if not messages:
+                    self.cursors[channel_id] = "0"
+                continue
+            for message in messages:
+                if message.get("bot_id") or \
+                        message.get("subtype"):
+                    continue
+                user_id = str(message.get("user", "") or "")
+                if not user_id or user_id == own_user_id:
+                    continue
+                text = str(message.get("text", "") or "")
+                if not text.strip():
+                    continue
+                inbound = InboundMessage(
+                    channel="slack",
+                    platform_user_id=user_id,
+                    chat_id=channel_id,
+                    text=text,
+                    platform_username=str(
+                        message.get("username", "") or ""),
+                    message_id=str(message.get("ts", "")))
+                thread = threading.Thread(
+                    target=lambda m=inbound: results.append(
+                        core.handle_message(m)),
+                    daemon=True)
+                thread.start()
+                threads.append(thread)
+        if wait:
+            for thread in threads:
+                thread.join()
+        return results
+
+    def run(self, core: GatewayCore, max_rounds: int | None = None,
+            poll_interval: float = 5.0) -> int:
+        if not self.token:
+            raise SlackError(
+                "STYX_SLACK_TOKEN is not set; refusing to start "
+                "the Slack gateway")
+        if not self.channels:
+            raise SlackError(
+                "STYX_SLACK_CHANNELS is not set; refusing to "
+                "start the Slack gateway with no channels")
+        rounds = 0
+        while max_rounds is None or rounds < max_rounds:
+            try:
+                self.poll_once(core)
+            except SlackError as exc:
                 if exc.retry_after <= 0:
                     raise
                 # Rate limited: wait the server-stated delay

@@ -63,7 +63,7 @@ table is checked against that help.
 | `styx trajectory export <session\|all> --out file` | Deterministic redacted JSONL export. |
 | `styx profile list\|create\|show\|use\|clone\|delete` | Isolated profiles. |
 | `styx cron add\|list\|show\|remove\|enable\|disable\|run-now\|tick\|daemon\|history` | Durable cron jobs. |
-| `styx gateway telegram\|discord run\|status\|pair`, `styx gateway whatsapp status` | Messaging gateway. |
+| `styx gateway telegram\|discord\|slack run\|status\|pair`, `styx gateway whatsapp status` | Messaging gateway. |
 | `styx recipe list\|show\|validate\|run` | Recipes and the deterministic DAG runner. |
 | `styx mcp list\|health\|tools` | MCP servers, health, deferred tools. |
 | `styx plugins list\|show` | Checksum-pinned code plugins and refusals. |
@@ -252,7 +252,13 @@ Users pair through an allowlist code, chats route
 to profiles, per-channel tool restrictions apply, and in-chat
 exact approvals are bound to a hash with a timeout that denies.
 The first Discord poll per channel seeds the cursor and never
-replays channel history as new tasks.
+replays channel history as new tasks. The Slack gateway uses
+`STYX_SLACK_TOKEN` plus `STYX_SLACK_CHANNELS` (comma-separated
+channel ids); it polls `conversations.history` instead of
+holding a Socket Mode or Events API connection, so receive
+latency is bounded by the poll interval and thread replies
+are not polled. Its first poll per channel likewise seeds
+the cursor and never replays history.
 WhatsApp is an honest seam: webhook payload validation exists,
 sending and receiving are not implemented, and Styx does not fake
 them.

@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.6.0
+
+Stage 11 parity push: gateway breadth (ranked gap 3, continued).
+
+- Slack gateway adapter over the Slack Web API with stdlib
+  urllib: `styx gateway slack run|status|pair`, token from
+  `STYX_SLACK_TOKEN`, polled channels from
+  `STYX_SLACK_CHANNELS`. Same allowlist pairing, per-channel
+  tool restrictions, and hash-bound in-chat exact approvals as
+  Telegram and Discord. Receiving polls
+  `conversations.history` for configured channels instead of
+  holding a Socket Mode or Events API connection (latency
+  bounded by the poll interval; thread replies are not
+  polled). The first poll per channel seeds the cursor and
+  never replays history as new tasks; bot, subtype, empty,
+  and own messages are skipped; HTTP 429 waits the
+  server-stated retry delay. Cron gateway delivery accepts
+  `slack:<channel_id>` alongside `telegram:<chat_id>` and
+  `discord:<channel_id>`. Verified against a stub Slack Web
+  API server (13 new tests); no live Slack workspace token
+  was available, so no live-workspace claim is made.
+- PARITY-LATEST.md baseline refreshed: Claude Code moved to
+  2.1.347 (14 Dec 2026); Hermes Agent still v1.0.4 plus
+  canary.20261214T150348Z-v1.0.4. No row status changed by
+  the 2.1.347 notes.
+- Benchmark local cells rerun (startup, capability probes:
+  `gateway_slack: true`). Model route probes: Codex OAuth
+  route still dead (503); fallback
+  `cbai/deepseek-v4.1-flash` timed out at 75s on both shapes
+  this run, so model cells were not rerun.
+
 ## 0.5.0
 
 Stage 10 parity push: gateway breadth (ranked gap 3).

@@ -111,8 +111,9 @@ First run is local-only: the desktop defaults to the offline mock.
   authority. A curator ages unused skills (stale, then archived,
   never deleted) with an append-only ledger and rollback by hash.
 - Isolated profiles, durable cron jobs, a messaging gateway
-  (Telegram and Discord with allowlist pairing and in-chat exact
-  approvals; Discord receives by polling configured channels),
+  (Telegram, Discord, and Slack with allowlist pairing and
+  in-chat exact approvals; Discord and Slack receive by
+  polling configured channels),
   recipes with a deterministic DAG runner and verifier retries,
   checksum-pinned subprocess plugins, and local, Docker, and SSH
   terminal backends behind the same policy gates.

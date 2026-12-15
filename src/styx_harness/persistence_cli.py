@@ -260,16 +260,25 @@ def _gateway_deliver_fn(args):
     def deliver(job: dict, text: str) -> str:
         target = str(job.get("delivery_target", "") or "")
         channel, _, chat_id = target.partition(":")
-        if channel not in ("telegram", "discord") or not chat_id:
+        if channel not in ("telegram", "discord", "slack") \
+                or not chat_id:
             raise ValueError(
                 "gateway delivery target must be "
-                "telegram:<chat_id> or discord:<channel_id>"
+                "telegram:<chat_id>, discord:<channel_id> or "
+                "slack:<channel_id>"
                 " (got %r); WhatsApp delivery is not implemented"
                 % target)
         from styx_harness.gateway import (
-            DiscordAdapter, TelegramAdapter)
+            DiscordAdapter, SlackAdapter, TelegramAdapter)
 
-        if channel == "discord":
+        if channel == "slack":
+            adapter = SlackAdapter(
+                api_base=getattr(args, "api_base", "") or "")
+            if not adapter.token:
+                raise ValueError(
+                    "STYX_SLACK_TOKEN is not set; gateway "
+                    "delivery cannot send")
+        elif channel == "discord":
             adapter = DiscordAdapter(
                 api_base=getattr(args, "api_base", "") or "")
             if not adapter.token:
@@ -536,22 +545,26 @@ def cmd_gateway(args) -> int:
     config = cli.load_config(args)
     from styx_harness.gateway import (
         DiscordAdapter, DiscordError, GatewayCore, GatewayStore,
-        TelegramAdapter, TelegramError, WhatsAppAdapter)
+        SlackAdapter, SlackError, TelegramAdapter,
+        TelegramError, WhatsAppAdapter)
 
     store = GatewayStore(os.path.join(config.styx_home, "gateway"))
     if channel == "whatsapp":
         print(json.dumps(WhatsAppAdapter().status(), indent=2))
         return 0
-    if channel not in ("telegram", "discord"):
+    if channel not in ("telegram", "discord", "slack"):
         print("Styx: unknown gateway channel %r" % channel,
               file=sys.stderr)
         return 2
-    adapter = (DiscordAdapter(
+    adapter = (SlackAdapter(
         api_base=getattr(args, "api_base", "") or "")
+        if channel == "slack" else DiscordAdapter(
+            api_base=getattr(args, "api_base", "") or "")
         if channel == "discord" else TelegramAdapter(
             api_base=getattr(args, "api_base", "") or ""))
-    token_env = ("STYX_DISCORD_TOKEN" if channel == "discord"
-                 else "STYX_TELEGRAM_TOKEN")
+    token_env = {"slack": "STYX_SLACK_TOKEN",
+                 "discord": "STYX_DISCORD_TOKEN"}.get(
+                     channel, "STYX_TELEGRAM_TOKEN")
     if action == "status":
         status = adapter.status()
         status["profile"] = config.profile
@@ -582,8 +595,12 @@ def cmd_gateway(args) -> int:
             print("Styx: %s is not set%s. The token comes from "
                   "the environment only, never a config file."
                   % (token_env,
-                     " or STYX_DISCORD_CHANNELS names no channel"
-                     if channel == "discord" and adapter.token
+                     " or %s names no channel" % (
+                         "STYX_SLACK_CHANNELS"
+                         if channel == "slack"
+                         else "STYX_DISCORD_CHANNELS")
+                     if channel in ("discord", "slack")
+                     and adapter.token
                      else ""), file=sys.stderr)
             return 2
         mock_provider = _shared_mock(args)
@@ -610,7 +627,7 @@ def cmd_gateway(args) -> int:
               "Ctrl-C to stop."
               % (channel.capitalize(), config.profile))
         try:
-            if channel == "discord":
+            if channel in ("discord", "slack"):
                 rounds = adapter.run(
                     core,
                     max_rounds=getattr(args, "max_rounds", None))
@@ -620,7 +637,7 @@ def cmd_gateway(args) -> int:
                     max_rounds=getattr(args, "max_rounds", None),
                     poll_timeout=getattr(args, "poll_timeout", 25)
                     or 25)
-        except (TelegramError, DiscordError) as exc:
+        except (TelegramError, DiscordError, SlackError) as exc:
             print("Styx: %s" % redact_text(str(exc)),
                   file=sys.stderr)
             return 1

@@ -96,3 +96,29 @@ regression or improvement is claimed from it. Model cells were
 not rerun: the gateway change does not touch the model loop,
 and the Codex OAuth route status from the route probes above
 (upstream 401) was not re-probed this run.
+
+## Stage 11 rerun (2026-12-15, Styx 0.6.0, local cells only)
+
+Route probes against local 9Router http://127.0.0.1:20128
+(started from ~/workspace/9router-local/start-local.sh;
+names/status only, no secret values): GET /v1/models 200
+(0.04s); chat cx/gpt-6-luna 503 (8.21s, Codex OAuth route
+still dead); chat darren1 503 (0.02s); chat Claude111 503
+(9.12s); chat Hermes111 timeout (75.08s); chat
+cbai/deepseek-v4.1-flash timeout (75.05s);
+anthropic-messages cbai/deepseek-v4.1-flash timeout
+(75.09s). The fallback model that served the Stage 9 run
+did not answer within the probe timeout this run, so model
+cells were not rerun and are not claimed; the gateway change
+does not touch the model loop.
+
+Affected local cells rerun after the Slack gateway landed:
+`capability_probes` pass, now also reporting
+`gateway_slack: true` alongside `gateway_telegram: true,
+gateway_discord: true` (all previous probes still true).
+`startup` pass, --version median 0.200s (n=5, min 0.188 max
+0.253), --help median 0.195s (n=3), in line with the 0.2s
+Stage 9 figure; no regression or improvement claimed.
+Versions: Styx 0.6.0 (local cells run just before the
+version bump, same code); Claude Code baseline 2.1.347 and
+Hermes v1.0.4 were not rerun this stage.

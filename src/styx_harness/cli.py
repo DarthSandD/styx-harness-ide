@@ -38,6 +38,7 @@ Usage:
   styx cron run-now <id> | tick [--dry-run] | daemon | history
   styx gateway telegram run | status | pair
   styx gateway discord run | status | pair
+  styx gateway slack run | status | pair
   styx gateway whatsapp status
   styx recipe list | show <name> | validate <name> | run <name>
   styx mcp list | health | tools
@@ -87,11 +88,12 @@ Persistence surfaces (Stage 5): isolated profiles (--profile or
 STYX_PROFILE on every command; the default profile keeps the
 legacy ~/.styx and ./data paths), durable cron jobs that run
 unattended with exact approvals denied and recorded unless a
-narrow allow rule pre-authorizes them, Telegram and Discord
-gateways with allowlist pairing and in-chat exact approvals
-bound to a hash (tokens from STYX_TELEGRAM_TOKEN /
-STYX_DISCORD_TOKEN only, Discord channels from
-STYX_DISCORD_CHANNELS; WhatsApp is an honest seam,
+narrow allow rule pre-authorizes them, Telegram, Discord
+and Slack gateways with allowlist pairing and in-chat exact
+approvals bound to a hash (tokens from STYX_TELEGRAM_TOKEN /
+STYX_DISCORD_TOKEN / STYX_SLACK_TOKEN only, Discord channels
+from STYX_DISCORD_CHANNELS, Slack channels from
+STYX_SLACK_CHANNELS; WhatsApp is an honest seam,
 not implemented), YAML or JSON recipes with a deterministic DAG
 runner and verifier retries, MCP user/project/local scopes with
 whole-entry precedence, limits, env filtering, and HTTP
@@ -2252,7 +2254,8 @@ SLASH_HELP = """Slash commands:
   /profile       show the active isolated profile and its paths
   /cron          list cron jobs for this profile
   /recipes       list recipes for this profile
-  /gateway       gateway status (telegram, discord, whatsapp seam)
+  /gateway       gateway status (telegram, discord, slack,
+                 whatsapp seam)
   /plugins       list code plugins and refusals
   /mcp           list MCP servers and deferred tools
   /model [name]  show provider and model, or switch model mid-session
@@ -2424,8 +2427,8 @@ def cmd_repl(args) -> int:
                         recipe["description"][:100]))
             elif command == "/gateway":
                 from styx_harness.gateway import (
-                    DiscordAdapter, GatewayStore, TelegramAdapter,
-                    WhatsAppAdapter)
+                    DiscordAdapter, GatewayStore, SlackAdapter,
+                    TelegramAdapter, WhatsAppAdapter)
 
                 adapter = TelegramAdapter()
                 store = GatewayStore(os.path.join(
@@ -2439,6 +2442,12 @@ def cmd_repl(args) -> int:
                       "STYX_DISCORD_TOKEN, channels from "
                       "STYX_DISCORD_CHANNELS)"
                       % ("configured" if discord.configured
+                         else "not configured"))
+                slack = SlackAdapter()
+                print("Slack: %s (token from "
+                      "STYX_SLACK_TOKEN, channels from "
+                      "STYX_SLACK_CHANNELS)"
+                      % ("configured" if slack.configured
                          else "not configured"))
                 print("Allowlisted principals: %d"
                       % len(store.principals()))
@@ -2941,7 +2950,7 @@ def build_parser() -> argparse.ArgumentParser:
     cron_p.add_argument("--delivery", default="file",
                         choices=["file", "log", "gateway", "none"])
     cron_p.add_argument("--delivery-target", default="",
-                        help="log path, telegram:<chat_id> or discord:<channel_id>")
+                        help="log path, telegram:<chat_id>, discord:<channel_id> or slack:<channel_id>")
     cron_p.add_argument("--overlap", default="skip",
                         choices=["skip", "queue"])
     cron_p.add_argument("--missed", default="skip",
@@ -2963,14 +2972,15 @@ def build_parser() -> argparse.ArgumentParser:
     cron_p.add_argument("--limit", type=int, default=50)
     cron_p.add_argument("--mock-script", default="")
     cron_p.add_argument("--api-base", default="",
-                        help="Telegram API base (stub servers)")
+                        help="gateway API base (stub servers)")
     cron_p.set_defaults(func=cmd_cron)
 
     gateway_p = sub.add_parser(
-        "gateway", help="Messaging gateway: telegram/discord run, status, pair; whatsapp status")
+        "gateway", help="Messaging gateway: telegram/discord/slack run, status, pair; whatsapp status")
     _add_global_args(gateway_p, suppress=True)
     gateway_p.add_argument("channel",
-                           choices=["telegram", "discord", "whatsapp"])
+                           choices=["telegram", "discord", "slack",
+                                    "whatsapp"])
     gateway_p.add_argument("action",
                            choices=["run", "status", "pair"])
     gateway_p.add_argument("--pair-permission-mode", default="ask",

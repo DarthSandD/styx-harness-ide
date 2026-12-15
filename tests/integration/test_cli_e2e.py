@@ -58,7 +58,7 @@ class TestCliE2E(unittest.TestCase):
             capture_output=True, text=True, timeout=30, cwd=ROOT, env=ENV,
         )
         self.assertEqual(result.returncode, 0)
-        self.assertIn("styx 0.5.0", result.stdout)
+        self.assertIn("styx 0.6.0", result.stdout)
 
 
 if __name__ == "__main__":

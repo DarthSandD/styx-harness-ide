@@ -385,3 +385,21 @@ so no live-channel claim. Slack/Signal/Email adapters and a real
 WhatsApp implementation remain open. Competitor baseline moved
 to Hermes v1.0.4 (Claude Code still 2.1.346); see
 PARITY-LATEST.md.
+
+Stage 11 gateway breadth (15 Dec 2026, 0.6.0): Slack gateway
+adapter alongside Telegram and Discord, same allowlist
+pairing, per-channel tool restrictions, and hash-bound
+in-chat exact approvals. Receiving polls configured channels
+over the Slack Web API conversations.history endpoint
+(STYX_SLACK_TOKEN, STYX_SLACK_CHANNELS) instead of holding a
+Socket Mode or Events API connection; latency is bounded by
+the poll interval and thread replies are not polled. First
+poll seeds the cursor and never replays history; bot,
+subtype, empty, and own messages are skipped; HTTP 429
+honours Retry-After. Cron delivery accepts
+slack:<channel_id>. Evidence: unit/test_slack_gateway.py
+(13 tests) against a stub Slack Web API server; no live
+Slack workspace token on the VM, so no live-workspace claim.
+Signal/Email adapters and a real WhatsApp implementation
+remain open. Competitor baseline moved to Claude Code
+2.1.347 (Hermes still v1.0.4); see PARITY-LATEST.md.
