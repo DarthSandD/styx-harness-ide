@@ -91,8 +91,13 @@ First run is local-only: the desktop defaults to the offline mock.
   exact directory. An edit approval shows the exact diff and binds
   the exact old and new content. `git push` is hard-blocked.
 - Permission rules (deny over ask over allow, with specifiers and
-  shell decomposition), permission modes (observe, ask, trusted,
-  plan), and a sandbox dial that is separate from approvals.
+  shell decomposition), permission modes (observe, ask, auto,
+  trusted, plan), and a sandbox dial that is separate from
+  approvals. Auto mode sends low/medium exact approvals to a
+  classifier model first (`--auto-classifier-model`, default the
+  session model); high risk, rule asks, and force-approval
+  actions still ask the human, and reviewer errors escalate to
+  the human prompt instead of approving.
 - Plan mode as a permission state with a plan file, shadow-git
   checkpoints with files-only rewind, and a context inspector that
   shows estimated tokens by category.

@@ -77,7 +77,9 @@ Settings scopes: ~/.styx/settings.json (user),
 <workspace>/.styx/settings.local.json (local). An untrusted
 workspace cannot load project hooks or grant itself permission
 allow rules; run `styx trust` once per workspace to trust it.
-Permission modes: observe, ask, trusted, plan. Sandbox dial:
+Permission modes: observe, ask, auto (classifier-reviewed
+exact approvals; high risk still asks), trusted, plan.
+Sandbox dial:
 --sandbox off, workspace-write, or read-only, separate from
 approvals. Web tools (web_fetch, web_search) need exact approval
 unless a WebFetch(domain) or WebSearch(pattern) allow rule covers
@@ -443,6 +445,9 @@ _ENV_FIELDS = {
     "STYX_AUTO_APPROVE_HIGH": "auto_approve_high",
     "STYX_ALLOW_NETWORK": "allow_network",
     "STYX_PERMISSION_MODE": "permission_mode",
+    "STYX_AUTO_CLASSIFIER_MODEL": "auto_classifier_model",
+    "STYX_AUTO_MAX_CONSECUTIVE_ESCALATIONS":
+        "auto_max_consecutive_escalations",
     "STYX_SANDBOX": "sandbox",
     "STYX_SANDBOX_REQUIRED": "sandbox_required",
     "STYX_TRUST_WORKSPACE": "trust_workspace",
@@ -573,6 +578,8 @@ def load_config(args) -> StyxConfig:
         config.stream = False
     if getattr(args, "permission_mode", ""):
         config.permission_mode = args.permission_mode
+    if getattr(args, "auto_classifier_model", ""):
+        config.auto_classifier_model = args.auto_classifier_model
     if getattr(args, "sandbox", ""):
         config.sandbox = args.sandbox
     if getattr(args, "sandbox_required", False):
@@ -1084,8 +1091,12 @@ def _add_global_args(target, suppress: bool) -> None:
     target.add_argument("--allow-network", action="store_true", default=argparse.SUPPRESS if suppress else False)
     target.add_argument("--no-stream", action="store_true", default=argparse.SUPPRESS if suppress else False)
     target.add_argument("--interactive", action="store_true", default=argparse.SUPPRESS if suppress else False)
-    target.add_argument("--permission-mode", choices=["observe", "ask", "trusted", "plan"],
+    target.add_argument("--permission-mode", choices=["observe", "ask", "auto", "trusted", "plan"],
                         default=argparse.SUPPRESS if suppress else "")
+    target.add_argument("--auto-classifier-model", default=default,
+                        help="model that reviews exact approvals in "
+                             "auto permission mode (default: the "
+                             "session model on the same route)")
     target.add_argument("--sandbox", choices=["off", "workspace-write", "read-only"],
                         default=argparse.SUPPRESS if suppress else "")
     target.add_argument("--sandbox-required", action="store_true", default=argparse.SUPPRESS if suppress else False)
@@ -3003,7 +3014,7 @@ def build_parser() -> argparse.ArgumentParser:
     gateway_p.add_argument("action",
                            choices=["run", "status", "pair"])
     gateway_p.add_argument("--pair-permission-mode", default="ask",
-                           choices=["observe", "ask", "plan"])
+                           choices=["observe", "ask", "auto", "plan"])
     gateway_p.add_argument("--tool", action="append", default=[],
                            help="allowed tool for the paired user")
     gateway_p.add_argument("--api-base", default="",

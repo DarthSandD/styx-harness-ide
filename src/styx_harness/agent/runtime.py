@@ -200,6 +200,9 @@ class AgentRuntime:
                 self.event_log_path = str(path)
         self.event_callback = None
         self.approval_callback = None
+        # Stage 14 auto mode reviewer, built lazily on first use.
+        self._auto_reviewer = None
+        self._auto_reviewer_error = ''
         self.stream_callback = stream_callback
         self.cancelled = False
         self._legacy_call_counter = 0
@@ -688,7 +691,8 @@ class AgentRuntime:
 
     def _permission_mode(self) -> str:
         mode = str(getattr(self.config, "permission_mode", "ask") or "ask").lower()
-        return mode if mode in ("observe", "ask", "trusted", "plan") else "ask"
+        return mode if mode in ("observe", "ask", "auto", "trusted",
+                                "plan") else "ask"
 
     def approval_detail(self, call: dict) -> dict:
         """Human-facing exact detail for an approval card.
@@ -838,6 +842,95 @@ class AgentRuntime:
         self._record({"type": "approval_resolved", **resolved_payload})
         return verdict if verdict == "cancel" else verdict is True
 
+
+    def _get_auto_reviewer(self):
+        """Build the auto-mode classifier reviewer once, or None.
+
+        A named auto_classifier_model gets its own provider through
+        the provider factory (same route, different model); without
+        one the session provider reviews. Any build failure is
+        recorded and review escalates to the human: auto mode
+        degrades to ask, never to silent approval.
+        """
+        if self._auto_reviewer is not None or self._auto_reviewer_error:
+            return self._auto_reviewer
+        from styx_harness.policy.auto_review import AutoReviewer
+
+        provider = self.provider
+        model_name = str(getattr(self.config, "model", "") or "")
+        classifier_model = str(getattr(
+            self.config, "auto_classifier_model", "") or "")
+        if classifier_model:
+            model_name = classifier_model
+            if self.provider_factory is None:
+                self._auto_reviewer_error = (
+                    "auto_classifier_model %s set but no provider "
+                    "factory is available" % classifier_model)
+                return None
+            from dataclasses import replace as _replace
+
+            try:
+                made = self.provider_factory(
+                    _replace(self.config, model=classifier_model), None)
+            except Exception as exc:
+                made = None
+                self._auto_reviewer_error = (
+                    "auto classifier model %s unavailable (%s)"
+                    % (classifier_model, redact_text(str(exc))))
+            if made is None:
+                if not self._auto_reviewer_error:
+                    self._auto_reviewer_error = (
+                        "auto classifier model %s unavailable"
+                        % classifier_model)
+                return None
+            provider = made
+        self._auto_reviewer = AutoReviewer(
+            provider, model_name=model_name,
+            max_consecutive_escalations=int(getattr(
+                self.config, "auto_max_consecutive_escalations", 3)
+                or 0))
+        return self._auto_reviewer
+
+    def _auto_review(self, call: dict, key: str, risk: str,
+                     reasons: list[str]) -> bool:
+        """Classifier review for one exact action in auto mode.
+
+        Returns True only when the reviewer approved this exact
+        key; the caller then binds the normal exact approval.
+        Every other outcome (escalate, error, stopped, high risk)
+        returns False and the human path runs unchanged. The
+        verdict is recorded either way.
+        """
+        if self._permission_mode() != "auto":
+            return False
+        reviewer = self._get_auto_reviewer()
+        if reviewer is None:
+            payload = {"tool_call_id": call.get("id", ""),
+                       "name": call.get("name", ""), "command": key,
+                       "risk_level": risk, "decision": "escalate",
+                       "reason": self._auto_reviewer_error,
+                       "model": ""}
+            self._append_event("auto_review", payload)
+            self._record({"type": "auto_review", **payload})
+            return False
+        detail = self.approval_detail(call)
+        with self._approval_lock:
+            verdict = reviewer.review(
+                task=self.state.task, tool=str(call.get("name", "")),
+                key=key, risk=risk, reasons=list(reasons),
+                detail=str(detail.get("diff", "") or ""))
+        payload = {"tool_call_id": call.get("id", ""),
+                   "name": call.get("name", ""), "command": key,
+                   "risk_level": risk,
+                   "decision": "approve" if verdict.approved
+                   else "escalate",
+                   "reason": verdict.reason, "model": verdict.model,
+                   "reviews": reviewer.reviews,
+                   "stopped": reviewer.stopped}
+        self._append_event("auto_review", payload)
+        self._record({"type": "auto_review", **payload})
+        return bool(verdict.approved)
+
     def _approve_exact(self, call: dict, key: str, risk: str, reasons: list[str],
                        force: bool = False):
         """Exact-approval gate for edit and write.
@@ -858,6 +951,13 @@ class AgentRuntime:
             return False, "rejected"
         if "approval required" not in message:
             return False, "blocked"
+        # Auto mode: classifier review before the human prompt.
+        # force=True (rule ask, credential fill, voice, deletes)
+        # never reaches the reviewer.
+        if not force and self._auto_review(call, key, risk, reasons):
+            self.policy.approvals.approve(
+                key, self.terminal.current_dir, risk)
+            return True, "approved"
         if self.approval_callback is None:
             # Still record the request and its resolution so the event
             # log shows why nothing ran.
@@ -2673,7 +2773,21 @@ class AgentRuntime:
                               "risk_level": decision.risk_level,
                               "reasons": decision.reasons})
                 return self._blocked_result("approval rejected: %s" % command), "rejected"
-            if "approval required" in error and self.approval_callback is not None:
+            if "approval required" in error and rule_decision != "ask" \
+                    and self._auto_review(
+                        call, command, decision.risk_level,
+                        decision.reasons):
+                # Classifier approved this exact command; bind the
+                # exact approval and re-evaluate so the hard floor
+                # is checked again on the same string.
+                self.policy.approvals.approve(
+                    command, self.terminal.current_dir,
+                    decision.risk_level)
+                decision = self.policy.evaluate(
+                    command, self.terminal.current_dir,
+                    rule_decision=rule_decision)
+            if not decision.allowed and "approval required" in error \
+                    and self.approval_callback is not None:
                 verdict = self._ask_approval(
                     call, command, decision.risk_level, decision.reasons)
                 if verdict == "cancel":

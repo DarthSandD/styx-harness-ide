@@ -244,7 +244,8 @@ def validate_job(job: dict) -> dict:
             "observe", "ask", "plan"):
         raise ValueError(
             "cron job %s permission_mode must be observe, ask, or "
-            "plan; trusted is not available unattended" % job_id)
+            "plan; trusted and auto are not available "
+            "unattended" % job_id)
     budget = job.get("budget") or {}
     if not isinstance(budget, dict):
         raise ValueError("cron job %s budget must be an object"

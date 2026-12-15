@@ -31,7 +31,7 @@ read from the environment only (`STYX_API_KEY`,
 
 Global flags work before or after the subcommand: `--workspace`,
 `--data-dir`, `--profile`, `--provider`, `--model`, `--base-url`,
-`--permission-mode {observe,ask,trusted,plan}`,
+`--permission-mode {observe,ask,auto,trusted,plan}`,
 `--sandbox {off,workspace-write,read-only}`, `--trust-workspace`,
 budget flags (`--max-iterations`, `--max-total-tokens`,
 `--max-cost-usd`, and friends), and `--config`. Run
@@ -110,8 +110,18 @@ provenance of every value. See `.env.example` and
 
 Permission modes: `observe` (read-only, including shell
 inspection limits), `plan` (read-only plus a plan file), `ask`
-(exact approval for mutations), `trusted` (medium risk
-auto-approved, high risk still asks). Permission rules use
+(exact approval for mutations), `auto` (a classifier model
+reviews low/medium exact approvals first and escalates the
+rest to the human prompt; `--auto-classifier-model` or
+`STYX_AUTO_CLASSIFIER_MODEL` names the reviewer model on the
+same route, default the session model; high risk, permission
+rule asks, credential fills, and other force-approval actions
+never reach the reviewer, and review stops for the session
+after `STYX_AUTO_MAX_CONSECUTIVE_ESCALATIONS` escalations in a
+row, default 3), `trusted` (medium risk auto-approved, high
+risk still asks). An untrusted workspace cannot select a
+permission mode, pre-approve risk classes, or pick the
+reviewer model through project settings. Permission rules use
 deny over ask over allow with specifiers such as `Bash(git *)`,
 `WebFetch(example.com)`, and `Edit(src/**)`. The sandbox dial
 (`--sandbox`) is separate from approvals; add

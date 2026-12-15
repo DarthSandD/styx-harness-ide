@@ -1,5 +1,48 @@
 # Changelog
 
+## 0.9.0
+
+Stage 14 parity push: auto mode, classifier-reviewed approvals
+(ranked gap 5).
+
+- New `auto` permission mode (`--permission-mode auto`,
+  `STYX_PERMISSION_MODE=auto`, desktop mode select, gateway
+  pairing): low/medium exact approvals are reviewed by a second
+  model call with no tools (`policy/auto_review.py`) before the
+  human prompt. `--auto-classifier-model` /
+  `STYX_AUTO_CLASSIFIER_MODEL` names a reviewer model on the same
+  route; empty reviews with the session provider/model. The
+  reviewer can only approve that one exact action or escalate to
+  the human path: high risk, permission rule asks, credential
+  fills, voice commands, and other force-approval actions never
+  reach it, and prohibited commands, outside-workspace paths,
+  and rule denies are decided before review. Malformed verdicts,
+  reviewer errors, and timeouts escalate; review stops for the
+  session after 3 escalations in a row
+  (`STYX_AUTO_MAX_CONSECUTIVE_ESCALATIONS`). Every verdict is
+  recorded as an `auto_review` event with model and reason.
+  Delegation intersects auto between trusted and ask, so a child
+  cannot widen into it. Cron still refuses auto unattended.
+- Safety fix found while wiring auto: an untrusted workspace
+  could select its own permission mode and pre-approve risk
+  classes through project settings. `permission_mode`,
+  `auto_approve_*`, the reviewer model, sandbox, allow-network,
+  and trust keys are now dropped from untrusted project/local
+  settings.
+- Verified with 15 new tests (full suite 465 green locally):
+  scripted reviewer approve/escalate/error paths, high-risk and
+  prohibited bash never reviewed, rule-ask skip, delegation
+  intersection, untrusted-settings block. Real-model smoke on
+  the 9Router fallback (`cbai/deepseek-v4.1-flash`) did not
+  complete: full-prompt latency exceeded the 60s provider
+  timeout on both shapes; one run reached review and escalated
+  on reviewer timeout exactly as designed. No real-model
+  auto-approval is claimed. Codex OAuth route still dead (503).
+- PARITY-LATEST.md version watch: Claude Code still 2.1.347,
+  Hermes still v1.0.4 plus canary.20261215T065603Z-v1.0.4; no
+  baseline movement. Benchmark local cells rerun (startup
+  0.190s, capability probes now report `auto_mode: true`).
+
 ## 0.8.0
 
 Stage 13 parity push: gateway breadth (ranked gap 3, last

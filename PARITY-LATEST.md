@@ -1,7 +1,7 @@
 # Styx parity audit: latest competitor baseline
 
 Date: 15 December 2026 (Asia/Jakarta)
-Styx: v0.8.0 (Stage 13, this run; audit rows below were tagged
+Styx: v0.9.0 (Stage 14, this run; audit rows below were tagged
 against v0.3.0 and re-tagged only where a later addendum says so)
 Claude Code baseline: 2.1.347, released 14 December 2026 [C1]
 (moved from 2.1.346; re-checked 15 Dec 2026 via the GitHub
@@ -445,3 +445,38 @@ model `cx/gpt-6-luna` still 503 (dead), combos 503/timeout,
 fallback `cbai/deepseek-v4.1-flash` timed out at 75s on
 both shapes, so model cells were not rerun and no model
 movement is claimed.
+
+## Addendum 2026-12-15: Stage 14 auto mode
+
+Landed in the 15 Dec 2026 parity run (0.9.0): auto mode
+(ranked gap 5). `--permission-mode auto` sends low/medium exact
+approvals to a classifier model (`policy/auto_review.py`,
+`--auto-classifier-model` on the same route, default the
+session model) that may approve that one exact action or
+escalate to the human prompt. The hard floor is unchanged:
+prohibited commands, outside-workspace paths, and rule denies
+are decided before review; high risk, rule asks, credential
+fills, voice, and other force-approval actions never reach the
+reviewer; malformed verdicts, errors, and timeouts escalate;
+review stops after 3 consecutive escalations. The auto-mode
+row above moves from missing to partial (Styx auto is opt-in,
+not the default starting mode, and high risk always asks);
+scorecard counts unchanged until the next audit re-tags rows.
+Also fixed: untrusted project settings could select a
+permission mode and pre-approve risk classes; those keys are
+now dropped from untrusted scopes. Verified by 15 new tests
+(full suite 465 green locally).
+
+Version watch this run: Claude Code still 2.1.347 latest
+stable and Hermes still v1.0.4 plus
+canary.20261215T065603Z-v1.0.4 (GitHub releases API, 15 Dec
+2026); no baseline movement.
+
+Benchmark this run (bench/RESULTS.md Stage 14 rerun): local
+cells plus route probes and an auto-mode smoke. Codex OAuth
+model `cx/gpt-6-luna` still 503 (dead); fallback
+`cbai/deepseek-v4.1-flash` answered tiny probes (200, 47.11s
+OpenAI shape, 1.9s Anthropic shape) but full-prompt latency
+exceeded the 60s provider timeout in three auto-mode smokes,
+so no real-model auto-approval is claimed; one smoke reached
+review and escalated on reviewer timeout as designed.

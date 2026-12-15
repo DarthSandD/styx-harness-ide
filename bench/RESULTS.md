@@ -175,3 +175,39 @@ Versions: Styx 0.8.0 (local cells run just before the
 version bump, same code); Claude Code baseline 2.1.347 and
 Hermes v1.0.4 plus canary.20261215T065603Z-v1.0.4 were not
 rerun this stage.
+
+## Stage 14 rerun (2026-12-15, Styx 0.9.0, local cells + auto smoke)
+
+Route probes against local 9Router http://127.0.0.1:20128
+(names/status only, no secret values): GET /v1/models 200
+(0.03s); chat cx/gpt-6-luna 503 (8.65s, Codex OAuth route
+still dead); chat darren1 503 (0.02s); chat Claude111 503
+(9.04s); chat Hermes111 timeout (75.07s); chat
+cbai/deepseek-v4.1-flash 200 (47.11s, served
+deepseek-v4.1-flash); anthropic-messages
+cbai/deepseek-v4.1-flash 200 (1.9s).
+
+Affected local cells rerun after auto mode landed:
+`capability_probes` pass, now also reporting
+`auto_mode: true` alongside all previous probes including
+gateway_telegram/discord/slack/email/signal. `startup` pass,
+--version median 0.190s (n=5, min 0.186 max 0.197), --help
+median 0.206s (n=3), in line with earlier figures; no
+regression or improvement claimed. Versions: Styx 0.9.0
+(local cells run just before the version bump, same code);
+Claude Code baseline 2.1.347 and Hermes v1.0.4 plus
+canary.20261215T065603Z-v1.0.4 were not rerun this stage.
+
+Auto-mode real-model smoke (affected cell, new): three runs
+of a one-write task in `--permission-mode auto` against
+`cbai/deepseek-v4.1-flash` (session model also the reviewer).
+None completed: full-prompt latency exceeded the 60s provider
+timeout on both the OpenAI shape (181.1s stopped, 0 tool
+calls; second run 127.72s, 1 tool call) and the Anthropic
+shape (181.39s, 0 tool calls). The second run reached the
+reviewer, which timed out and escalated to the human path
+exactly as designed, so the write was blocked with no
+approval callback rather than silently approved. Recorded as
+a route-latency blocker, not a pass: no real-model
+auto-approval is claimed this stage. Auto-mode logic is
+verified by unit/test_auto_mode.py with a scripted reviewer.

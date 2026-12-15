@@ -17,7 +17,7 @@ open equivalent.
 | --- | --- | --- |
 | Native tool calling, parallel batches | Native loop, parallel read batches, repeat guard | done |
 | Deferred tool namespaces, tool_search | MCP schemas load via tool_search; native tools always advertised | partial |
-| Exact approval cards | Exact approvals with diffs, per-origin browser, per-hash evaluate/artifact/connector | done |
+| Exact approval cards | Exact approvals with diffs, per-origin browser, per-hash evaluate/artifact/connector; auto mode classifier-reviews low/medium approvals, high risk and force-approval actions still ask | done |
 | Options widget (tappable choices) | ask_user with options; numbered choice in CLI/REPL | done |
 | Todo checklist | todo tool, persisted per session | done |
 | Subagents, coordinator, resume | delegate with worktrees, permission intersection, background | done |

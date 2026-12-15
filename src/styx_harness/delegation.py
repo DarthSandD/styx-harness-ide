@@ -27,11 +27,16 @@ import os
 import re
 from dataclasses import dataclass, field
 
-PERMISSION_MODES = ("observe", "ask", "trusted", "plan")
+PERMISSION_MODES = ("observe", "ask", "auto", "trusted", "plan")
 # Higher is stricter. observe outranks plan: both are read-only, and
 # observe additionally blocks read-only shell inspection patterns the
 # plan mode allows, so the intersection of the two is observe.
-_MODE_RANK = {"trusted": 0, "ask": 1, "plan": 2, "observe": 3}
+# auto sits between trusted and ask: the classifier can
+# approve medium actions the human would be asked about in
+# ask mode, but high risk and force-approval actions still
+# reach the human, unlike trusted risk-class auto-approve.
+_MODE_RANK = {"trusted": 0, "auto": 1, "ask": 2, "plan": 3,
+              "observe": 4}
 
 READ_ONLY_TOOLS = ["read", "glob", "grep"]
 # Tools a child may never receive, whatever a profile asks for.

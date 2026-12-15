@@ -50,6 +50,16 @@ UNTRUSTED_BLOCKED_KEYS = (
     "vault_passphrase_env", "vault_passphrase_file", "vault",
     "voice_tts_command", "voice_stt_command",
     "voice_timeout_seconds", "voice",
+    # Stage 14 approval authority: an untrusted repo must not pick
+    # its own permission mode (auto/trusted), pre-approve risk
+    # classes, choose the auto-mode reviewer model, or switch the
+    # sandbox off. Restricting values still arrive via deny/ask
+    # rules above.
+    "permission_mode", "permissionMode",
+    "auto_approve_low", "auto_approve_medium", "auto_approve_high",
+    "auto_classifier_model", "auto_max_consecutive_escalations",
+    "sandbox", "sandbox_required", "sandboxRequired",
+    "allow_network", "trust_workspace",
 )
 
 

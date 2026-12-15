@@ -92,9 +92,18 @@ class StyxConfig:
     auto_approve_medium: bool = False
     auto_approve_high: bool = False
     allow_network: bool = False
-    # observe, ask, trusted, or plan. Plan is a permission state:
-    # read-only tools only, edits and mutating commands blocked.
+    # observe, ask, auto, trusted, or plan. Plan is a permission
+    # state: read-only tools only, edits and mutating commands
+    # blocked. Auto sends low/medium exact approvals to a
+    # classifier model first (policy/auto_review.py); high risk,
+    # rule asks, and force-approval actions still need the human.
     permission_mode: str = "ask"
+    # Stage 14 auto mode. auto_classifier_model names a second
+    # model on the same provider route for approval review; empty
+    # reviews with the session provider/model. Review stops for
+    # the session after this many escalations in a row (0 = never).
+    auto_classifier_model: str = ""
+    auto_max_consecutive_escalations: int = 3
     # Sandbox dial, separate from approvals: off, workspace-write,
     # or read-only. required makes a missing backend fail closed
     # instead of running unsandboxed with a warning label.
@@ -218,6 +227,11 @@ class StyxConfig:
                 "STYX_AUTO_APPROVE_HIGH", defaults.auto_approve_high),
             allow_network=_env_bool("STYX_ALLOW_NETWORK", defaults.allow_network),
             permission_mode=os.environ.get("STYX_PERMISSION_MODE", defaults.permission_mode),
+            auto_classifier_model=os.environ.get(
+                "STYX_AUTO_CLASSIFIER_MODEL", defaults.auto_classifier_model),
+            auto_max_consecutive_escalations=_env_int(
+                "STYX_AUTO_MAX_CONSECUTIVE_ESCALATIONS",
+                defaults.auto_max_consecutive_escalations),
             sandbox=os.environ.get("STYX_SANDBOX", defaults.sandbox),
             sandbox_required=_env_bool("STYX_SANDBOX_REQUIRED", defaults.sandbox_required),
             trust_workspace=_env_bool("STYX_TRUST_WORKSPACE", defaults.trust_workspace),

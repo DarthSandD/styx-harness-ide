@@ -211,7 +211,7 @@ editor, xterm, panels, palette). Final audit counts are below.
 | Streaming output | 0 | done |
 | Native tool use: read, edit exact-replace, write, glob, grep, bash | 0 | done |
 | Parallel tool calls | 0 | done (read batches) |
-| Permission modes and exact approval prompts | 0 ask/observe/trusted, 1 rules | done: observe, ask, trusted, plan, exact approvals |
+| Permission modes and exact approval prompts | 0 ask/observe/trusted, 1 rules | done: observe, ask, auto (classifier-reviewed), trusted, plan, exact approvals |
 | Permission rules deny over ask over allow, with specifiers | 1 | done, with shell decomposition |
 | Sandbox separate from approvals | 1 | partial: off, workspace-write, read-only; bubblewrap verified on Linux, sandbox-exec profile generated but not yet run on macOS |
 | Slash commands | 1 core set, grows per stage | done core set plus stage 2 context, skills, memory, compact and stage 4 inbox, learn, journey, search, reflect, extended skills |
@@ -442,4 +442,27 @@ signal:<recipient>. Evidence: unit/test_signal_gateway.py
 live Signal number on the VM, so no live-Signal claim. A
 real WhatsApp implementation remains open. Competitor
 baseline: Claude Code 2.1.347, Hermes v1.0.4 plus canary
+canary.20261215T065603Z-v1.0.4; see PARITY-LATEST.md.
+
+Stage 14 auto mode (15 Dec 2026, 0.9.0): classifier-reviewed
+exact approvals (ranked gap 5). In `auto` permission mode a
+second model call with no tools reviews low/medium exact
+approvals (`policy/auto_review.py`,
+`--auto-classifier-model`/`STYX_AUTO_CLASSIFIER_MODEL`, default
+the session model) and may approve that one exact action or
+escalate to the human prompt. High risk, rule asks, credential
+fills, voice, and other force-approval actions never reach the
+reviewer; prohibited commands, outside-workspace paths, and
+rule denies are decided first; malformed verdicts, errors, and
+timeouts escalate; review stops after 3 consecutive escalations.
+Verdicts are recorded as `auto_review` events. Delegation ranks
+auto between trusted and ask; cron refuses auto unattended.
+Also fixed: untrusted project settings could select a
+permission mode and pre-approve risk classes; those keys are
+now dropped. Evidence: unit/test_auto_mode.py (15 tests, full
+suite 465 green). Real-model smoke on the 9Router fallback did
+not complete (full-prompt latency over the 60s provider
+timeout; one run escalated on reviewer timeout as designed),
+so no real-model auto-approval is claimed. Competitor baseline
+unchanged: Claude Code 2.1.347, Hermes v1.0.4 plus canary
 canary.20261215T065603Z-v1.0.4; see PARITY-LATEST.md.
