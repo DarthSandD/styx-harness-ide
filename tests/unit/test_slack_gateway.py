@@ -418,7 +418,7 @@ class SlackAdapterTests(unittest.TestCase):
         self.assertEqual(posts[-1][4]["channel"], CHANNEL)
         self.assertEqual(posts[-1][4]["text"], "cron summary")
         with self.assertRaises(ValueError) as caught:
-            deliver({"delivery_target": "whatsapp:+123"}, "hi")
+            deliver({"delivery_target": "sms:+123"}, "hi")
         self.assertIn("slack:<channel_id>",
                       str(caught.exception))
 

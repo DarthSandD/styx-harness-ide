@@ -1,5 +1,47 @@
 # Changelog
 
+## 0.11.0
+
+Stage 16 parity push: WhatsApp gateway (ranked gap 3, last
+adapter; gateway breadth now Telegram, Discord, Slack,
+Email, Signal, WhatsApp).
+
+- New WhatsApp adapter over Meta's official WhatsApp
+  Business Platform Cloud API: `styx gateway whatsapp
+  run|status|pair` with `STYX_WHATSAPP_TOKEN`,
+  `STYX_WHATSAPP_PHONE_NUMBER_ID`,
+  `STYX_WHATSAPP_VERIFY_TOKEN`, and
+  `STYX_WHATSAPP_APP_SECRET` from the environment only.
+  Sending posts text to the Graph API messages edge
+  (4096-character chunking; the token is refused over plain
+  HTTP to non-loopback hosts; Meta error messages are
+  scrubbed of secret values). Receiving is a webhook server
+  on loopback 127.0.0.1:18767 that answers Meta's
+  verification handshake and only accepts POSTs whose
+  `X-Hub-Signature-256` HMAC matches the app secret
+  (constant-time, before parsing, 1 MiB body cap, ack-first
+  dispatch, message-id dedupe for Meta retries). Text and
+  interactive button/list replies become core messages;
+  statuses and media are skipped, never faked.
+- Same allowlist pairing and hash-bound exact approvals as
+  every channel; cron delivery accepts `whatsapp:<number>`;
+  `styx doctor` reports the four env names present/absent.
+- Honest limits: the operator creates the Meta app/business
+  account and exposes the webhook at a public HTTPS URL
+  (tunnel or reverse proxy); free-form text only sends
+  inside Meta's 24-hour customer service window and
+  approved templates outside it are not implemented; a
+  personal WhatsApp number cannot be driven and no
+  unofficial linked-device bridge is bundled.
+- Benchmark capability probes now report
+  `gateway_whatsapp: true`.
+- Verified with 11 new tests (full suite 487 green
+  locally): stub Graph send shape/chunking/refusals, error
+  scrubbing, handshake and signature accept/reject, pairing,
+  allowlist refusal, dedupe, approval-hash flow, real
+  loopback webhook server, cron delivery, CLI status/pair,
+  secret sentinels absent from status and errors.
+
 ## 0.10.0
 
 Stage 15 parity push: `styx doctor` onboarding diagnostics.

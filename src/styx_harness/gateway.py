@@ -40,14 +40,20 @@ the operator must run and register signal-cli themselves;
 Styx bundles no Signal registration, linking, or key material,
 and the registered number is an identifier, not a credential.
 
-WhatsApp has no clean standard-library path: the official API
-needs Meta business platform credentials and a public webhook
-endpoint, and unofficial bridges need a linked-device protocol
-implementation that does not belong in a stdlib core. The adapter
-seam is defined (WhatsAppAdapter with an honest status) and a
-webhook receiver stub validates payloads into core messages, but
-nothing here pretends to send or receive real WhatsApp messages.
-That status is stated in the CLI and the docs, not buried.
+WhatsApp is implemented over Meta's official WhatsApp Business
+Platform Cloud API (STYX_WHATSAPP_TOKEN,
+STYX_WHATSAPP_PHONE_NUMBER_ID, STYX_WHATSAPP_VERIFY_TOKEN,
+STYX_WHATSAPP_APP_SECRET): sending posts text to the Graph API
+messages edge, receiving is a local webhook HTTP server that
+answers Meta's verification handshake and only accepts POSTs
+whose X-Hub-Signature-256 HMAC matches the app secret. Honest
+limits: the operator must create the Meta app/business account
+themselves and expose the webhook at a public HTTPS URL (a
+tunnel or reverse proxy in front of the loopback listener);
+free-form text only sends inside Meta's 24-hour customer
+service window, outside it an approved template is required
+and templates are not implemented; no unofficial linked-device
+bridge is bundled, so a personal number cannot be driven.
 
 Approvals in chat are exact approvals, same as the terminal: the
 approval prompt shows the exact command or key and a short hash
@@ -67,6 +73,7 @@ import email
 import email.policy
 import email.utils
 import hashlib
+import hmac
 import imaplib
 import json
 import os
@@ -81,6 +88,7 @@ import urllib.request
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from styx_harness.logging.audit import redact_text
 
@@ -88,6 +96,10 @@ DEFAULT_TELEGRAM_API_BASE = "https://api.telegram.org"
 DEFAULT_DISCORD_API_BASE = "https://discord.com/api/v10"
 DEFAULT_SLACK_API_BASE = "https://slack.com/api"
 DEFAULT_SIGNAL_API_BASE = "http://127.0.0.1:8080"
+DEFAULT_WHATSAPP_API_BASE = "https://graph.facebook.com"
+DEFAULT_WHATSAPP_GRAPH_VERSION = "v26.0"
+DEFAULT_WHATSAPP_WEBHOOK_HOST = "127.0.0.1"
+DEFAULT_WHATSAPP_WEBHOOK_PORT = 18767
 APPROVAL_TIMEOUT_SECONDS = 300.0
 PAIRING_CODE_TTL_SECONDS = 600.0
 
@@ -1711,58 +1723,437 @@ class SignalAdapter:
         return rounds
 
 
-# -- WhatsApp seam --------------------------------------------------------------
+# -- WhatsApp adapter -----------------------------------------------------------
+
+
+class WhatsAppError(RuntimeError):
+    pass
 
 
 class WhatsAppAdapter:
-    """Honest seam, not a fake implementation.
+    """WhatsApp over Meta's official Cloud API, stdlib only.
 
-    There is no clean standard-library path to WhatsApp: the
-    official Cloud API needs Meta business platform credentials
-    plus a public HTTPS webhook endpoint, and unofficial
-    linked-device bridges need a full protocol stack. Styx defines
-    the seam so the core stays channel-neutral, validates webhook
-    payloads into core messages, and says plainly that sending and
-    receiving are not implemented. Nothing here sends a message.
+    Sending: POST {api_base}/{graph_version}/{phone_number_id}/
+    messages with a bearer token from the environment only.
+    Receiving: a webhook HTTP server (loopback by default)
+    that answers Meta's GET verification handshake
+    (hub.mode/hub.verify_token/hub.challenge) and accepts a
+    POST only when its X-Hub-Signature-256 header is the
+    HMAC-SHA256 of the raw body under the app secret, checked
+    in constant time before any JSON parsing. Deliveries are
+    deduplicated by message id in memory because Meta retries
+    a non-200 POST. The same allowlist pairing and hash-bound
+    exact approvals as every other channel apply; a bare
+    "yes" approves nothing.
+
+    Honest limits, stated rather than hidden: the operator
+    creates the Meta app and WhatsApp Business account and
+    supplies all four environment values; Meta only calls
+    public HTTPS webhook URLs, so the loopback listener needs
+    the operator's tunnel or reverse proxy in front of it;
+    free-form text sends only inside Meta's 24-hour customer
+    service window after the user's last message, and outside
+    that window Meta requires an approved template message,
+    which is not implemented. This is the official business
+    API: it cannot drive a personal WhatsApp number, and no
+    unofficial linked-device bridge is bundled.
     """
 
-    STATUS = (
-        "not implemented: WhatsApp needs Meta business platform "
-        "credentials and a public webhook endpoint (official API) "
-        "or a linked-device protocol stack (unofficial). Neither "
-        "is a standard-library path, so Styx ships the adapter "
-        "seam and webhook payload validation only, and does not "
-        "fake sending or receiving.")
+    ENV_NAMES = ("STYX_WHATSAPP_TOKEN",
+                 "STYX_WHATSAPP_PHONE_NUMBER_ID",
+                 "STYX_WHATSAPP_VERIFY_TOKEN",
+                 "STYX_WHATSAPP_APP_SECRET")
+
+    def __init__(self, token: str = "", phone_number_id: str = "",
+                 verify_token: str = "", app_secret: str = "",
+                 api_base: str = "", graph_version: str = "",
+                 webhook_host: str = "", webhook_port=None,
+                 timeout: float = 35.0):
+        self.token = token or os.environ.get(
+            "STYX_WHATSAPP_TOKEN", "")
+        self.phone_number_id = (phone_number_id or os.environ.get(
+            "STYX_WHATSAPP_PHONE_NUMBER_ID", "")).strip()
+        self.verify_token = verify_token or os.environ.get(
+            "STYX_WHATSAPP_VERIFY_TOKEN", "")
+        self.app_secret = app_secret or os.environ.get(
+            "STYX_WHATSAPP_APP_SECRET", "")
+        self.api_base = (api_base or os.environ.get(
+            "STYX_WHATSAPP_API_BASE", "")
+            or DEFAULT_WHATSAPP_API_BASE).rstrip("/")
+        self.graph_version = (graph_version or os.environ.get(
+            "STYX_WHATSAPP_GRAPH_VERSION", "")
+            or DEFAULT_WHATSAPP_GRAPH_VERSION).strip()
+        self.webhook_host = (webhook_host or os.environ.get(
+            "STYX_WHATSAPP_WEBHOOK_HOST", "")
+            or DEFAULT_WHATSAPP_WEBHOOK_HOST).strip()
+        raw_port = webhook_port if webhook_port is not None \
+            else os.environ.get("STYX_WHATSAPP_WEBHOOK_PORT", "")
+        try:
+            self.webhook_port = int(raw_port) if str(
+                raw_port).strip() else \
+                DEFAULT_WHATSAPP_WEBHOOK_PORT
+        except (TypeError, ValueError):
+            raise WhatsAppError(
+                "STYX_WHATSAPP_WEBHOOK_PORT must be a port "
+                "number, got %r" % (raw_port,))
+        self.timeout = float(timeout)
+        self._seen: dict[str, bool] = {}
+
+    @property
+    def can_send(self) -> bool:
+        return bool(self.token and self.phone_number_id)
+
+    @property
+    def configured(self) -> bool:
+        """All four values: send plus signed webhook receive."""
+        return bool(self.can_send and self.verify_token
+                    and self.app_secret)
+
+    def _missing(self) -> list[str]:
+        values = {"STYX_WHATSAPP_TOKEN": self.token,
+                  "STYX_WHATSAPP_PHONE_NUMBER_ID":
+                      self.phone_number_id,
+                  "STYX_WHATSAPP_VERIFY_TOKEN": self.verify_token,
+                  "STYX_WHATSAPP_APP_SECRET": self.app_secret}
+        return [name for name in self.ENV_NAMES
+                if not values[name]]
 
     def status(self) -> dict:
-        return {"channel": "whatsapp", "configured": False,
-                "detail": self.STATUS}
+        missing = self._missing()
+        return {
+            "channel": "whatsapp",
+            "configured": self.configured,
+            "can_send": self.can_send,
+            "env_present": {name: name not in missing
+                            for name in self.ENV_NAMES},
+            "api_base": self.api_base,
+            "graph_version": self.graph_version,
+            "webhook": "http://%s:%d/webhook (loopback by "
+                       "default; Meta requires a public HTTPS "
+                       "URL, so put a tunnel or reverse proxy "
+                       "in front of it)"
+                       % (self.webhook_host, self.webhook_port),
+            "detail": (
+                "official WhatsApp Business Platform Cloud "
+                "API; free-form text only inside Meta's "
+                "24-hour customer service window, approved "
+                "templates outside it are not implemented; "
+                "a personal number cannot be driven"
+                if not missing else
+                "not configured: set %s in the environment "
+                "(official WhatsApp Business Platform Cloud "
+                "API; values are never read from config files)"
+                % ", ".join(missing)),
+        }
 
-    def send_message(self, chat_id: str, text: str):
-        raise NotImplementedError(self.STATUS)
+    def _scrub(self, text: str) -> str:
+        out = redact_text(str(text))
+        for secret in (self.token, self.app_secret,
+                       self.verify_token):
+            if secret:
+                out = out.replace(secret, "[redacted]")
+        return out
+
+    def _require_send(self) -> None:
+        if not self.can_send:
+            raise WhatsAppError(
+                "STYX_WHATSAPP_TOKEN and "
+                "STYX_WHATSAPP_PHONE_NUMBER_ID must be set "
+                "in the environment to send WhatsApp "
+                "messages; they are never read from a "
+                "config file.")
+        if not re.fullmatch(r"v\d+\.\d+", self.graph_version):
+            raise WhatsAppError(
+                "STYX_WHATSAPP_GRAPH_VERSION must look like "
+                "v26.0, got %r" % self.graph_version)
+        parsed = urllib.parse.urlparse(self.api_base)
+        loopback = parsed.hostname in ("127.0.0.1", "localhost",
+                                       "::1")
+        if parsed.scheme != "https" and not (
+                parsed.scheme == "http" and loopback):
+            raise WhatsAppError(
+                "refusing to send the WhatsApp token over "
+                "plain HTTP to a non-loopback host (%s); use "
+                "https://graph.facebook.com or a loopback "
+                "stub" % self.api_base)
+
+    def send_message(self, chat_id: str, text: str) -> dict:
+        self._require_send()
+        recipient = re.sub(r"[\s\-()]", "", str(chat_id).strip())
+        recipient = recipient[1:] if recipient.startswith("+") \
+            else recipient
+        if not re.fullmatch(r"\d{7,15}", recipient):
+            raise WhatsAppError(
+                "WhatsApp recipient must be an international "
+                "phone number (7-15 digits, optional leading "
+                "+), got %r" % (chat_id,))
+        # Cloud API text bodies cap at 4096 characters; split
+        # honestly instead of sending one oversized message.
+        chunks = [text[i:i + 4096]
+                  for i in range(0, max(len(text), 1), 4096)]
+        result = {}
+        for chunk in chunks:
+            result = self._post_message({
+                "messaging_product": "whatsapp",
+                "recipient_type": "individual",
+                "to": recipient,
+                "type": "text",
+                "text": {"preview_url": False,
+                         "body": redact_text(chunk)}})
+        return result
+
+    def _post_message(self, payload: dict) -> dict:
+        url = "%s/%s/%s/messages" % (
+            self.api_base, self.graph_version,
+            urllib.parse.quote(self.phone_number_id, safe=""))
+        request = urllib.request.Request(
+            url, data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json",
+                     "Authorization": "Bearer " + self.token,
+                     "User-Agent": "StyxHarness (gateway)"},
+            method="POST")
+        try:
+            with urllib.request.urlopen(
+                    request, timeout=self.timeout) as response:
+                body = response.read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as exc:
+            detail = ""
+            try:
+                data = json.loads(
+                    exc.read().decode("utf-8", "replace"))
+                error = data.get("error") if isinstance(
+                    data, dict) else None
+                if isinstance(error, dict):
+                    detail = str(error.get("message", "") or "")
+                    code = error.get("code")
+                    if code is not None:
+                        detail = "%s (code %s)" % (detail, code)
+            except Exception:
+                pass
+            raise WhatsAppError(
+                "WhatsApp send failed with HTTP %d%s"
+                % (exc.code,
+                   (": " + self._scrub(detail)) if detail
+                   else ""))
+        except (urllib.error.URLError, OSError) as exc:
+            raise WhatsAppError(
+                "WhatsApp send failed: %s" % self._scrub(
+                    exc.reason if hasattr(exc, "reason")
+                    else exc))
+        if not body.strip():
+            return {}
+        try:
+            data = json.loads(body)
+        except ValueError:
+            raise WhatsAppError(
+                "WhatsApp send returned invalid JSON")
+        return data if isinstance(data, dict) else {}
+
+    # -- webhook receive --------------------------------------------------
+
+    def verify_challenge(self, params: dict):
+        """Meta's GET handshake: echo hub.challenge or None."""
+        if not self.verify_token:
+            return None
+        mode = str(params.get("hub.mode", "") or "")
+        token = str(params.get("hub.verify_token", "") or "")
+        challenge = params.get("hub.challenge")
+        if mode != "subscribe" or challenge is None:
+            return None
+        if not hmac.compare_digest(token, self.verify_token):
+            return None
+        return str(challenge)
+
+    def verify_signature(self, raw_body: bytes,
+                         header: str) -> bool:
+        if not self.app_secret or not header:
+            return False
+        expected = "sha256=" + hmac.new(
+            self.app_secret.encode("utf-8"), raw_body,
+            hashlib.sha256).hexdigest()
+        return hmac.compare_digest(str(header).strip(), expected)
 
     @staticmethod
     def parse_webhook(payload: dict) -> list[InboundMessage]:
-        """Validate a Cloud API webhook payload into core messages.
+        """Cloud API webhook payload into core messages.
 
-        Parsing only: wiring this to a public endpoint and to real
-        credentials is operator work outside the stdlib core.
+        Text and interactive button/list replies carry text;
+        statuses (sent/delivered/read), media, and other types
+        are skipped, never faked into tasks.
         """
         messages = []
         if not isinstance(payload, dict):
             return messages
         for entry in payload.get("entry", []) or []:
-            for change in (entry or {}).get("changes", []) or []:
-                value = (change or {}).get("value", {}) or {}
+            if not isinstance(entry, dict):
+                continue
+            for change in entry.get("changes", []) or []:
+                if not isinstance(change, dict):
+                    continue
+                value = change.get("value")
+                if not isinstance(value, dict):
+                    continue
+                names = {}
+                for contact in value.get("contacts", []) or []:
+                    if isinstance(contact, dict):
+                        profile = contact.get("profile") or {}
+                        names[str(contact.get("wa_id", ""))] = \
+                            str(profile.get("name", "") or "")
                 for item in value.get("messages", []) or []:
-                    text = ((item.get("text") or {}).get("body")
-                            or "")
-                    if not text:
+                    if not isinstance(item, dict):
+                        continue
+                    sender = str(item.get("from", "") or "")
+                    if not sender:
+                        continue
+                    text = ""
+                    if isinstance(item.get("text"), dict):
+                        text = str(item["text"].get("body", "")
+                                   or "")
+                    interactive = item.get("interactive")
+                    if not text and isinstance(interactive, dict):
+                        for key in ("button_reply", "list_reply"):
+                            reply = interactive.get(key)
+                            if isinstance(reply, dict):
+                                text = str(reply.get("title", "")
+                                           or reply.get("id", "")
+                                           or "")
+                                if text:
+                                    break
+                    if not text.strip():
                         continue
                     messages.append(InboundMessage(
                         channel="whatsapp",
-                        platform_user_id=str(item.get("from", "")),
-                        chat_id=str(item.get("from", "")),
-                        text=str(text),
-                        message_id=str(item.get("id", ""))))
+                        platform_user_id=sender,
+                        chat_id=sender,
+                        text=text,
+                        platform_username=names.get(sender, ""),
+                        message_id=str(item.get("id", "")
+                                       or "")))
         return messages
+
+    def _mark_seen(self, message_id: str) -> bool:
+        if not message_id:
+            return True
+        if message_id in self._seen:
+            return False
+        self._seen[message_id] = True
+        while len(self._seen) > 10000:
+            self._seen.pop(next(iter(self._seen)))
+        return True
+
+    def handle_webhook(self, core: GatewayCore, payload: dict,
+                       wait: bool = False) -> list[dict]:
+        """Dispatch one verified payload; dedupe Meta retries.
+
+        Messages run on threads for the same reason as the
+        polling adapters: an approval reply arrives in a
+        later webhook while the task thread waits.
+        """
+        results = []
+        threads = []
+        for inbound in self.parse_webhook(payload):
+            if not self._mark_seen(inbound.message_id):
+                continue
+            thread = threading.Thread(
+                target=lambda m=inbound: results.append(
+                    core.handle_message(m)),
+                daemon=True)
+            thread.start()
+            threads.append(thread)
+        if wait:
+            for thread in threads:
+                thread.join()
+        return results
+
+    def make_server(self, core: GatewayCore, host: str = "",
+                    port=None) -> ThreadingHTTPServer:
+        adapter = self
+
+        class Handler(BaseHTTPRequestHandler):
+            server_version = "StyxWhatsAppWebhook"
+
+            def log_message(self, *_args):
+                pass  # never log query strings or bodies
+
+            def _reply(self, code, body=b"",
+                       content_type="text/plain"):
+                self.send_response(code)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length",
+                                 str(len(body)))
+                self.end_headers()
+                if body:
+                    self.wfile.write(body)
+
+            def do_GET(self):
+                parsed = urllib.parse.urlparse(self.path)
+                if parsed.path != "/webhook":
+                    self._reply(404)
+                    return
+                params = {k: v[0] for k, v in
+                          urllib.parse.parse_qs(
+                              parsed.query).items()}
+                challenge = adapter.verify_challenge(params)
+                if challenge is None:
+                    self._reply(403)
+                    return
+                self._reply(200, challenge.encode("utf-8"))
+
+            def do_POST(self):
+                parsed = urllib.parse.urlparse(self.path)
+                if parsed.path != "/webhook":
+                    self._reply(404)
+                    return
+                try:
+                    length = int(self.headers.get(
+                        "Content-Length", 0) or 0)
+                except ValueError:
+                    self._reply(400)
+                    return
+                if length < 0 or length > 1048576:
+                    self._reply(413)
+                    return
+                raw = self.rfile.read(length) if length else b""
+                if not adapter.verify_signature(
+                        raw, self.headers.get(
+                            "X-Hub-Signature-256", "")):
+                    self._reply(401)
+                    return
+                try:
+                    payload = json.loads(
+                        raw.decode("utf-8", "replace"))
+                except ValueError:
+                    self._reply(400)
+                    return
+                # Ack first so Meta does not retry while a
+                # task (or a 5-minute approval wait) runs.
+                self._reply(200, b"EVENT_RECEIVED")
+                adapter.handle_webhook(core, payload)
+
+        return ThreadingHTTPServer(
+            (host or self.webhook_host,
+             self.webhook_port if port is None else int(port)),
+            Handler)
+
+    def run(self, core: GatewayCore, max_rounds: int | None = None,
+            poll_interval: float = 5.0) -> int:
+        """Serve the webhook; max_rounds caps requests (tests)."""
+        if not self.configured:
+            raise WhatsAppError(
+                "WhatsApp gateway cannot run: set %s in the "
+                "environment (official Cloud API; the webhook "
+                "also needs a public HTTPS URL in front of "
+                "the loopback listener)."
+                % ", ".join(self._missing()))
+        server = self.make_server(core)
+        handled = 0
+        try:
+            if max_rounds is None:
+                server.serve_forever(poll_interval=0.5)
+            else:
+                while handled < max_rounds:
+                    server.handle_request()
+                    handled += 1
+        finally:
+            server.server_close()
+        return handled

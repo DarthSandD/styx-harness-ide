@@ -119,11 +119,13 @@ First run is local-only: the desktop defaults to the offline mock.
   authority. A curator ages unused skills (stale, then archived,
   never deleted) with an append-only ledger and rollback by hash.
 - Isolated profiles, durable cron jobs, a messaging gateway
-  (Telegram, Discord, Slack, Email, and Signal with allowlist
-  pairing and in-chat exact approvals; Discord and Slack
-  receive by polling configured channels, Email by polling a
-  mailbox over IMAP, Signal by polling a local
-  signal-cli-rest-api instance),
+  (Telegram, Discord, Slack, Email, Signal, and WhatsApp with
+  allowlist pairing and in-chat exact approvals; Discord and
+  Slack receive by polling configured channels, Email by
+  polling a mailbox over IMAP, Signal by polling a local
+  signal-cli-rest-api instance, WhatsApp over Meta's official
+  Cloud API with a signed webhook behind the operator's
+  public HTTPS URL),
   recipes with a deterministic DAG runner and verifier retries,
   checksum-pinned subprocess plugins, and local, Docker, and SSH
   terminal backends behind the same policy gates.

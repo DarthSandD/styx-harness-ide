@@ -534,13 +534,14 @@ class GatewayCoreTests(unittest.TestCase):
             audit = handle.read()
         self.assertIn("timeout_denied", audit)
 
-    def test_whatsapp_seam_is_honest(self):
-        adapter = WhatsAppAdapter()
+    def test_whatsapp_unconfigured_is_honest(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            adapter = WhatsAppAdapter()
         self.assertFalse(adapter.status()["configured"])
-        self.assertIn("not implemented",
+        self.assertIn("STYX_WHATSAPP_TOKEN",
                       adapter.status()["detail"])
-        with self.assertRaises(NotImplementedError):
-            adapter.send_message("123", "hi")
+        with self.assertRaises(Exception):
+            adapter.send_message("15550002222", "hi")
         messages = WhatsAppAdapter.parse_webhook({"entry": [{
             "changes": [{"value": {"messages": [{
                 "from": "123", "id": "m1",

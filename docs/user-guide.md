@@ -64,7 +64,7 @@ table is checked against that help.
 | `styx trajectory export <session\|all> --out file` | Deterministic redacted JSONL export. |
 | `styx profile list\|create\|show\|use\|clone\|delete` | Isolated profiles. |
 | `styx cron add\|list\|show\|remove\|enable\|disable\|run-now\|tick\|daemon\|history` | Durable cron jobs. |
-| `styx gateway telegram\|discord\|slack\|email\|signal run\|status\|pair`, `styx gateway whatsapp status` | Messaging gateway. |
+| `styx gateway telegram\|discord\|slack\|email\|signal\|whatsapp run\|status\|pair` | Messaging gateway. |
 | `styx recipe list\|show\|validate\|run` | Recipes and the deterministic DAG runner. |
 | `styx mcp list\|health\|tools` | MCP servers, health, deferred tools. |
 | `styx plugins list\|show` | Checksum-pinned code plugins and refusals. |
@@ -313,10 +313,24 @@ bundles no Signal registration. It polls the receive endpoint
 (latency bounded by the poll interval, no websocket), seeds
 by discarding the backlog on first poll, skips own, sync,
 receipt, and typing envelopes, and deduplicates repeats in
-memory. Cron delivery accepts `signal:<recipient>`.
-WhatsApp is an honest seam: webhook payload validation exists,
-sending and receiving are not implemented, and Styx does not fake
-them.
+memory. Cron delivery accepts `signal:<recipient>`. The
+WhatsApp gateway uses Meta's official WhatsApp Business
+Platform Cloud API: `STYX_WHATSAPP_TOKEN`,
+`STYX_WHATSAPP_PHONE_NUMBER_ID`, `STYX_WHATSAPP_VERIFY_TOKEN`,
+and `STYX_WHATSAPP_APP_SECRET`, all environment-only. Sending
+posts text to the Graph API messages edge; receiving is a
+webhook server on 127.0.0.1:18767 (override with
+`STYX_WHATSAPP_WEBHOOK_HOST`/`STYX_WHATSAPP_WEBHOOK_PORT`)
+that answers Meta's verification handshake and only accepts
+POSTs whose `X-Hub-Signature-256` HMAC matches the app secret.
+Meta only calls public HTTPS URLs, so put a tunnel or reverse
+proxy in front of the loopback listener and register that URL
+plus your verify token in the Meta app. Honest limits:
+free-form text only sends inside Meta's 24-hour customer
+service window after the user's last message; outside it Meta
+requires an approved template, which is not implemented. This
+is the official business API, so it cannot drive a personal
+WhatsApp number. Cron delivery accepts `whatsapp:<number>`.
 
 ## Recipes
 
@@ -366,7 +380,8 @@ switching, and gateway and cron status.
 ## Known limits
 
 - The REPL is line-based, not a full-screen TUI.
-- WhatsApp sending and receiving are not implemented.
+- WhatsApp template messages (outside Meta's 24-hour window)
+  are not implemented; free-form text inside the window is.
 - The Docker terminal backend needs a working Docker install; SSH
   reachability is proven by the first command.
 - Code plugins are not inherited by subagents. MCP tools are.

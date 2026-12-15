@@ -42,7 +42,7 @@ Usage:
   styx gateway slack run | status | pair
   styx gateway email run | status | pair
   styx gateway signal run | status | pair
-  styx gateway whatsapp status
+  styx gateway whatsapp run | status | pair
   styx recipe list | show <name> | validate <name> | run <name>
   styx mcp list | health | tools
   styx plugins list | show <name>
@@ -94,15 +94,20 @@ STYX_PROFILE on every command; the default profile keeps the
 legacy ~/.styx and ./data paths), durable cron jobs that run
 unattended with exact approvals denied and recorded unless a
 narrow allow rule pre-authorizes them, Telegram, Discord,
-Slack, email and Signal gateways with allowlist pairing and
+Slack, email, Signal and WhatsApp gateways with allowlist
+pairing and
 in-chat exact approvals bound to a hash (tokens from
 STYX_TELEGRAM_TOKEN / STYX_DISCORD_TOKEN / STYX_SLACK_TOKEN
 only, Discord channels from STYX_DISCORD_CHANNELS, Slack
 channels from STYX_SLACK_CHANNELS, email credentials from
 STYX_EMAIL_* only, Signal via a locally run
 signal-cli-rest-api with the registered number in
-STYX_SIGNAL_NUMBER; WhatsApp is an honest seam,
-not implemented), YAML or JSON recipes with a deterministic DAG
+STYX_SIGNAL_NUMBER; WhatsApp via Meta's official Cloud
+API with STYX_WHATSAPP_TOKEN, STYX_WHATSAPP_PHONE_NUMBER_ID,
+STYX_WHATSAPP_VERIFY_TOKEN and STYX_WHATSAPP_APP_SECRET, a
+signed webhook behind the operator's public HTTPS URL, and
+free-form text only inside Meta's 24-hour window), YAML or
+JSON recipes with a deterministic DAG
 runner and verifier retries, MCP user/project/local scopes with
 whole-entry precedence, limits, env filtering, and HTTP
 transport, checksum-pinned subprocess code plugins, and docker
@@ -2293,7 +2298,7 @@ SLASH_HELP = """Slash commands:
   /cron          list cron jobs for this profile
   /recipes       list recipes for this profile
   /gateway       gateway status (telegram, discord, slack,
-                 email, signal, whatsapp seam)
+                 email, signal, whatsapp)
   /plugins       list code plugins and refusals
   /mcp           list MCP servers and deferred tools
   /model [name]  show provider and model, or switch model mid-session
@@ -2503,8 +2508,11 @@ def cmd_repl(args) -> int:
                          else "not configured"))
                 print("Allowlisted principals: %d"
                       % len(store.principals()))
-                print("WhatsApp: %s"
-                      % WhatsAppAdapter().status()["detail"])
+                whatsapp = WhatsAppAdapter()
+                print("WhatsApp: %s (official Cloud API; "
+                      "STYX_WHATSAPP_* environment only)"
+                      % ("configured" if whatsapp.configured
+                         else "not configured"))
             elif command == "/plugins":
                 registry = runtime.plugins
                 if registry is None or not registry.plugins:
@@ -3039,7 +3047,7 @@ def build_parser() -> argparse.ArgumentParser:
     cron_p.set_defaults(func=cmd_cron)
 
     gateway_p = sub.add_parser(
-        "gateway", help="Messaging gateway: telegram/discord/slack/email/signal run, status, pair; whatsapp status")
+        "gateway", help="Messaging gateway: telegram/discord/slack/email/signal/whatsapp run, status, pair")
     _add_global_args(gateway_p, suppress=True)
     gateway_p.add_argument("channel",
                            choices=["telegram", "discord", "slack", "email",

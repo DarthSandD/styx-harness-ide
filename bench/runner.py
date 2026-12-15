@@ -371,6 +371,7 @@ def run_task(task, harness, timeout_scale=1.0):
                      "gateway_slack": "slack" in text,
                      "gateway_email": any(w in text for w in ("gateway email", "slack/email")),
                      "gateway_signal": "signal" in text,
+                     "gateway_whatsapp": "whatsapp" in text,
                      "auto_mode": "classifier" in text,
                      "doctor": "doctor" in text}
             return cell("pass", None, None, json.dumps(feats), meta={"features_in_help": feats})

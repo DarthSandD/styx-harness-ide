@@ -1,11 +1,13 @@
 # Styx parity audit: latest competitor baseline
 
 Date: 16 December 2026 (Asia/Jakarta)
-Styx: v0.10.0 (Stage 15, this run; audit rows below were tagged
+Styx: v0.11.0 (Stage 16, this run; audit rows below were tagged
 against v0.3.0 and re-tagged only where a later addendum says so)
-Claude Code baseline: 2.1.347, released 14 December 2026 [C1]
-(moved from 2.1.346; re-checked 15 Dec 2026 via the GitHub
-releases API: latest stable)
+Claude Code baseline: 2.1.348, released 15 December 2026
+(moved from 2.1.347; re-checked 16 Dec 2026 via the GitHub
+releases API: latest stable; hook attachments, fullscreen
+selection keys, config-restore env, auto-mode and gateway
+fixes, no row status change)
 Hermes Agent baseline: v1.0.4, released 14 December 2026, plus
 canary `canary.20261215T065603Z-v1.0.4`, 15 December 2026 [H1]
 (moved from v1.0.3; re-checked 15 Dec 2026 via the GitHub
@@ -42,7 +44,7 @@ v1.0.4 notes changes a row status. Claude Code remains at
 
 | Competitor | Rows | Done | Partial | Missing | Hosted-only |
 |---|---|---|---|---|---|
-| Claude Code 2.1.347 | 59 | 7 | 31 | 18 | 3 |
+| Claude Code 2.1.348 | 59 | 7 | 31 | 18 | 3 |
 | Hermes v1.0.4 + canary 14 Dec | 57 | 10 | 30 | 15 | 2 |
 
 Reading: Styx's core loop, approvals, context engine, delegation, and
@@ -514,3 +516,40 @@ OpenAI shape (75s) and answered the Anthropic shape (200,
 47.21s). Model cells not rerun; doctor does not touch the
 model loop. Startup cell passed but was VM-load-inflated
 and is recorded as not comparable.
+
+## Addendum 2026-12-16: Stage 16 WhatsApp gateway
+
+Landed in the 16 Dec 2026 parity run (0.11.0): WhatsApp
+gateway adapter (ranked gap 3, last adapter; gateway breadth
+now Telegram, Discord, Slack, Email, Signal, WhatsApp).
+Official Meta Cloud API only: `styx gateway whatsapp
+run|status|pair`, four STYX_WHATSAPP_* environment values,
+Graph text send with 4096-char chunking and a plain-HTTP
+token refusal off loopback, signed webhook receive
+(verification handshake, X-Hub-Signature-256 HMAC in
+constant time, ack-first, message-id dedupe), same pairing
+and hash-bound exact approvals, cron `whatsapp:<number>`
+delivery, doctor env names. Honest limits: operator's Meta
+app/business account and public HTTPS webhook URL (tunnel or
+reverse proxy in front of loopback 127.0.0.1:18767);
+free-form text only inside Meta's 24-hour customer service
+window, templates not implemented; personal numbers cannot
+be driven. Gateway row stays partial (Discord/Slack polling,
+no WhatsApp templates); scorecard counts unchanged until the
+next audit re-tags rows. Verified by 11 new tests (full
+suite 487 green locally), stub Graph server and real
+loopback webhook, secret sentinels absent from status and
+errors. No live Meta account claim.
+
+Version watch this run: Claude Code moved to 2.1.348
+(released 15 Dec 2026, GitHub releases API; no row status
+change); Hermes still v1.0.4 plus
+canary.20261215T065603Z-v1.0.4.
+
+Benchmark this run (bench/RESULTS.md Stage 16 rerun): local
+cells only, startup pass 0.202s median and capability_probes
+pass now reporting gateway_whatsapp: true. The 9Router
+tunnel was down (connection refused on 127.0.0.1:20128, all
+route probes instant None including cx/gpt-6-luna), so model
+cells were unrunnable and no model movement is claimed; the
+WhatsApp change does not touch the model loop.

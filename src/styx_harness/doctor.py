@@ -60,6 +60,10 @@ GATEWAY_ENV = {
     "email": ("STYX_EMAIL_ADDRESS", "STYX_EMAIL_PASSWORD",
               "STYX_EMAIL_IMAP_HOST", "STYX_EMAIL_SMTP_HOST"),
     "signal": ("STYX_SIGNAL_NUMBER",),
+    "whatsapp": ("STYX_WHATSAPP_TOKEN",
+                 "STYX_WHATSAPP_PHONE_NUMBER_ID",
+                 "STYX_WHATSAPP_VERIFY_TOKEN",
+                 "STYX_WHATSAPP_APP_SECRET"),
 }
 
 

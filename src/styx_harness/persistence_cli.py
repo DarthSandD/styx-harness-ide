@@ -261,19 +261,29 @@ def _gateway_deliver_fn(args):
         target = str(job.get("delivery_target", "") or "")
         channel, _, chat_id = target.partition(":")
         if channel not in ("telegram", "discord", "slack",
-                           "email", "signal") or not chat_id:
+                           "email", "signal", "whatsapp") \
+                or not chat_id:
             raise ValueError(
                 "gateway delivery target must be "
                 "telegram:<chat_id>, discord:<channel_id>, "
-                "slack:<channel_id>, email:<address> or "
-                "signal:<recipient>"
-                " (got %r); WhatsApp delivery is not implemented"
-                % target)
+                "slack:<channel_id>, email:<address>, "
+                "signal:<recipient> or whatsapp:<number>"
+                " (got %r)" % target)
         from styx_harness.gateway import (
             DiscordAdapter, EmailAdapter, SignalAdapter,
-            SlackAdapter, TelegramAdapter)
+            SlackAdapter, TelegramAdapter, WhatsAppAdapter)
 
-        if channel == "signal":
+        if channel == "whatsapp":
+            adapter = WhatsAppAdapter(
+                api_base=getattr(args, "api_base", "") or "")
+            if not adapter.can_send:
+                raise ValueError(
+                    "STYX_WHATSAPP_TOKEN and "
+                    "STYX_WHATSAPP_PHONE_NUMBER_ID must be "
+                    "set; gateway delivery cannot send "
+                    "(free-form text also needs Meta's "
+                    "24-hour customer service window)")
+        elif channel == "signal":
             adapter = SignalAdapter(
                 api_base=getattr(args, "api_base", "") or "")
             if not adapter.configured:
@@ -564,19 +574,18 @@ def cmd_gateway(args) -> int:
         DiscordAdapter, DiscordError, EmailAdapter, EmailError,
         GatewayCore, GatewayStore, SignalAdapter, SignalError,
         SlackAdapter, SlackError, TelegramAdapter, TelegramError,
-        WhatsAppAdapter)
+        WhatsAppAdapter, WhatsAppError)
 
     store = GatewayStore(os.path.join(config.styx_home, "gateway"))
-    if channel == "whatsapp":
-        print(json.dumps(WhatsAppAdapter().status(), indent=2))
-        return 0
     if channel not in ("telegram", "discord", "slack",
-                       "email", "signal"):
+                       "email", "signal", "whatsapp"):
         print("Styx: unknown gateway channel %r" % channel,
               file=sys.stderr)
         return 2
     api_base = getattr(args, "api_base", "") or ""
-    if channel == "email":
+    if channel == "whatsapp":
+        adapter = WhatsAppAdapter(api_base=api_base)
+    elif channel == "email":
         adapter = EmailAdapter()
     elif channel == "signal":
         adapter = SignalAdapter(api_base=api_base)
@@ -589,6 +598,10 @@ def cmd_gateway(args) -> int:
     token_env = {"slack": "STYX_SLACK_TOKEN",
                  "discord": "STYX_DISCORD_TOKEN",
                  "signal": "STYX_SIGNAL_NUMBER",
+                 "whatsapp": "STYX_WHATSAPP_TOKEN, "
+                             "STYX_WHATSAPP_PHONE_NUMBER_ID, "
+                             "STYX_WHATSAPP_VERIFY_TOKEN and "
+                             "STYX_WHATSAPP_APP_SECRET",
                  "email": "STYX_EMAIL_ADDRESS, "
                           "STYX_EMAIL_PASSWORD, "
                           "STYX_EMAIL_IMAP_HOST and "
@@ -604,7 +617,8 @@ def cmd_gateway(args) -> int:
              "allowed_tools": p.allowed_tools}
             for p in store.principals()
             if p.channel == channel]
-        status["whatsapp"] = WhatsAppAdapter().status()
+        if channel != "whatsapp":
+            status["whatsapp"] = WhatsAppAdapter().status()
         print(json.dumps(status, indent=2, sort_keys=True))
         return 0
     if action == "pair":
@@ -617,13 +631,23 @@ def cmd_gateway(args) -> int:
         print("Send this to the %s within 10 minutes as:"
               % ("mailbox" if channel == "email"
                  else "Signal number" if channel == "signal"
-                 else "bot"))
+                 else "WhatsApp business number"
+                 if channel == "whatsapp" else "bot"))
         print("  pair %s" % record["code"])
         print("It allowlists that %s user for profile %s "
               "only, once." % (channel, config.profile))
         return 0
     if action == "run":
         if not adapter.configured:
+            if channel == "whatsapp":
+                print("Styx: %s must all be set in the "
+                      "environment. WhatsApp uses Meta's "
+                      "official Cloud API; the webhook "
+                      "listener is loopback by default and "
+                      "needs a public HTTPS URL (tunnel or "
+                      "reverse proxy) in front of it."
+                      % token_env, file=sys.stderr)
+                return 2
             if channel == "signal":
                 print("Styx: STYX_SIGNAL_NUMBER is not set. "
                       "Set it to the number registered with "
@@ -669,7 +693,7 @@ def cmd_gateway(args) -> int:
               % (channel.capitalize(), config.profile))
         try:
             if channel in ("discord", "slack", "email",
-                           "signal"):
+                           "signal", "whatsapp"):
                 rounds = adapter.run(
                     core,
                     max_rounds=getattr(args, "max_rounds", None))
@@ -680,14 +704,14 @@ def cmd_gateway(args) -> int:
                     poll_timeout=getattr(args, "poll_timeout", 25)
                     or 25)
         except (TelegramError, DiscordError, SlackError,
-                EmailError, SignalError) as exc:
+                EmailError, SignalError, WhatsAppError) as exc:
             print("Styx: %s" % redact_text(str(exc)),
                   file=sys.stderr)
             return 1
         except KeyboardInterrupt:
             print("%s gateway stopped." % channel.capitalize())
             return 0
-        print("%s gateway ran %d poll round(s)."
+        print("%s gateway ran %d round(s)."
               % (channel.capitalize(), rounds))
         return 0
     print("unknown gateway action", file=sys.stderr)

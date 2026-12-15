@@ -78,5 +78,5 @@
     "pack:mac": "node scripts/vendor.js && electron-builder --mac dir",
     "pack:win": "node scripts/vendor.js && electron-builder --win zip --x64"
   },
-  "version": "0.10.0"
+  "version": "0.11.0"
 }

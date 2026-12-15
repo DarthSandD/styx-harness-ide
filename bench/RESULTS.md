@@ -236,3 +236,26 @@ the ~0.2s Stage 9-14 figures. Versions: Styx 0.10.0;
 Claude Code baseline 2.1.347 and Hermes v1.0.4 plus
 canary.20261215T065603Z-v1.0.4 re-checked via the GitHub
 releases API on 16 Dec 2026, no movement, not rerun.
+
+## Stage 16 rerun (2026-12-16 Asia/Jakarta, Styx 0.11.0, local cells only)
+
+Route probes against local 9Router http://127.0.0.1:20128:
+the tunnel was down this run. Every probe returned instant
+None (connection refused, curl exit 7 on /v1/models):
+GET /v1/models, chat cx/gpt-6-luna (Codex OAuth route
+unreachable, not retested live), chat darren1, Claude111,
+Hermes111, cbai/deepseek-v4.1-flash, and anthropic-messages
+cbai/deepseek-v4.1-flash. Model cells were therefore
+unrunnable; no model movement is claimed. The WhatsApp
+gateway change does not touch the model loop.
+
+Affected local cells rerun after the WhatsApp adapter
+landed: `startup` pass, --version median 0.202s (n=5, min
+0.194 max 0.219), --help median 0.189s (n=3), back in line
+with the ~0.2s Stage 9-14 figures. `capability_probes`
+pass, now also reporting `gateway_whatsapp: true` alongside
+all previous probes. Versions: Styx 0.11.0; Claude Code
+baseline moved to 2.1.348 and Hermes v1.0.4 plus
+canary.20261215T065603Z-v1.0.4 re-checked via the GitHub
+releases API on 16 Dec 2026, competitors not rerun (route
+down).

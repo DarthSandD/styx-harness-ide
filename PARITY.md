@@ -483,3 +483,31 @@ import remain open, so onboarding is partial, not done.
 Competitor baseline unchanged: Claude Code 2.1.347, Hermes
 v1.0.4 plus canary canary.20261215T065603Z-v1.0.4; see
 PARITY-LATEST.md.
+
+Stage 16 WhatsApp gateway (16 Dec 2026, 0.11.0): ranked gap 3
+closed. WhatsApp over Meta's official WhatsApp Business
+Platform Cloud API (`styx gateway whatsapp run|status|pair`,
+STYX_WHATSAPP_TOKEN, STYX_WHATSAPP_PHONE_NUMBER_ID,
+STYX_WHATSAPP_VERIFY_TOKEN, STYX_WHATSAPP_APP_SECRET, all
+environment-only): Graph API text send (4096-char chunking,
+token refused over plain HTTP to non-loopback hosts), webhook
+receive on loopback 127.0.0.1:18767 with Meta's verification
+handshake and X-Hub-Signature-256 HMAC checked in constant
+time before parsing, 1 MiB body cap, ack-first dispatch,
+message-id dedupe for Meta retries, text and interactive
+button/list replies, same allowlist pairing and hash-bound
+exact approvals, cron delivery `whatsapp:<number>`, doctor
+env check. Honest limits: operator creates the Meta
+app/business account and exposes the webhook at a public
+HTTPS URL (tunnel/reverse proxy); free-form text only inside
+Meta's 24-hour customer service window, approved templates
+outside it not implemented; a personal number cannot be
+driven and no unofficial bridge is bundled. No live Meta
+account claim: stub Graph server plus real loopback webhook
+tests only. Evidence: unit/test_whatsapp_gateway.py (11
+tests, full suite 487 green), secret sentinels absent from
+status and errors. Competitor baseline moved: Claude Code
+2.1.348 (15 Dec 2026, GitHub releases API; hook attachments,
+fullscreen selection keys, config-restore and auto-mode
+fixes, no row status change), Hermes still v1.0.4 plus
+canary canary.20261215T065603Z-v1.0.4; see PARITY-LATEST.md.

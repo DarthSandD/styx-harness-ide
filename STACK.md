@@ -51,7 +51,7 @@ open equivalent.
 | Ideas tab | learning inbox and journey; no idea cards | partial |
 | Notifications | notify queue, desktop /api/stack, gateway delivery | done |
 | Scheduled work and watches | cron jobs, hooks | done |
-| Side chats, group chats | sessions, profiles, Telegram + Discord + Slack + Email + Signal gateways; WhatsApp seam | partial |
+| Side chats, group chats | sessions, profiles, Telegram + Discord + Slack + Email + Signal + WhatsApp gateways | partial |
 | Voice notes and live voice | speak/transcribe tools via operator-configured TTS/STT commands, honest unconfigured error; no live voice | partial |
 | Avatar and identity | STYX.md, MEMORY.md, USER.md hierarchy; no avatar image | partial |
 | Reactions | none; terminal has no reaction surface | n/a |
@@ -82,7 +82,7 @@ open equivalent.
 | Gateway (Slack) | done, REST polling of configured channels via conversations.history (no Socket Mode/Events API; thread replies not polled) |
 | Gateway (Email) | done, IMAP UID polling of one mailbox + SMTP replies (no IDLE; sender-address identity, DMARC-fail and auto-submitted mail dropped) |
 | Gateway (Signal) | done, polls a local signal-cli-rest-api instance (operator runs/registers signal-cli; no websocket, text only) |
-| Gateway (WhatsApp) | seam only |
+| Gateway (WhatsApp) | done, official Cloud API: Graph send, signed webhook receive behind operator's public HTTPS URL; free-form text only inside Meta's 24-hour window, templates not implemented, personal numbers cannot be driven |
 
 ## Next stack work, in order
 
@@ -90,6 +90,5 @@ open equivalent.
    agenda) reusing the artifact store.
 2. OS-level computer use beyond the browser, per-platform,
    approval-gated per app.
-3. WhatsApp gateway implementation.
-4. Media generation connector pack.
-5. Live voice and bundled voice providers.
+3. Media generation connector pack.
+4. Live voice and bundled voice providers.

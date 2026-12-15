@@ -399,7 +399,7 @@ class SignalAdapterTests(unittest.TestCase):
                          [SENDER_NUMBER])
         self.assertEqual(sends[-1][2]["message"], "cron summary")
         with self.assertRaises(ValueError) as caught:
-            deliver({"delivery_target": "whatsapp:+123"}, "hi")
+            deliver({"delivery_target": "sms:+123"}, "hi")
         self.assertIn("signal:<recipient>",
                       str(caught.exception))
 
