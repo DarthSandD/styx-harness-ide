@@ -37,7 +37,7 @@ class NpmWrapperTests(unittest.TestCase):
     def test_version_and_help_through_wrapper(self):
         result = run_node(["bin/styx.js", "--version"])
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("styx 0.6.0", result.stdout)
+        self.assertIn("styx 0.7.0", result.stdout)
         result = run_node(["bin/styx.js", "--help"])
         self.assertEqual(result.returncode, 0)
         self.assertIn("repl", result.stdout)

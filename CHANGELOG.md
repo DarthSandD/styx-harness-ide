@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.7.0
+
+Stage 12 parity push: gateway breadth (ranked gap 3, continued).
+
+- Email gateway adapter over stdlib imaplib/smtplib:
+  `styx gateway email run|status|pair`, credentials from
+  `STYX_EMAIL_ADDRESS`, `STYX_EMAIL_PASSWORD`,
+  `STYX_EMAIL_IMAP_HOST`, `STYX_EMAIL_SMTP_HOST` (optional
+  username, ports, SMTP TLS mode, mailbox). Same allowlist
+  pairing, per-channel tool restrictions, and hash-bound
+  exact approvals as Telegram, Discord, and Slack; approval
+  replies are the exact body `approve <hash>` with quoted
+  history stripped. Receiving polls one mailbox by IMAP UID
+  instead of holding an IDLE connection (latency bounded by
+  the poll interval); first poll seeds the cursor and never
+  replays history; own, auto-submitted, and DMARC-failed
+  mail is skipped. Identity is the sender address, which
+  can be spoofed where the receiving provider does not
+  enforce SPF/DKIM/DMARC; a dedicated mailbox on an
+  enforcing provider is the documented setup. Cron gateway
+  delivery accepts `email:<address>`. Verified against stub
+  IMAP/SMTP objects (13 new tests); no live mailbox
+  credentials were available, so no live-mailbox claim is
+  made.
+- PARITY-LATEST.md version watch: Claude Code still 2.1.347
+  and Hermes still v1.0.4 plus canary; no baseline movement.
+- Benchmark local cells rerun (startup, capability probes:
+  `gateway_email: true`). Model route probes: Codex OAuth
+  route still dead (503, upstream 401); fallback
+  `cbai/deepseek-v4.1-flash` answered again (200 on both
+  shapes), but model cells were not rerun because the
+  gateway change does not touch the model loop.
+
 ## 0.6.0
 
 Stage 11 parity push: gateway breadth (ranked gap 3, continued).

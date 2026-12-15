@@ -368,7 +368,8 @@ def run_task(task, harness, timeout_scale=1.0):
                      "approvals": any(w in text for w in ("permission", "approval", "yolo")),
                      "gateway_telegram": "telegram" in text,
                      "gateway_discord": "discord" in text,
-                     "gateway_slack": "slack" in text}
+                     "gateway_slack": "slack" in text,
+                     "gateway_email": any(w in text for w in ("gateway email", "slack/email"))}
             return cell("pass", None, None, json.dumps(feats), meta={"features_in_help": feats})
         if tid == "trivial_token_overhead":
             if harness.name == "hermes":

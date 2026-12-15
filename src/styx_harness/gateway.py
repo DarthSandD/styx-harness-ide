@@ -20,7 +20,18 @@ is implemented over the Web API (STYX_SLACK_TOKEN,
 STYX_SLACK_CHANNELS): configured channels are polled with
 conversations.history instead of holding a Socket Mode or
 Events API connection, with the same poll-interval latency
-trade-off, stated plainly rather than hidden.
+trade-off, stated plainly rather than hidden. Email is
+implemented over stdlib imaplib/smtplib (STYX_EMAIL_ADDRESS,
+STYX_EMAIL_PASSWORD, STYX_EMAIL_IMAP_HOST,
+STYX_EMAIL_SMTP_HOST): the mailbox is polled by UID, replies
+go out over SMTP, and the same pairing and hash-bound exact
+approvals apply. Honest limit: the sender address is the
+identity, and a From header can be spoofed where the receiving
+provider does not enforce SPF/DKIM/DMARC, so a dedicated
+mailbox on a provider that enforces them is the safe setup;
+messages whose Authentication-Results header reports a DMARC
+failure are dropped, and auto-submitted mail is ignored so
+replies cannot loop.
 
 WhatsApp has no clean standard-library path: the official API
 needs Meta business platform credentials and a public webhook
@@ -45,10 +56,16 @@ is never in any of them.
 """
 from __future__ import annotations
 
+import email
+import email.policy
+import email.utils
 import hashlib
+import imaplib
 import json
 import os
+import re
 import secrets
+import smtplib
 import threading
 import time
 import urllib.error
@@ -1107,6 +1124,329 @@ class SlackAdapter:
                 # Rate limited: wait the server-stated delay
                 # (capped) and keep polling.
                 self._sleep(min(exc.retry_after, 60.0))
+            rounds += 1
+            if max_rounds is None or rounds < max_rounds:
+                self._sleep(float(poll_interval))
+        return rounds
+
+
+# -- Email adapter --------------------------------------------------------------
+
+
+class EmailError(RuntimeError):
+    pass
+
+
+def _email_body_text(message) -> str:
+    """Plain-text body, quoted history and signatures stripped.
+
+    Approval replies must arrive as exactly ``approve <hash>``;
+    a mail client that quotes the prompt below the reply would
+    otherwise break the exact match, so quoted lines, the
+    ``On ... wrote:`` block, and the ``-- `` signature cut are
+    removed before the core sees the text.
+    """
+    body = ""
+    if message.is_multipart():
+        for part in message.walk():
+            if part.get_content_type() == "text/plain" and \
+                    "attachment" not in str(
+                        part.get("Content-Disposition", "")):
+                try:
+                    body = part.get_content()
+                except Exception:
+                    payload = part.get_payload(decode=True) or b""
+                    body = payload.decode("utf-8", "replace")
+                break
+    else:
+        try:
+            body = message.get_content()
+            if not isinstance(body, str):
+                body = ""
+        except Exception:
+            payload = message.get_payload(decode=True) or b""
+            body = payload.decode("utf-8", "replace")
+    lines = []
+    for line in str(body).splitlines():
+        stripped = line.strip()
+        if stripped == "--" or stripped.startswith("-- "):
+            break
+        if re.match(r"^On .+ wrote:$", stripped):
+            break
+        if stripped.startswith(">"):
+            continue
+        lines.append(line.rstrip())
+    return "\n".join(lines).strip()
+
+
+class EmailAdapter:
+    """Email gateway over stdlib imaplib/smtplib.
+
+    Receiving polls one mailbox (``STYX_EMAIL_MAILBOX``,
+    default INBOX) by IMAP UID instead of holding an IDLE
+    connection: same poll-interval latency trade-off as the
+    Discord and Slack adapters, stated plainly. The first poll
+    seeds the cursor at the newest UID and processes nothing,
+    so starting the gateway never replays mailbox history
+    (old approval replies included) as new tasks. Own,
+    auto-submitted, and DMARC-failed mail is skipped; the
+    cursor still advances past it.
+
+    Identity is the sender address, lowercased, used as both
+    platform user id and chat id. A From header can be spoofed
+    where the receiving provider does not enforce
+    SPF/DKIM/DMARC; use a dedicated mailbox on a provider
+    that does. That limit is in the docs, not hidden.
+
+    Credentials come from the environment only:
+    ``STYX_EMAIL_ADDRESS``, ``STYX_EMAIL_PASSWORD`` (an app
+    password where the provider offers one),
+    ``STYX_EMAIL_IMAP_HOST``, ``STYX_EMAIL_SMTP_HOST``, with
+    optional ``STYX_EMAIL_USERNAME`` (defaults to the
+    address), ``STYX_EMAIL_IMAP_PORT`` (993, implicit TLS),
+    ``STYX_EMAIL_SMTP_PORT`` (465), and
+    ``STYX_EMAIL_SMTP_TLS`` (``ssl`` default, ``starttls``,
+    or ``none`` for a local stub only). The password never
+    appears in state, status, or errors. ``imap_factory`` /
+    ``smtp_factory`` are injectable for tests.
+    """
+
+    def __init__(self, address: str = "", password: str = "",
+                 username: str = "", imap_host: str = "",
+                 smtp_host: str = "", imap_port: int = 0,
+                 smtp_port: int = 0, smtp_tls: str = "",
+                 mailbox: str = "", timeout: float = 35.0,
+                 cursor: int | None = None, sleep_fn=None,
+                 imap_factory=None, smtp_factory=None):
+        env = os.environ.get
+        self.address = (address or env(
+            "STYX_EMAIL_ADDRESS", "")).strip().lower()
+        self.password = password or env("STYX_EMAIL_PASSWORD", "")
+        self.username = username or env(
+            "STYX_EMAIL_USERNAME", "") or self.address
+        self.imap_host = imap_host or env(
+            "STYX_EMAIL_IMAP_HOST", "")
+        self.smtp_host = smtp_host or env(
+            "STYX_EMAIL_SMTP_HOST", "")
+        self.imap_port = int(imap_port or env(
+            "STYX_EMAIL_IMAP_PORT", "") or 993)
+        self.smtp_port = int(smtp_port or env(
+            "STYX_EMAIL_SMTP_PORT", "") or 465)
+        self.smtp_tls = (smtp_tls or env(
+            "STYX_EMAIL_SMTP_TLS", "") or "ssl").strip().lower()
+        self.mailbox = mailbox or env(
+            "STYX_EMAIL_MAILBOX", "") or "INBOX"
+        self.timeout = float(timeout)
+        self.cursor = cursor
+        self._sleep = sleep_fn or time.sleep
+        self._imap_factory = imap_factory
+        self._smtp_factory = smtp_factory
+
+    @property
+    def configured(self) -> bool:
+        return bool(self.address and self.password
+                    and self.imap_host and self.smtp_host)
+
+    def status(self) -> dict:
+        return {
+            "channel": "email",
+            "configured": self.configured,
+            "address": self.address,
+            "password_source": "STYX_EMAIL_PASSWORD environment"
+                               if self.password else "not set",
+            "imap": "%s:%d" % (self.imap_host, self.imap_port)
+                    if self.imap_host else "not set",
+            "smtp": "%s:%d (%s)" % (self.smtp_host,
+                                    self.smtp_port,
+                                    self.smtp_tls)
+                    if self.smtp_host else "not set",
+            "mailbox": self.mailbox,
+            "receive": "IMAP UID polling of one mailbox; "
+                       "no IDLE connection",
+            "identity": "sender address; use a dedicated "
+                        "mailbox on a provider enforcing "
+                        "SPF/DKIM/DMARC",
+        }
+
+    def _redact(self, text: str) -> str:
+        if self.password:
+            text = text.replace(self.password, "[REDACTED]")
+        return redact_text(text)
+
+    def _require(self) -> None:
+        missing = [name for name, value in (
+            ("STYX_EMAIL_ADDRESS", self.address),
+            ("STYX_EMAIL_PASSWORD", self.password),
+            ("STYX_EMAIL_IMAP_HOST", self.imap_host),
+            ("STYX_EMAIL_SMTP_HOST", self.smtp_host)) if not value]
+        if missing:
+            raise EmailError(
+                "%s is not set; the email gateway cannot run. "
+                "Credentials come from the environment only, "
+                "never a config file." % ", ".join(missing))
+
+    def _connect_imap(self):
+        if self._imap_factory is not None:
+            return self._imap_factory(self.imap_host,
+                                      self.imap_port)
+        return imaplib.IMAP4_SSL(self.imap_host, self.imap_port,
+                                 timeout=self.timeout)
+
+    def _connect_smtp(self):
+        if self._smtp_factory is not None:
+            return self._smtp_factory(self.smtp_host,
+                                      self.smtp_port)
+        if self.smtp_tls == "ssl":
+            return smtplib.SMTP_SSL(self.smtp_host,
+                                    self.smtp_port,
+                                    timeout=self.timeout)
+        return smtplib.SMTP(self.smtp_host, self.smtp_port,
+                            timeout=self.timeout)
+
+    def send_message(self, chat_id: str, text: str) -> dict:
+        self._require()
+        recipient = str(chat_id).strip().lower()
+        if "@" not in recipient:
+            raise EmailError(
+                "email chat id must be an address, got %r"
+                % recipient)
+        message = email.message.EmailMessage()
+        message["From"] = self.address
+        message["To"] = recipient
+        message["Subject"] = "Styx reply"
+        message["Auto-Submitted"] = "auto-replied"
+        message.set_content(self._redact(text))
+        try:
+            with self._connect_smtp() as smtp:
+                if self.smtp_tls == "starttls":
+                    smtp.starttls()
+                smtp.login(self.username, self.password)
+                smtp.send_message(message)
+        except EmailError:
+            raise
+        except Exception as exc:
+            raise EmailError("email send failed: %s"
+                             % self._redact(str(exc)))
+        return {"to": recipient}
+
+    def poll_once(self, core: GatewayCore,
+                  wait: bool = False) -> list[dict]:
+        """One IMAP polling round over the mailbox.
+
+        Messages run on threads for the same reason as the
+        other adapters: an approval reply arrives in a later
+        round while the task thread waits.
+        """
+        self._require()
+        results = []
+        threads = []
+        try:
+            imap = self._connect_imap()
+            try:
+                imap.login(self.username, self.password)
+                status, _ = imap.select(self.mailbox,
+                                        readonly=True)
+                if status != "OK":
+                    raise EmailError(
+                        "IMAP select %s failed: %s"
+                        % (self.mailbox, status))
+                if self.cursor is None:
+                    # Seed round: newest UID only, no replay.
+                    status, data = imap.uid("search", None, "ALL")
+                    uids = self._uid_list(status, data)
+                    self.cursor = max(uids) if uids else 0
+                    return results
+                status, data = imap.uid(
+                    "search", None, "UID %d:*" % (self.cursor + 1))
+                uids = [u for u in self._uid_list(status, data)
+                        if u > self.cursor]
+                for uid in sorted(uids):
+                    # Advance past everything seen, skipped or
+                    # not, so nothing is reprocessed.
+                    self.cursor = max(self.cursor, uid)
+                    status, fetched = imap.uid(
+                        "fetch", str(uid), "(RFC822)")
+                    inbound = self._parse(status, fetched, uid)
+                    if inbound is None:
+                        continue
+                    thread = threading.Thread(
+                        target=lambda m=inbound: results.append(
+                            core.handle_message(m)),
+                        daemon=True)
+                    thread.start()
+                    threads.append(thread)
+            finally:
+                try:
+                    imap.logout()
+                except Exception:
+                    pass
+        except EmailError:
+            raise
+        except Exception as exc:
+            raise EmailError("email poll failed: %s"
+                             % self._redact(str(exc)))
+        if wait:
+            for thread in threads:
+                thread.join()
+        return results
+
+    @staticmethod
+    def _uid_list(status, data) -> list[int]:
+        if status != "OK" or not data or not data[0]:
+            return []
+        uids = []
+        for token in data[0].split():
+            try:
+                uids.append(int(token))
+            except (TypeError, ValueError):
+                continue
+        return uids
+
+    def _parse(self, status, fetched, uid: int):
+        raw = b""
+        if status == "OK" and fetched:
+            for item in fetched:
+                if isinstance(item, tuple) and len(item) > 1 \
+                        and isinstance(item[1], (bytes, bytearray)):
+                    raw = bytes(item[1])
+                    break
+        if not raw:
+            return None
+        message = email.message_from_bytes(
+            raw, policy=email.policy.default)
+        auto = str(message.get("Auto-Submitted", "") or "")
+        if auto and auto.strip().lower() != "no":
+            return None
+        auth = str(message.get("Authentication-Results", "")
+                   or "").lower()
+        if "dmarc=fail" in auth.replace(" ", ""):
+            return None
+        _name, sender = email.utils.parseaddr(
+            str(message.get("From", "") or ""))
+        sender = sender.strip().lower()
+        if not sender or "@" not in sender \
+                or sender == self.address:
+            return None
+        text = _email_body_text(message)
+        if not text:
+            text = str(message.get("Subject", "") or "").strip()
+        if not text:
+            return None
+        return InboundMessage(
+            channel="email",
+            platform_user_id=sender,
+            chat_id=sender,
+            text=text,
+            platform_username=_name or "",
+            message_id=str(message.get("Message-ID", "")
+                           or uid))
+
+    def run(self, core: GatewayCore, max_rounds: int | None = None,
+            poll_interval: float = 30.0) -> int:
+        self._require()
+        rounds = 0
+        while max_rounds is None or rounds < max_rounds:
+            self.poll_once(core)
             rounds += 1
             if max_rounds is None or rounds < max_rounds:
                 self._sleep(float(poll_interval))

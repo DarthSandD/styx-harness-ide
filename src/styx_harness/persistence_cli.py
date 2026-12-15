@@ -260,18 +260,27 @@ def _gateway_deliver_fn(args):
     def deliver(job: dict, text: str) -> str:
         target = str(job.get("delivery_target", "") or "")
         channel, _, chat_id = target.partition(":")
-        if channel not in ("telegram", "discord", "slack") \
-                or not chat_id:
+        if channel not in ("telegram", "discord", "slack",
+                           "email") or not chat_id:
             raise ValueError(
                 "gateway delivery target must be "
-                "telegram:<chat_id>, discord:<channel_id> or "
-                "slack:<channel_id>"
+                "telegram:<chat_id>, discord:<channel_id>, "
+                "slack:<channel_id> or email:<address>"
                 " (got %r); WhatsApp delivery is not implemented"
                 % target)
         from styx_harness.gateway import (
-            DiscordAdapter, SlackAdapter, TelegramAdapter)
+            DiscordAdapter, EmailAdapter, SlackAdapter,
+            TelegramAdapter)
 
-        if channel == "slack":
+        if channel == "email":
+            adapter = EmailAdapter()
+            if not adapter.configured:
+                raise ValueError(
+                    "STYX_EMAIL_ADDRESS, STYX_EMAIL_PASSWORD, "
+                    "STYX_EMAIL_IMAP_HOST and "
+                    "STYX_EMAIL_SMTP_HOST must be set; gateway "
+                    "delivery cannot send")
+        elif channel == "slack":
             adapter = SlackAdapter(
                 api_base=getattr(args, "api_base", "") or "")
             if not adapter.token:
@@ -544,26 +553,32 @@ def cmd_gateway(args) -> int:
     action = args.action
     config = cli.load_config(args)
     from styx_harness.gateway import (
-        DiscordAdapter, DiscordError, GatewayCore, GatewayStore,
-        SlackAdapter, SlackError, TelegramAdapter,
-        TelegramError, WhatsAppAdapter)
+        DiscordAdapter, DiscordError, EmailAdapter, EmailError,
+        GatewayCore, GatewayStore, SlackAdapter, SlackError,
+        TelegramAdapter, TelegramError, WhatsAppAdapter)
 
     store = GatewayStore(os.path.join(config.styx_home, "gateway"))
     if channel == "whatsapp":
         print(json.dumps(WhatsAppAdapter().status(), indent=2))
         return 0
-    if channel not in ("telegram", "discord", "slack"):
+    if channel not in ("telegram", "discord", "slack",
+                       "email"):
         print("Styx: unknown gateway channel %r" % channel,
               file=sys.stderr)
         return 2
-    adapter = (SlackAdapter(
+    adapter = (EmailAdapter() if channel == "email"
+        else SlackAdapter(
         api_base=getattr(args, "api_base", "") or "")
         if channel == "slack" else DiscordAdapter(
             api_base=getattr(args, "api_base", "") or "")
         if channel == "discord" else TelegramAdapter(
             api_base=getattr(args, "api_base", "") or ""))
     token_env = {"slack": "STYX_SLACK_TOKEN",
-                 "discord": "STYX_DISCORD_TOKEN"}.get(
+                 "discord": "STYX_DISCORD_TOKEN",
+                 "email": "STYX_EMAIL_ADDRESS, "
+                          "STYX_EMAIL_PASSWORD, "
+                          "STYX_EMAIL_IMAP_HOST and "
+                          "STYX_EMAIL_SMTP_HOST"}.get(
                      channel, "STYX_TELEGRAM_TOKEN")
     if action == "status":
         status = adapter.status()
@@ -585,7 +600,8 @@ def cmd_gateway(args) -> int:
                 args, "pair_permission_mode", "ask") or "ask",
             allowed_tools=list(getattr(args, "tool", []) or []))
         print("Pairing code: %s" % record["code"])
-        print("Send this to the bot within 10 minutes as:")
+        print("Send this to the %s within 10 minutes as:"
+              % ("mailbox" if channel == "email" else "bot"))
         print("  pair %s" % record["code"])
         print("It allowlists that %s user for profile %s "
               "only, once." % (channel, config.profile))
@@ -627,7 +643,7 @@ def cmd_gateway(args) -> int:
               "Ctrl-C to stop."
               % (channel.capitalize(), config.profile))
         try:
-            if channel in ("discord", "slack"):
+            if channel in ("discord", "slack", "email"):
                 rounds = adapter.run(
                     core,
                     max_rounds=getattr(args, "max_rounds", None))
@@ -637,7 +653,8 @@ def cmd_gateway(args) -> int:
                     max_rounds=getattr(args, "max_rounds", None),
                     poll_timeout=getattr(args, "poll_timeout", 25)
                     or 25)
-        except (TelegramError, DiscordError, SlackError) as exc:
+        except (TelegramError, DiscordError, SlackError,
+                EmailError) as exc:
             print("Styx: %s" % redact_text(str(exc)),
                   file=sys.stderr)
             return 1

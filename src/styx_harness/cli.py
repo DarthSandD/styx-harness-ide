@@ -39,6 +39,7 @@ Usage:
   styx gateway telegram run | status | pair
   styx gateway discord run | status | pair
   styx gateway slack run | status | pair
+  styx gateway email run | status | pair
   styx gateway whatsapp status
   styx recipe list | show <name> | validate <name> | run <name>
   styx mcp list | health | tools
@@ -2255,7 +2256,7 @@ SLASH_HELP = """Slash commands:
   /cron          list cron jobs for this profile
   /recipes       list recipes for this profile
   /gateway       gateway status (telegram, discord, slack,
-                 whatsapp seam)
+                 email, whatsapp seam)
   /plugins       list code plugins and refusals
   /mcp           list MCP servers and deferred tools
   /model [name]  show provider and model, or switch model mid-session
@@ -2427,8 +2428,9 @@ def cmd_repl(args) -> int:
                         recipe["description"][:100]))
             elif command == "/gateway":
                 from styx_harness.gateway import (
-                    DiscordAdapter, GatewayStore, SlackAdapter,
-                    TelegramAdapter, WhatsAppAdapter)
+                    DiscordAdapter, EmailAdapter, GatewayStore,
+                    SlackAdapter, TelegramAdapter,
+                    WhatsAppAdapter)
 
                 adapter = TelegramAdapter()
                 store = GatewayStore(os.path.join(
@@ -2448,6 +2450,12 @@ def cmd_repl(args) -> int:
                       "STYX_SLACK_TOKEN, channels from "
                       "STYX_SLACK_CHANNELS)"
                       % ("configured" if slack.configured
+                         else "not configured"))
+                email_adapter = EmailAdapter()
+                print("Email: %s (credentials from "
+                      "STYX_EMAIL_* environment only)"
+                      % ("configured"
+                         if email_adapter.configured
                          else "not configured"))
                 print("Allowlisted principals: %d"
                       % len(store.principals()))
@@ -2950,7 +2958,7 @@ def build_parser() -> argparse.ArgumentParser:
     cron_p.add_argument("--delivery", default="file",
                         choices=["file", "log", "gateway", "none"])
     cron_p.add_argument("--delivery-target", default="",
-                        help="log path, telegram:<chat_id>, discord:<channel_id> or slack:<channel_id>")
+                        help="log path, telegram:<chat_id>, discord:<channel_id>, slack:<channel_id> or email:<address>")
     cron_p.add_argument("--overlap", default="skip",
                         choices=["skip", "queue"])
     cron_p.add_argument("--missed", default="skip",
@@ -2976,10 +2984,10 @@ def build_parser() -> argparse.ArgumentParser:
     cron_p.set_defaults(func=cmd_cron)
 
     gateway_p = sub.add_parser(
-        "gateway", help="Messaging gateway: telegram/discord/slack run, status, pair; whatsapp status")
+        "gateway", help="Messaging gateway: telegram/discord/slack/email run, status, pair; whatsapp status")
     _add_global_args(gateway_p, suppress=True)
     gateway_p.add_argument("channel",
-                           choices=["telegram", "discord", "slack",
+                           choices=["telegram", "discord", "slack", "email",
                                     "whatsapp"])
     gateway_p.add_argument("action",
                            choices=["run", "status", "pair"])

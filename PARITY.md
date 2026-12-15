@@ -403,3 +403,26 @@ Slack workspace token on the VM, so no live-workspace claim.
 Signal/Email adapters and a real WhatsApp implementation
 remain open. Competitor baseline moved to Claude Code
 2.1.347 (Hermes still v1.0.4); see PARITY-LATEST.md.
+
+Stage 12 gateway breadth (15 Dec 2026, 0.7.0): Email gateway
+adapter alongside Telegram, Discord, and Slack, same
+allowlist pairing, per-channel tool restrictions, and
+hash-bound exact approvals (reply body exactly
+`approve <hash>`; quoted history stripped). Receiving polls
+one mailbox by IMAP UID (STYX_EMAIL_ADDRESS,
+STYX_EMAIL_PASSWORD, STYX_EMAIL_IMAP_HOST,
+STYX_EMAIL_SMTP_HOST; optional username, ports, SMTP TLS
+mode, mailbox) instead of holding an IDLE connection;
+latency is bounded by the poll interval. First poll seeds
+the UID cursor and never replays history; own,
+auto-submitted, and DMARC-failed mail is skipped. Identity
+is the sender address, which can be spoofed where the
+receiving provider does not enforce SPF/DKIM/DMARC, so a
+dedicated mailbox on an enforcing provider is the documented
+setup. Cron delivery accepts email:<address>. Evidence:
+unit/test_email_gateway.py (13 tests) against stub IMAP/SMTP
+objects; no live mailbox credentials on the VM, so no
+live-mailbox claim. Signal adapter and a real WhatsApp
+implementation remain open. Competitor baseline unchanged:
+Claude Code 2.1.347, Hermes v1.0.4 plus canary; see
+PARITY-LATEST.md.

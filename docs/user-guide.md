@@ -63,7 +63,7 @@ table is checked against that help.
 | `styx trajectory export <session\|all> --out file` | Deterministic redacted JSONL export. |
 | `styx profile list\|create\|show\|use\|clone\|delete` | Isolated profiles. |
 | `styx cron add\|list\|show\|remove\|enable\|disable\|run-now\|tick\|daemon\|history` | Durable cron jobs. |
-| `styx gateway telegram\|discord\|slack run\|status\|pair`, `styx gateway whatsapp status` | Messaging gateway. |
+| `styx gateway telegram\|discord\|slack\|email run\|status\|pair`, `styx gateway whatsapp status` | Messaging gateway. |
 | `styx recipe list\|show\|validate\|run` | Recipes and the deterministic DAG runner. |
 | `styx mcp list\|health\|tools` | MCP servers, health, deferred tools. |
 | `styx plugins list\|show` | Checksum-pinned code plugins and refusals. |
@@ -258,7 +258,24 @@ channel ids); it polls `conversations.history` instead of
 holding a Socket Mode or Events API connection, so receive
 latency is bounded by the poll interval and thread replies
 are not polled. Its first poll per channel likewise seeds
-the cursor and never replays history.
+the cursor and never replays history. The Email gateway uses
+`STYX_EMAIL_ADDRESS`, `STYX_EMAIL_PASSWORD` (an app password
+where the provider offers one), `STYX_EMAIL_IMAP_HOST`, and
+`STYX_EMAIL_SMTP_HOST` from the environment only, with
+optional `STYX_EMAIL_USERNAME`, `STYX_EMAIL_IMAP_PORT` (993),
+`STYX_EMAIL_SMTP_PORT` (465), `STYX_EMAIL_SMTP_TLS`
+(`ssl`/`starttls`), and `STYX_EMAIL_MAILBOX` (INBOX). It polls
+the mailbox by IMAP UID (no IDLE connection, so latency is
+bounded by the poll interval), seeds the cursor on first poll
+without replaying history, and replies over SMTP. Identity is
+the sender address: pair by mailing `pair <code>` as the body,
+and approve by replying with exactly `approve <hash>` (quoted
+history below the reply is stripped). Honest limit: a From
+header can be spoofed where the receiving provider does not
+enforce SPF/DKIM/DMARC, so use a dedicated mailbox on a
+provider that does; mail reporting `dmarc=fail` in
+Authentication-Results and auto-submitted mail are dropped.
+Cron delivery accepts `email:<address>`.
 WhatsApp is an honest seam: webhook payload validation exists,
 sending and receiving are not implemented, and Styx does not fake
 them.

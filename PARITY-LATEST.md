@@ -1,7 +1,7 @@
 # Styx parity audit: latest competitor baseline
 
 Date: 15 December 2026 (Asia/Jakarta)
-Styx: v0.6.0 (Stage 11, this run; audit rows below were tagged
+Styx: v0.7.0 (Stage 12, this run; audit rows below were tagged
 against v0.3.0 and re-tagged only where a later addendum says so)
 Claude Code baseline: 2.1.347, released 14 December 2026 [C1]
 (moved from 2.1.346; re-checked 15 Dec 2026 via the GitHub
@@ -119,7 +119,7 @@ counted as gaps anyway so the score stays honest.
 | [C+H] IDE extensions | C: VS Code and JetBrains extensions, inline diffs, selection context [C3]. H: ACP integration for VS Code/Zed/JetBrains [H2] | missing: desktop IDE only; editor extensions explicitly not planned | `PARITY.md` deliberate non-parity |
 | [C+H] Web/cloud sessions that run while laptop is off | C: claude.ai/code cloud sessions, self-hosted runners [C1][C3]. H: Hermes Cloud, Docker image [H1] | hosted-only: no hosted runner; open equivalent is self-hosting the CLI/gateway on a VPS over SSH backend | `STACK.md` hosted rows; `src/styx_harness/terminal_backends.py` |
 | [C] Mobile app and Remote Control of local sessions | C: iOS/Android app, Remote Control, Channels from Telegram/Discord [C3] | missing: Telegram gateway can drive sessions, but no mobile app or remote-control pairing for a running local session | `src/styx_harness/gateway.py` |
-| [C+H] Messaging gateway breadth | C: Channels push events from Telegram/Discord/iMessage (research preview) [C3][C4]. H: Telegram, Discord, Slack, WhatsApp, Signal, Email and more from one gateway [H2] | partial: Telegram and Discord done with allowlist pairing and in-chat exact approvals (Discord receives by REST polling of configured channels, Stage 10); WhatsApp seam only; no Slack/Signal/Email adapters | `src/styx_harness/gateway.py`; `PARITY.md` partial row |
+| [C+H] Messaging gateway breadth | C: Channels push events from Telegram/Discord/iMessage (research preview) [C3][C4]. H: Telegram, Discord, Slack, WhatsApp, Signal, Email and more from one gateway [H2] | partial: Telegram, Discord (Stage 10), Slack (Stage 11), and Email (Stage 12) done with allowlist pairing and in-chat exact approvals (Discord/Slack receive by REST polling, Email by IMAP UID polling); WhatsApp seam only; no Signal adapter | `src/styx_harness/gateway.py`; `PARITY.md` partial row |
 | [H] Isolated profiles | H: isolated profile homes, per-profile skills/memory/cron [H2] | done: isolated homes, clone excludes sessions/trust/allowlists/credentials | `src/styx_harness/profiles.py`; `tests/unit/test_stage5_persistence.py` |
 | [H] OpenAI-compatible API server | H: API server plus REST cron management (README/docs) [H2] | missing: desktop session service is loopback-only with per-launch token, not a public API server | `src/styx_harness/desktop/server.py` |
 | [C+H] Artifacts / shareable output pages | C: publish session output to private interactive URL [C2][C4]. H: desktop and gateway delivery of results [H1][H2] | partial: local HTML/Markdown artifacts in `.styx/artifacts`, browser-verifiable; no hosted share link | `src/styx_harness/stack.py`; `STACK.md` file hosting partial |
@@ -376,3 +376,37 @@ model `cx/gpt-6-luna` still 503 (dead), combos 503/timeout,
 and fallback `cbai/deepseek-v4.1-flash` timed out at 75s on
 both OpenAI and Anthropic shapes, so model cells were not
 rerun and no model movement is claimed.
+
+## Addendum 2026-12-15: Stage 12 Email gateway
+
+Landed in the 15 Dec 2026 parity run (0.7.0): Email gateway
+adapter (ranked gap 3, continued). `styx gateway email
+run|status|pair`, credentials from `STYX_EMAIL_ADDRESS`,
+`STYX_EMAIL_PASSWORD`, `STYX_EMAIL_IMAP_HOST`,
+`STYX_EMAIL_SMTP_HOST`, same allowlist pairing and
+hash-bound exact approvals as Telegram, Discord, and Slack,
+cron delivery to `email:<address>`. Honest limits: receiving
+polls one mailbox by IMAP UID instead of holding an IDLE
+connection, so latency is bounded by the poll interval;
+identity is the sender address, which can be spoofed where
+the receiving provider does not enforce SPF/DKIM/DMARC
+(dedicated mailbox on an enforcing provider is the
+documented setup; DMARC-failed and auto-submitted mail is
+dropped). Verified against stub IMAP/SMTP objects (13 new
+tests); no live mailbox credentials were available on the
+VM, so no live-mailbox claim is made. Gateway row stays
+partial (Signal missing, WhatsApp seam only); scorecard
+counts unchanged.
+
+Version watch this run: Claude Code still 2.1.347
+(14 Dec 2026, latest stable) and Hermes still v1.0.4 plus
+canary.20261214T150348Z-v1.0.4; no baseline movement.
+
+Benchmark this run (bench/RESULTS.md Stage 12 rerun): local
+cells only. Route probes against local 9Router: Codex OAuth
+model `cx/gpt-6-luna` still 503 (dead, upstream 401),
+combos 503/timeout, and fallback
+`cbai/deepseek-v4.1-flash` answered again (200, 47.18s
+OpenAI shape, 2.15s Anthropic shape) after timing out in
+Stage 11. Model cells were not rerun: the gateway change
+does not touch the model loop.
