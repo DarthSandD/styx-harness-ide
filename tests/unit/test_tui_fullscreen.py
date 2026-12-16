@@ -322,7 +322,7 @@ class FakeWindow:
 
 def fake_curses(mouse_state=0):
     module = types.SimpleNamespace()
-    for name in ("KEY_UP", "KEY_DOWN", "KEY_LEFT", "KEY_RIGHT",
+    for index, name in enumerate(("KEY_UP", "KEY_DOWN", "KEY_LEFT", "KEY_RIGHT",
                  "KEY_HOME", "KEY_END", "KEY_BACKSPACE", "KEY_DC",
                  "KEY_PPAGE", "KEY_NPAGE", "KEY_BTAB", "KEY_RESIZE",
                  "KEY_ENTER", "KEY_MOUSE", "ALL_MOUSE_EVENTS",
@@ -331,8 +331,10 @@ def fake_curses(mouse_state=0):
                  "BUTTON5_PRESSED", "BUTTON5_CLICKED",
                  "A_BOLD", "A_DIM", "A_REVERSE",
                  "COLOR_YELLOW", "COLOR_CYAN", "COLOR_WHITE",
-                 "COLOR_RED", "COLOR_BLACK"):
-        setattr(module, name, getattr(curses, name, 0))
+                 "COLOR_RED", "COLOR_BLACK")):
+        setattr(module, name,
+                getattr(curses, name, 10000 + index) if curses
+                else 10000 + index)
     module.noecho = lambda: None
     module.cbreak = lambda: None
     module.nocbreak = lambda: None
@@ -404,7 +406,7 @@ class DriverTests(unittest.TestCase):
 
     def test_mouse_wheel_resize_and_stdout_capture(self):
         session, _window = make_session(
-            [curses.KEY_MOUSE, curses.KEY_RESIZE, "\x04"],
+            [fake_curses().KEY_MOUSE, fake_curses().KEY_RESIZE, "\x04"],
             mouse_state=getattr(curses, "BUTTON4_PRESSED", 0))
         for index in range(40):
             session.app.append_line("row %d" % index)
@@ -419,7 +421,7 @@ class DriverTests(unittest.TestCase):
         self.assertIn("captured into scrollback",
                       session.app.frame_text(80, 24))
         session2, _w = make_session(
-            [curses.KEY_MOUSE, "\x04"],
+            [fake_curses().KEY_MOUSE, "\x04"],
             mouse_state=getattr(curses, "BUTTON4_PRESSED", 0))
         for index in range(40):
             session2.app.append_line("row %d" % index)
