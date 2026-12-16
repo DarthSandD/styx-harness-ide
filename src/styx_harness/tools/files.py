@@ -336,6 +336,9 @@ class ReadFileTool(Tool):
                     "credential file is never readable by the agent")
             with open(target, "r", encoding="utf-8", errors="replace") as handle:
                 content = handle.read(MAX_READ + 1)
+            if target.lower().endswith(".ipynb"):
+                from styx_harness.surface import render_notebook
+                content = render_notebook(content)
             truncated = len(content) > MAX_READ
             return ToolResult(True, {"path": self.workspace.relative(target), "content": redact_text(content[:MAX_READ]), "truncated": truncated})
         except (WorkspaceError, OSError) as exc:
@@ -494,6 +497,9 @@ class ReadTool(_NativeFileTool):
             with open(target, "rb") as handle:
                 data = handle.read()
             text = _decode_text(data, rel)
+            if rel.lower().endswith(".ipynb"):
+                from styx_harness.surface import render_notebook
+                text = render_notebook(text)
             # Snapshot the full file even when returning only a slice.
             self.state.record(target, data)
             lines = text.splitlines()

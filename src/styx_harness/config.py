@@ -98,6 +98,7 @@ class StyxConfig:
     # classifier model first (policy/auto_review.py); high risk,
     # rule asks, and force-approval actions still need the human.
     permission_mode: str = "ask"
+    output_style: str = "default"
     # Stage 14 auto mode. auto_classifier_model names a second
     # model on the same provider route for approval review; empty
     # reviews with the session provider/model. Review stops for
@@ -248,6 +249,7 @@ class StyxConfig:
                 "STYX_AUTO_APPROVE_HIGH", defaults.auto_approve_high),
             allow_network=_env_bool("STYX_ALLOW_NETWORK", defaults.allow_network),
             permission_mode=os.environ.get("STYX_PERMISSION_MODE", defaults.permission_mode),
+            output_style=os.environ.get("STYX_OUTPUT_STYLE", defaults.output_style),
             auto_classifier_model=os.environ.get(
                 "STYX_AUTO_CLASSIFIER_MODEL", defaults.auto_classifier_model),
             auto_max_consecutive_escalations=_env_int(

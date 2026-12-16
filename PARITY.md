@@ -527,3 +527,17 @@ unit/test_acp.py (17 tests, full suite 504 green).
 Competitor baseline unchanged: Claude Code 2.1.348, Hermes
 v1.0.4 plus canary canary.20261215T065603Z-v1.0.4 (GitHub
 releases API, 16 Dec 2026); see PARITY-LATEST.md.
+
+Stage 21 surface parity (16 Dec 2026, 0.16.0): permission
+modes accept-edits/dont-ask, notebook (.ipynb) cell reading,
+output styles (builtin + custom files, CLI/REPL/env), session
+fork with lineage and no approval carry-over, MCP server mode
+(read-only tools over stdio), setup wizard report, read-only
+update check, Dockerfile. Rows moved: permission modes,
+notebook reading, output styles, MCP server mode, onboarding
+partial-to-done or missing-to-partial; auto-update stays
+partial (check only, install is the operator's command);
+Docker image partial (Dockerfile shipped, no published
+image). Evidence: unit/test_stage21_surface.py (14 tests).
+Honest limits: no image/PDF vision input, no hosted share
+links, no peer agent-team messaging, update never installs.

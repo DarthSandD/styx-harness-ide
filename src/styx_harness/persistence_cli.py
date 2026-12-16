@@ -821,6 +821,11 @@ def cmd_mcp(args) -> int:
     loaded = getattr(config, "loaded_settings", None)
     from styx_harness.mcp import McpRegistry
 
+    if args.action == "serve":
+        from styx_harness import __version__
+        from styx_harness.surface import McpServer
+        return McpServer(os.path.abspath(config.workspace),
+                         version=__version__).serve()
     registry = McpRegistry.from_scopes(
         getattr(loaded, "mcp_servers", {}) or {},
         os.path.abspath(config.workspace),

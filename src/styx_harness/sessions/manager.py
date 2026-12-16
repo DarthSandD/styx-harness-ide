@@ -124,6 +124,25 @@ class SessionManager:
         with open(path, "r", encoding="utf-8") as handle:
             return json.load(handle)
 
+    def fork(self, session_id: str, task: str = "") -> dict:
+        """Copy a session under a new id (lineage recorded).
+
+        History and messages are deep-copied; approved hashes
+        are NOT carried over, so the fork re-approves exact
+        actions in its own context.
+        """
+        import copy
+        source = self.load(session_id)
+        forked = copy.deepcopy(source)
+        forked["id"] = uuid.uuid4().hex[:12]
+        forked["forked_from"] = source.get("id", session_id)
+        forked["status"] = "forked"
+        forked["approved_hashes"] = []
+        if task:
+            forked["task"] = task
+        self.save(forked)
+        return forked
+
     def list_sessions(self) -> list[dict]:
         out = []
         for name in sorted(os.listdir(self.sessions_dir)):

@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.16.0
+
+Stage 21 surface parity (Claude Code + Hermes audit):
+
+- Permission modes `accept-edits` (file edits auto-approved,
+  bash still exact-approved) and `dont-ask` (never prompt;
+  anything not already allowed is denied), with
+  `acceptEdits`/`dontAsk` aliases.
+- Jupyter notebook reading: `read` renders `.ipynb` cells,
+  text outputs, and errors; image/binary outputs are
+  placeholders, never base64 dumps.
+- Output styles: `--output-style`, `STYX_OUTPUT_STYLE`,
+  `styx style list|show`, REPL `/style`; built-ins concise,
+  detailed, reviewer, teacher, operator plus custom
+  `.styx/output-styles/<name>.md`.
+- Session fork: `styx sessions fork <id>` copies history
+  under a new id with lineage; approvals do not carry over.
+- MCP server mode: `styx mcp serve` exposes read-only
+  `styx_read`/`styx_glob`/`styx_grep` over MCP stdio.
+- `styx setup` first-run report (read-only, `--write` saves
+  suggested config) and `styx update` read-only npm check
+  that prints the install command, never installs.
+- Dockerfile for a container image (Node wrapper + Python
+  core); image publish itself is not automated.
+
 ## 0.15.1
 
 - Patch release so plain `npm install -g styx-harness` resolves the latest build.

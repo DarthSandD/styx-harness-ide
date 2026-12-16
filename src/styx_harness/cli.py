@@ -393,6 +393,14 @@ def make_runtime(config: StyxConfig, task: str, mock_script: list[dict] | None, 
             return None
         return build_provider(child_config, None)
 
+    style_text = ""
+    if getattr(config, "output_style", "default") not in ("", "default"):
+        from styx_harness.surface import resolve_output_style
+        style_text = resolve_output_style(
+            config.output_style, workspace=workspace.root,
+            styx_home=getattr(config, "styx_home", "") or "")
+    if style_text:
+        system_extra = (system_extra + "\n\n" + style_text).strip()
     runtime = AgentRuntime(config, provider, workspace, terminal, policy, sessions,
                            memory, audit, session, event_store=event_store,
                            rules=rules, hooks=hooks,
@@ -589,6 +597,8 @@ def load_config(args) -> StyxConfig:
         config.stream = False
     if getattr(args, "permission_mode", ""):
         config.permission_mode = args.permission_mode
+    if getattr(args, "output_style", ""):
+        config.output_style = args.output_style
     if getattr(args, "auto_classifier_model", ""):
         config.auto_classifier_model = args.auto_classifier_model
     if getattr(args, "sandbox", ""):
@@ -899,6 +909,79 @@ def cmd_demo(args) -> int:
     return cmd_run(args)
 
 
+def cmd_update(args) -> int:
+    """Read-only update check; prints the install command."""
+    from styx_harness import __version__
+    from styx_harness.surface import check_update
+    result = check_update(__version__)
+    if getattr(args, "json", False):
+        print(json.dumps(result, indent=2, sort_keys=True))
+    elif not result["ok"]:
+        print("Styx %s. %s" % (__version__, result["error"]),
+              file=sys.stderr)
+    elif result["update_available"]:
+        print("Styx %s installed, %s available." % (
+            result["current"], result["latest"]))
+        print("Update with: %s" % result["command"])
+    else:
+        print("Styx %s installed; latest published is %s. "
+              "No update needed." % (result["current"],
+                                      result["latest"]))
+    return 0 if result["ok"] else 1
+
+
+def cmd_setup(args) -> int:
+    """First-run setup report; --write saves suggested config."""
+    config = load_config(args)
+    from styx_harness.surface import setup_report
+    report = setup_report(os.path.abspath(config.workspace))
+    if getattr(args, "json", False):
+        print(json.dumps(report, indent=2, sort_keys=True))
+    else:
+        print("Styx setup")
+        for check in report["checks"]:
+            print("  %s %-14s %s" % (
+                "ok " if check["ok"] else "warn",
+                check["name"], check["detail"]))
+        print("Suggested: %s" % json.dumps(report["suggested"]))
+        for step in report["next_steps"]:
+            print("Next: %s" % step)
+    if getattr(args, "write", False):
+        target = os.path.join(os.path.abspath(config.workspace),
+                              ".styx", "config.json")
+        if os.path.exists(target) and not getattr(args, "force", False):
+            print("Refusing to overwrite %s (use --force)" % target,
+                  file=sys.stderr)
+            return 1
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        with open(target, "w", encoding="utf-8") as handle:
+            json.dump(report["suggested"], handle, indent=2)
+            handle.write("\n")
+        print("Wrote %s" % target)
+    return 0
+
+
+def cmd_style(args) -> int:
+    config = load_config(args)
+    from styx_harness.surface import (
+        list_output_styles, resolve_output_style)
+    home = getattr(config, "styx_home", "") or ""
+    if args.action == "list":
+        for name in list_output_styles(config.workspace, home):
+            mark = "*" if name == getattr(
+                config, "output_style", "default") else " "
+            print("%s %s" % (mark, name))
+        return 0
+    try:
+        text = resolve_output_style(
+            args.name, workspace=config.workspace, styx_home=home)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    print(text or "(default style: no extra instruction)")
+    return 0
+
+
 def cmd_sessions(args) -> int:
     config = load_config(args)
     if args.action == "resume":
@@ -962,6 +1045,19 @@ def cmd_sessions(args) -> int:
         print(json.dumps(replay, indent=2, sort_keys=True, default=str))
         return 0
     sessions = SessionManager(config.data_dir)
+    if args.action == "fork":
+        if not args.session_id:
+            print("sessions fork needs a session id", file=sys.stderr)
+            return 2
+        try:
+            forked = sessions.fork(args.session_id, task=args.task)
+        except Exception as exc:
+            print("Styx: cannot fork session: %s" % exc, file=sys.stderr)
+            return 1
+        print("Forked %s -> %s" % (args.session_id, forked["id"]))
+        print("Resume it with: styx sessions resume %s --task \"...\""
+              % forked["id"])
+        return 0
     if args.action == "list":
         for item in sessions.list_sessions():
             print("%s  %s  %s" % (item["id"], item["status"], item["task"]))
@@ -1108,8 +1204,12 @@ def _add_global_args(target, suppress: bool) -> None:
     target.add_argument("--allow-network", action="store_true", default=argparse.SUPPRESS if suppress else False)
     target.add_argument("--no-stream", action="store_true", default=argparse.SUPPRESS if suppress else False)
     target.add_argument("--interactive", action="store_true", default=argparse.SUPPRESS if suppress else False)
-    target.add_argument("--permission-mode", choices=["observe", "ask", "auto", "trusted", "plan"],
+    target.add_argument("--permission-mode", choices=["observe", "ask", "auto", "trusted", "plan", "accept-edits", "dont-ask"],
                         default=argparse.SUPPRESS if suppress else "")
+    target.add_argument("--output-style", default=default,
+                        help="output style: default, concise, detailed, "
+                             "reviewer, teacher, operator, or a custom "
+                             ".styx/output-styles/<name>.md")
     target.add_argument("--auto-classifier-model", default=default,
                         help="model that reviews exact approvals in "
                              "auto permission mode (default: the "
@@ -2635,6 +2735,7 @@ SLASH_COMMANDS = [
     ("/status", "model, mode, context, cost"),
     ("/model", "show or switch model mid-session"),
     ("/plan", "toggle plan mode"), ("/permissions", "mode and rules"),
+    ("/style", "show or switch output style"),
     ("/config", "settings scopes"), ("/checkpoints", "list checkpoints"),
     ("/rewind", "restore files to a checkpoint"),
     ("/context", "context budget by category"),
@@ -2781,6 +2882,26 @@ def cmd_repl(args) -> int:
                 else:
                     config.permission_mode = "plan"
                 print("Permission mode: %s" % config.permission_mode)
+            elif command == "/style":
+                from styx_harness.surface import (
+                    list_output_styles, resolve_output_style)
+                name = rest.strip()
+                if not name:
+                    print("Output style: %s (known: %s)" % (
+                        getattr(config, "output_style", "default"),
+                        ", ".join(list_output_styles(
+                            config.workspace,
+                            getattr(config, "styx_home", "") or ""))))
+                else:
+                    try:
+                        resolve_output_style(
+                            name, workspace=config.workspace,
+                            styx_home=getattr(config, "styx_home", "") or "")
+                        config.output_style = name
+                        print("Output style: %s (applies to the "
+                              "next run)" % name)
+                    except ValueError as exc:
+                        print(str(exc))
             elif command == "/permissions":
                 print("Permission mode: %s" % config.permission_mode)
                 loaded = getattr(config, "loaded_settings", None)
@@ -3198,9 +3319,33 @@ def build_parser() -> argparse.ArgumentParser:
     _add_global_args(demo_p, suppress=True)
     demo_p.set_defaults(func=cmd_demo)
 
-    sess_p = sub.add_parser("sessions", help="List, show, or replay sessions")
+    upd_p = sub.add_parser(
+        "update", help="Check npm for a newer styx-harness "
+                       "(read-only; prints the install command)")
+    _add_global_args(upd_p, suppress=True)
+    upd_p.add_argument("--json", action="store_true")
+    upd_p.set_defaults(func=cmd_update)
+
+    setup_p = sub.add_parser(
+        "setup", help="First-run setup report: python, workspace, "
+                      "provider key, suggested config")
+    _add_global_args(setup_p, suppress=True)
+    setup_p.add_argument("--json", action="store_true")
+    setup_p.add_argument("--write", action="store_true",
+                         help="write suggested .styx/config.json")
+    setup_p.add_argument("--force", action="store_true")
+    setup_p.set_defaults(func=cmd_setup)
+
+    style_p = sub.add_parser(
+        "style", help="Output styles: list, show <name>")
+    _add_global_args(style_p, suppress=True)
+    style_p.add_argument("action", choices=["list", "show"])
+    style_p.add_argument("name", nargs="?", default="default")
+    style_p.set_defaults(func=cmd_style)
+
+    sess_p = sub.add_parser("sessions", help="List, show, replay, resume, or fork sessions")
     _add_global_args(sess_p, suppress=True)
-    sess_p.add_argument("action", choices=["list", "show", "replay", "resume"])
+    sess_p.add_argument("action", choices=["list", "show", "replay", "resume", "fork"])
     sess_p.add_argument("session_id", nargs="?", default="")
     sess_p.add_argument("--task", default="")
     sess_p.add_argument("--mock-script", default="")
@@ -3561,9 +3706,9 @@ def build_parser() -> argparse.ArgumentParser:
     recipe_p.set_defaults(func=cmd_recipe)
 
     mcp_p = sub.add_parser(
-        "mcp", help="MCP servers: list, health, tools")
+        "mcp", help="MCP servers: list, health, tools; serve exposes read-only Styx tools over MCP stdio")
     _add_global_args(mcp_p, suppress=True)
-    mcp_p.add_argument("action", choices=["list", "health", "tools"])
+    mcp_p.add_argument("action", choices=["list", "health", "tools", "serve"])
     mcp_p.set_defaults(func=cmd_mcp)
 
     plugins_p = sub.add_parser(

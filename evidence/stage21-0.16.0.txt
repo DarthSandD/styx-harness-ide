@@ -1,0 +1,23 @@
+$ styx --version
+styx 0.16.0
+$ styx setup --workspace .
+Styx setup
+  ok  python         3.12.3
+  ok  workspace      /tmp/styx21/ws
+  warn provider_key   no provider key env found; set ANTHROPIC_API_KEY or OPENAI_API_KEY, or use --provider mock offline
+  warn git            not a git repo
+Suggested: {"provider": "mock", "permission_mode": "ask", "output_style": "default"}
+Next: styx doctor --workspace /tmp/styx21/ws
+Next: styx demo --workspace /tmp/styx21/ws
+Next: styx repl --workspace /tmp/styx21/ws
+$ styx style list
+  concise
+* default
+  detailed
+  operator
+  reviewer
+  teacher
+$ styx mcp serve  (tools/list)
+{"jsonrpc": "2.0", "id": 1, "result": {"tools": [{"name": "styx_read", "description": "Read a workspace text file or Jupyter notebook (rendered cells).", "inputSchema": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}, {"name": "styx_glob", "description": "List workspace files matching a glob.", "inputSchema": {"type": "object", "properties": {"pattern": {"type": "string"}}, "required": ["pattern"]}}, {"name": "styx_grep", "description": "Search workspace text for a pattern.", "inputSchema": {"type": "object", "properties": {"pattern": {"type": "string"}}, "required": ["pattern"]}}]}}
+$ styx update
+Styx 0.16.0 installed; latest published is 0.14.0. No update needed.

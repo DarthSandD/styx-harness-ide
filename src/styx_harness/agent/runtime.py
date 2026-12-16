@@ -699,9 +699,9 @@ class AgentRuntime:
     # -- approvals ----------------------------------------------------
 
     def _permission_mode(self) -> str:
-        mode = str(getattr(self.config, "permission_mode", "ask") or "ask").lower()
-        return mode if mode in ("observe", "ask", "auto", "trusted",
-                                "plan") else "ask"
+        from styx_harness.surface import normalize_permission_mode
+        return normalize_permission_mode(
+            getattr(self.config, "permission_mode", "ask"))
 
     def approval_detail(self, call: dict) -> dict:
         """Human-facing exact detail for an approval card.
@@ -959,6 +959,16 @@ class AgentRuntime:
         if "declined" in message:
             return False, "rejected"
         if "approval required" not in message:
+            return False, "blocked"
+        mode = self._permission_mode()
+        if mode == "accept-edits" and not force and \
+                str(call.get("name") or "") in ("edit", "write"):
+            self.policy.approvals.approve(
+                key, self.terminal.current_dir, risk)
+            return True, "approved"
+        if mode == "dont-ask":
+            # dontAsk: never prompt; anything not already allowed
+            # by rules or auto-approve settings is denied.
             return False, "blocked"
         # Auto mode: classifier review before the human prompt.
         # force=True (rule ask, credential fill, voice, deletes)
@@ -2859,6 +2869,7 @@ class AgentRuntime:
                     command, self.terminal.current_dir,
                     rule_decision=rule_decision)
             if not decision.allowed and "approval required" in error \
+                    and mode != "dont-ask" \
                     and self.approval_callback is not None:
                 verdict = self._ask_approval(
                     call, command, decision.risk_level, decision.reasons)
