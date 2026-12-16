@@ -1,0 +1,27 @@
+name: Fix npm dist-tag
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to point latest at"
+        required: true
+        default: "0.15.0"
+
+permissions:
+  contents: read
+
+jobs:
+  dist-tag:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          registry-url: "https://registry.npmjs.org"
+      - name: Point latest at version
+        run: npm dist-tag add "styx-harness@${{ inputs.version }}" latest
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+      - name: Verify
+        run: npm view styx-harness dist-tags --json
