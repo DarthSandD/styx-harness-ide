@@ -293,3 +293,23 @@ alongside all previous probes. Model cells not rerun: route
 was timing out in Stage 17 and LSP does not touch the model
 loop; no model movement claimed. Last full same-task score:
 Styx 11/12, Claude Code 12/12, Hermes 6/12 (Stage 9 bench).
+
+## Stage 25 rerun (2026-12-16 Asia/Jakarta, Styx 0.20.0, local cells only)
+
+Route probes against local 9Router http://127.0.0.1:20128:
+router down on arrival (connection refused), restarted from
+~/workspace/9router-local/start-local.sh, GET /v1/models 200.
+Chat cx/gpt-6-luna 503 (8.23s, Codex OAuth route still dead);
+chat cbai/deepseek-v4.1-flash timeout (75.08s). Model cells
+unrunnable; no model movement claimed. Last full same-task
+score remains Styx 11/12, Claude Code 12/12, Hermes 6/12
+(Stage 9 bench, older competitor versions).
+
+Affected local cells: `startup` pass, --version median 0.244s
+(n=5, min 0.212 max 0.305), --help median 0.227s (n=3), in line
+with earlier ~0.2s figures. `capability_probes` pass, now also
+reporting rewind: true (18/18 probes true; help-text scan, not
+proof of function). Versions: Styx 0.20.0; Claude Code baseline
+2.1.348 (installed locally 2.1.346), Hermes baseline moved to
+v1.0.5 on 16 Dec 2026 (installed locally older); competitors
+not rerun (route down for model cells).

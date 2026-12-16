@@ -526,6 +526,11 @@ class AgentRuntime:
                                       "context_window_tokens", 0) or 0),
             reinjection=reinjection, force=force)
         if report is not None:
+            # Compaction shrinks/reorders messages; recorded
+            # checkpoint conversation points no longer index this
+            # list. Clear them so /rewind refuses conversation
+            # mode instead of truncating at a stale index.
+            self.session["checkpoint_messages"] = {}
             self.compactions.append(report)
             self._append_event("compaction", report)
             self._record({"type": "compaction", **report})
@@ -1112,12 +1117,31 @@ class AgentRuntime:
             self._record({"type": "checkpoint_unavailable",
                           "error": redact_text(str(error))})
             return
+        if not self.checkpoint_ids:
+            # Resumed session: keep its prior checkpoint list.
+            self.checkpoint_ids = list(
+                self.session.get("checkpoints") or [])
         self.checkpoint_ids.append(checkpoint.id)
+        # Conversation point for /rewind: messages present when the
+        # files were snapshotted. Same-session (or resumed-session)
+        # only; a fresh REPL does not inherit another session's
+        # points, and /rewind says so instead of guessing.
+        point = len(getattr(self.state, "messages", []) or [])
+        points = self.session.setdefault("checkpoint_messages", {})
+        if isinstance(points, dict):
+            points[checkpoint.id] = point
         entry = {"type": "checkpoint_created", "checkpoint_id": checkpoint.id,
-                 "label": label, "files": checkpoint.files}
+                 "label": label, "files": checkpoint.files,
+                 "message_point": point}
         self._append_event("checkpoint_created", entry)
         self._record(entry)
         self.session["checkpoints"] = list(self.checkpoint_ids)
+        # Persist now: a crash mid-batch must not leave a
+        # restorable checkpoint with no recorded point.
+        try:
+            self.sessions.save(self.session)
+        except Exception:
+            pass
 
     def _path_restriction_error(self, name: str, args: dict) -> str:
         """allowed_paths enforcement for file tools.
@@ -3307,6 +3331,7 @@ class AgentRuntime:
             self._sync_session(messages)
 
     def _sync_session(self, messages: list[dict]) -> None:
+        self.state.messages = messages
         self.session["usage"] = dict(self.state.usage)
         self.session["cost_usd"] = self.state.cost_usd
         self.session["cost_known"] = self.state.cost_known
@@ -3339,6 +3364,7 @@ class AgentRuntime:
         # can also remove files created during this session: restore
         # deletes files present in the latest snapshot tree but
         # absent in the target tree.
+        self.state.messages = messages
         if self.checkpoints is not None and self.checkpoint_ids:
             self._snapshot_checkpoint("session end")
         self._run_hooks("Stop", {"status": status, "summary": summary})

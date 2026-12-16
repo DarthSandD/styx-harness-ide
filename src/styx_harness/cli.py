@@ -2743,7 +2743,8 @@ SLASH_HELP = """Slash commands:
   /permissions   show permission mode and rules
   /config        explain settings scopes and provenance
   /checkpoints   list checkpoints
-  /rewind <id>   restore files to a checkpoint
+  /rewind [n] [both|code|conversation|summary]
+                 picker, or restore code and/or conversation
   /context       context budget by category (estimates)
   /skills        list skills; /skills <name> shows one body;
                  /skills inbox lists skill proposals
@@ -2783,7 +2784,7 @@ SLASH_COMMANDS = [
     ("/plan", "toggle plan mode"), ("/permissions", "mode and rules"),
     ("/style", "show or switch output style"),
     ("/config", "settings scopes"), ("/checkpoints", "list checkpoints"),
-    ("/rewind", "restore files to a checkpoint"),
+    ("/rewind", "restore code and/or conversation"),
     ("/context", "context budget by category"),
     ("/skills", "skill library and curator state"),
     ("/memory", "bounded memory and proposals"),
@@ -2972,22 +2973,73 @@ def cmd_repl(args) -> int:
                 if runtime.checkpoints is None:
                     print("checkpoints disabled")
                 else:
-                    items = runtime.checkpoints.list()
-                    if not items:
-                        print("no checkpoints")
-                    for item in items:
-                        print("%s  %s  %s"
-                              % (item.id[:12], item.created_at, item.label))
+                    from styx_harness.rewind import render_picker
+
+                    print(render_picker(
+                        runtime.checkpoints.list(),
+                        runtime.session.get(
+                            "checkpoint_messages") or {}))
             elif command == "/rewind":
-                if runtime.checkpoints is None or not rest:
-                    print("usage: /rewind <checkpoint id>")
+                if runtime.checkpoints is None:
+                    print("checkpoints disabled")
                 else:
-                    matches = [item.id for item in runtime.checkpoints.list()
-                               if item.id.startswith(rest)]
-                    target = matches[0] if len(matches) == 1 else rest
+                    from styx_harness.rewind import (
+                        RewindError, parse_rewind_args,
+                        prune_stale_points, render_picker,
+                        resolve_target, rewind_conversation)
+
+                    items = runtime.checkpoints.list()
+                    mapping = runtime.session.get(
+                        "checkpoint_messages") or {}
                     try:
-                        result = runtime.checkpoints.restore(target)
-                        print("Restored %s" % result["restored"][:12])
+                        selector, mode = parse_rewind_args(rest)
+                        if not selector:
+                            print(render_picker(items, mapping))
+                        else:
+                            target = resolve_target(items, selector)
+                            # Plan conversation first: if it cannot
+                            # rewind, files stay untouched too. (A
+                            # failure inside file restore itself can
+                            # still leave files partially restored;
+                            # that is reported, not hidden.)
+                            new_messages = None
+                            dropped = 0
+                            if mode in ("both", "conversation",
+                                        "summary"):
+                                new_messages, dropped = \
+                                    rewind_conversation(
+                                        messages, mapping,
+                                        target.id,
+                                        "summary" if mode == "summary"
+                                        else "conversation")
+                            if mode in ("both", "code", "summary"):
+                                result = runtime.checkpoints.restore(
+                                    target.id)
+                                print("Restored files to %s"
+                                      % result["restored"][:12])
+                                if result.get("deleted"):
+                                    print("  removed %d file(s) "
+                                          "added since"
+                                          % len(result["deleted"]))
+                            if new_messages is not None:
+                                messages = new_messages
+                                runtime.session[
+                                    "checkpoint_messages"] = \
+                                    prune_stale_points(
+                                        mapping, len(messages))
+                                runtime._append_event("rewind", {
+                                    "checkpoint_id": target.id,
+                                    "mode": mode,
+                                    "dropped_messages": dropped})
+                                runtime._sync_session(messages)
+                                print("Conversation rewound to %s "
+                                      "(%d message(s) %s; full "
+                                      "transcript stays in the "
+                                      "session event log)"
+                                      % (target.id[:12], dropped,
+                                         "summarized"
+                                         if mode == "summary"
+                                         else "dropped"))
                     except Exception as exc:
                         print("rewind failed: %s" % exc)
             elif command == "/agents":
@@ -3561,7 +3613,7 @@ def build_parser() -> argparse.ArgumentParser:
     config_p.add_argument("action", choices=["explain"])
     config_p.set_defaults(func=cmd_config)
 
-    ckpt_p = sub.add_parser("checkpoints", help="List or restore checkpoints")
+    ckpt_p = sub.add_parser("checkpoints", help="List or restore checkpoints (REPL /rewind also rewinds conversation)")
     _add_global_args(ckpt_p, suppress=True)
     ckpt_p.add_argument("action", choices=["list", "restore"])
     ckpt_p.add_argument("checkpoint_id", nargs="?", default="")

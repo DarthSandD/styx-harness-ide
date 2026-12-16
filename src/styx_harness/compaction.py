@@ -81,7 +81,7 @@ def prune_tool_results(messages: list[dict],
     return out, pruned
 
 
-def _extract_summary(messages: list[dict]) -> str:
+def extract_summary(messages: list[dict]) -> str:
     """Deterministic extractive summary of compacted turns."""
     user_lines, assistant_lines, tool_lines = [], [], []
     for message in messages:
@@ -129,7 +129,7 @@ def summarize_old_turns(messages: list[dict],
         recent.insert(0, old.pop())
     if not old:
         return list(messages), 0
-    summary = {"role": "user", "content": _extract_summary(old)}
+    summary = {"role": "user", "content": extract_summary(old)}
     return system + [summary] + recent, len(old)
 
 

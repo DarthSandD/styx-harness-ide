@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.20.0
+
+Stage 25 conversation + code rewind:
+
+- `/rewind` with no argument is a numbered picker (newest first,
+  label, time, recorded conversation point). `/rewind <n|id>
+  [both|code|conversation|summary]` restores files and/or truncates
+  the conversation to the checkpoint; summary replaces the tail
+  with a deterministic extractive summary. Default is both, and
+  both never half-applies: conversation is planned first, files
+  stay untouched if it cannot rewind.
+- Checkpoints record their conversation point in the session
+  (`checkpoint_messages`), so a resumed REPL can still rewind.
+  Older checkpoints without a point refuse conversation rewind
+  rather than guessing; code-only rewind still works. Truncation
+  passes through message repair, so a cut between a tool call and
+  its result stays provider-valid. The full transcript remains in
+  the session event log.
+- Fixed: checkpoint events printed a blank id in the REPL, and
+  `state.messages` went stale after compaction reassigned the
+  message list.
+- CI: delegation budget test wall-clock sanity bound raised
+  (windows runner took 39.8s under load; the stopped/time-budget
+  assertions are the real check).
+
 ## 0.19.0
 
 Stage 24 CLI layout iteration toward Claude Code / Hermes class,

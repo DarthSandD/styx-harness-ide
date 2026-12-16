@@ -523,6 +523,22 @@ def _result_summary(entry):
         return str(entry.get("error") or "failed")[:110]
     content = str(entry.get("content") or "").strip()
     if content:
+        # Tool results arrive as a JSON envelope; never dump raw
+        # hashes/JSON into the transcript (looks delta, Stage 25).
+        try:
+            import json as _json
+
+            parsed = _json.loads(content)
+        except Exception:
+            parsed = None
+        if isinstance(parsed, dict) and "ok" in parsed:
+            data = parsed.get("data") or {}
+            if isinstance(data, dict):
+                for key in ("summary", "path", "file", "status"):
+                    if data.get(key):
+                        return str(data[key])[:110]
+            return "done" if parsed.get("ok") else str(
+                parsed.get("error") or "failed")[:110]
         first = content.splitlines()[0].strip()
         return first[:110]
     return ""
@@ -554,7 +570,8 @@ def make_event_printer(theme, stream=None, spinner=None):
             out.flush()
         elif kind == "checkpoint_created":
             out.write(render_status(
-                theme, "checkpoint %s" % str(entry.get("id", ""))[:12]) + "\n")
+                theme, "checkpoint %s" % str(
+                    entry.get("checkpoint_id") or entry.get("id", ""))[:12]) + "\n")
             out.flush()
     return on_event
 

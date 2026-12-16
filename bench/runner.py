@@ -375,7 +375,8 @@ def run_task(task, harness, timeout_scale=1.0):
                      "auto_mode": "classifier" in text,
                      "doctor": "doctor" in text,
                      "acp": "acp" in text,
-                     "lsp": "lsp" in text}
+                     "lsp": "lsp" in text,
+                     "rewind": "rewind" in text}
             return cell("pass", None, None, json.dumps(feats), meta={"features_in_help": feats})
         if tid == "trivial_token_overhead":
             if harness.name == "hermes":

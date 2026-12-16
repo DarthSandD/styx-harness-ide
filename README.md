@@ -104,7 +104,7 @@ First run is local-only: the desktop defaults to the offline mock.
   actions still ask the human, and reviewer errors escalate to
   the human prompt instead of approving.
 - Plan mode as a permission state with a plan file, shadow-git
-  checkpoints with files-only rewind, and a context inspector that
+  checkpoints with code + conversation rewind (`/rewind` picker, summary mode), and a context inspector that
   shows estimated tokens by category.
 - Subagents with fresh context, Markdown profiles, permission
   intersection (a child never exceeds its parent), depth and

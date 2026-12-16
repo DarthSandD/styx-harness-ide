@@ -51,7 +51,7 @@ table is checked against that help.
 | `styx doctor [--json]` | Read-only setup diagnostics: Python, workspace, settings, trust, provider route and key presence, event-log integrity and hash chain, sandbox backend, browser, git, gateway, voice, memory caps, and MCP config. Exit 1 only when a check fails. |
 | `styx acp` | Agent Client Protocol server for editors: newline-delimited JSON-RPC 2.0 over stdio, stdout protocol-only. See the ACP section below. |
 | `styx trust` | Trust this workspace for project hooks, allow rules, skills, MCP, and plugins. |
-| `styx checkpoints list\|restore <id>` | Shadow-git checkpoints, files-only restore. |
+| `styx checkpoints list\|restore <id>` | Shadow-git checkpoints, files restore (CLI); REPL `/rewind` also rewinds conversation. |
 | `styx agents list\|show <name>` | Subagent profiles. |
 | `styx background start\|list\|status\|output\|cancel` | Detached background sessions with durable state. |
 | `styx worktree list\|merge\|discard` | Isolated child checkouts and explicit merge-back. |
@@ -85,7 +85,7 @@ list matches. `/help` and `/commands` list everything.
   The conversation and approvals carry over.
 - `/plan`: toggle plan mode (read-only, plan file output).
 - `/context`: context budget by category.
-- `/checkpoints`, `/rewind <id>`: list checkpoints, restore files.
+- `/checkpoints`, `/rewind [n] [both|code|conversation|summary]`: numbered rewind picker; restore code and/or conversation to a checkpoint (default both), or summarize everything after it. Conversation points are recorded per checkpoint in the session; older checkpoints without a point refuse conversation rewind instead of guessing, code-only still works. The full transcript stays in the session event log.
 - `/permissions`, `/config`: mode, rules, and settings provenance.
 - `/skills [name|inbox]`, `/memory`, `/inbox [show|approve|reject
   <id>]`, `/learn <src>`, `/journey`, `/search <q>`, `/reflect`:

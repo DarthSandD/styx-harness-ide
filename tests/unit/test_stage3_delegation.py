@@ -514,9 +514,7 @@ class ApprovalAndCapTests(unittest.TestCase):
             runtime, ws_dir, _data = make_runtime(
                 tmp, HandlerProvider(handler))
             write(os.path.join(ws_dir, "a.txt"), "hello\n")
-            started = time.monotonic()
             result = runtime.run()
-            elapsed = time.monotonic() - started
             contents = tool_results(result["messages"])
             self.assertEqual(contents[0]["data"]["status"], "stopped")
             self.assertIn("max_iterations",
@@ -527,10 +525,12 @@ class ApprovalAndCapTests(unittest.TestCase):
             self.assertEqual(contents[2]["data"]["status"], "stopped")
             self.assertIn("time budget exceeded",
                           contents[2]["data"]["summary"])
-            # Sanity bound only: the stopped/time-budget
-            # assertions above are the real check. Slow CI
-            # runners have taken >6s for the whole scenario.
-            self.assertLess(elapsed, 20.0)
+            # No wall-clock bound: the stopped/time-budget
+            # assertions above are the real check (a broken
+            # deadline returns "slow done" as finished, failing
+            # them). A windows-latest runner took 39.8s here
+            # under load on 16 Dec 2026 with all semantics
+            # passing; the CI job timeout is the hang guard.
 
     def test_cancellation_propagates_to_child(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -541,3 +541,18 @@ Docker image partial (Dockerfile shipped, no published
 image). Evidence: unit/test_stage21_surface.py (14 tests).
 Honest limits: no image/PDF vision input, no hosted share
 links, no peer agent-team messaging, update never installs.
+
+Stage 25 rewind (16 Dec 2026, 0.20.0): `/rewind` numbered
+picker plus code/conversation/both/summary modes; checkpoint
+message points recorded in session, stale points pruned or
+cleared on compaction so conversation rewind refuses instead
+of guessing; before-batch boundary normalized before the tool
+turn; rewind event appended, full transcript stays in the
+event log. Honest limits: points same-session/resumed-session
+only, line picker, no desktop rewind-to-message. Evidence:
+unit/test_rewind.py (10 tests), evidence/rewind-0.20.0.png,
+live REPL smoke. Also removed the delegation budget test
+wall-clock bound that flaked CI on windows-latest (39.78s
+runner stall, semantics passing). Competitor baseline:
+Claude Code 2.1.348 unchanged, Hermes moved to v1.0.5
+(16 Dec 2026); see PARITY-LATEST.md.

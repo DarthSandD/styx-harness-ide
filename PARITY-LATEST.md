@@ -620,3 +620,64 @@ full-screen curses; no mouse/ghost autocomplete/steering
 queue. Interactive-terminal row stays partial, closer.
 Evidence: evidence/tui-repl-0.14.0.png (rendered from real
 REPL output shape), evidence/cli-0.13.0.png.
+
+## Addendum 2026-12-16: Stages 20-24 recap, Stage 25 rewind
+
+Stages 20-24 landed between addenda (see CHANGELOG): 0.15.0
+full-screen curses TUI, marketplace catalog, OS computer use,
+OTEL export, live voice; 0.16.0 accept-edits/dont-ask modes,
+notebook reading, output styles, session fork, MCP server mode,
+setup/update check, Dockerfile; 0.17.0-0.19.0 CLI redesign and
+layout iteration (two-column welcome, bordered composer,
+markdown/diff/tool polish) plus `styx connect router`. Rows for
+TUI, marketplace, OS computer use, OTEL, voice, permission
+modes, notebook, output styles, fork, and MCP server move from
+missing/partial toward partial/done; scorecard counts above are
+stale until the next full re-tag audit and are not restated here.
+
+Stage 25 (0.20.0): conversation + code rewind. `/rewind` is a
+numbered picker; `/rewind <n|id> [both|code|conversation|summary]`
+restores files and/or truncates conversation to the checkpoint's
+recorded message point, summary replacing the tail with a
+deterministic extractive summary. Points are recorded per
+checkpoint in the session and pruned when stale (after rewind or
+compaction, conversation mode refuses rather than truncating at
+a stale index); checkpoints without a point (older/other session)
+refuse conversation mode, code-only still works. Before-batch
+points normalize to before the assistant tool turn. Checkpoint
+row moves partial toward done; remaining: points are same-session
+(or resumed-session) only, picker is line-based in both REPL and
+fullscreen scrollback, no desktop rewind-to-message yet.
+Evidence: evidence/rewind-0.20.0.png (rendered from real REPL
+output, personally inspected), tests/unit/test_rewind.py
+(10 tests), live REPL smoke: write, picker, `/rewind 3 both`
+removed the file and dropped 3 messages.
+
+Looks deltas recorded this run (not yet closed, ranked):
+fullscreen TUI grammar differs from the line REPL screenshot
+evidence (unboxed editor, permanent header hints, uncolored
+banner in scrollback); composer has no placeholder or
+mode affordance; duplicated `? for shortcuts`; busy status
+lacks elapsed/tokens/interrupt hint; slash palette detached
+from composer; amber used for every emphasis level. Fixed this
+run: blank checkpoint id, raw JSON tool-result dump.
+
+Version watch: Claude Code still 2.1.348 latest stable (GitHub
+releases API, 16 Dec 2026). Hermes moved to v1.0.5 (16 Dec 2026,
+358 PRs since v1.0.4; desktop reply-visibility, plugin skill-edit
+exclusion, named SSH machines/`hermes machines`, Codex quota
+reset times, new media models, catalog entries; no row status
+change claimed without a re-tag audit). Baseline above updates
+to Hermes v1.0.5 on next audit. npm `styx-harness` latest is
+still 0.14.0; 0.19.0/0.20.0 are not published (Darren's staged
+approval/security-key gate, not this run).
+
+Benchmark this run (bench/RESULTS.md Stage 25 rerun): local
+cells only. 9Router was down on arrival, restarted from
+~/workspace/9router-local/start-local.sh; Codex OAuth model
+cx/gpt-6-luna 503 (dead), fallback cbai/deepseek-v4.1-flash
+timed out at 75s, so model cells unrunnable, no model movement
+claimed. CI on 0.19.0 was red only on windows-latest python
+3.12: delegation budget test wall bound 39.78s vs 20s with all
+semantic assertions passing (runner stall, not budget failure);
+bound removed in 0.20.0.
