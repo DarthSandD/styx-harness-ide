@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.15.1
+
+- Patch release so plain `npm install -g styx-harness` resolves the latest build.
+
 ## 0.15.0
 
 - Full-screen curses TUI (`styx tui`, `repl --fullscreen`) with scrollback, multiline editor, slash palette, mouse, bracketed paste, approval modals; line REPL fallback.
