@@ -407,7 +407,7 @@ class DriverTests(unittest.TestCase):
     def test_mouse_wheel_resize_and_stdout_capture(self):
         session, _window = make_session(
             [fake_curses().KEY_MOUSE, fake_curses().KEY_RESIZE, "\x04"],
-            mouse_state=getattr(curses, "BUTTON4_PRESSED", 0))
+            mouse_state=fake_curses().BUTTON4_PRESSED)
         for index in range(40):
             session.app.append_line("row %d" % index)
         original = sys.stdout
@@ -422,7 +422,7 @@ class DriverTests(unittest.TestCase):
                       session.app.frame_text(80, 24))
         session2, _w = make_session(
             [fake_curses().KEY_MOUSE, "\x04"],
-            mouse_state=getattr(curses, "BUTTON4_PRESSED", 0))
+            mouse_state=fake_curses().BUTTON4_PRESSED)
         for index in range(40):
             session2.app.append_line("row %d" % index)
         with self.assertRaises(EOFError):
