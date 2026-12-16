@@ -314,8 +314,8 @@ class ReplSurfaceTests(unittest.TestCase):
         self.assertTrue(verdict)
         text = out.getvalue()
         self.assertIn("Approval required (medium risk)", text)
-        self.assertIn("-old", text)
-        self.assertIn("+new", text)
+        self.assertIn("- old", text)
+        self.assertIn("+ new", text)
         self.assertIn("exact command or key only", text)
 
 
