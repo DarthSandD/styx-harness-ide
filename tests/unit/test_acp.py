@@ -468,6 +468,10 @@ class TestAcpCli(unittest.TestCase):
             env = {k: v for k, v in os.environ.items()
                    if not k.startswith("STYX_")}
             env["PYTHONPATH"] = os.path.join(repo, "src")
+            # The home dir must exist: git (checkpoint snapshots)
+            # hangs on Windows when HOME/USERPROFILE points at a
+            # nonexistent directory, unlike a real user home.
+            os.makedirs(os.path.join(tmp, "home"))
             env["HOME"] = os.path.join(tmp, "home")
             env["USERPROFILE"] = os.path.join(tmp, "home")
             # If a prompt hangs, thread stacks land on stderr and
