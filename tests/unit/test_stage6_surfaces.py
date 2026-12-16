@@ -37,7 +37,7 @@ class NpmWrapperTests(unittest.TestCase):
     def test_version_and_help_through_wrapper(self):
         result = run_node(["bin/styx.js", "--version"])
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("styx 0.16.0", result.stdout)
+        self.assertIn("styx 0.17.0", result.stdout)
         result = run_node(["bin/styx.js", "--help"])
         self.assertEqual(result.returncode, 0)
         self.assertIn("repl", result.stdout)
@@ -289,12 +289,12 @@ class ReplSurfaceTests(unittest.TestCase):
             "/status\n/commands\n/mem\n/model\n/model demo-2\n"
             "/status\n/exit\n")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("mock ·", result.stdout)
-        self.assertIn("cost unknown", result.stdout)
+        self.assertIn("Welcome to Styx", result.stdout)
+        self.assertIn("context", result.stdout)
         self.assertIn("/inbox", result.stdout)
         self.assertIn("Slash commands matching /mem", result.stdout)
         self.assertIn("Model switched to demo-2", result.stdout)
-        self.assertIn("mock/demo-2", result.stdout)
+        self.assertIn("demo-2 · ask", result.stdout)
 
     def test_approval_card_shows_exact_diff(self):
         from styx_harness.cli import cli_approval_callback
