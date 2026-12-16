@@ -2780,7 +2780,8 @@ def cmd_repl(args) -> int:
         return 2
     from styx_harness.tui import (
         StreamPrinter, Theme, make_event_printer, read_multiline,
-        render_banner, render_prompt, render_status, save_history,
+        Spinner, render_banner, render_hint, render_prompt,
+        render_status, save_history,
         setup_readline)
 
     history_path = os.path.join(
@@ -2831,10 +2832,13 @@ def cmd_repl(args) -> int:
         print(render_status(theme, runtime.terminal.sandbox.describe()))
     print(render_status(theme, format_status_line(config, runtime)))
     if session is None:
+        print(render_hint(theme))
         setup_readline([name for name, _ in SLASH_COMMANDS], history_path)
-        streamer = StreamPrinter(theme)
-        runtime.event_callback = make_event_printer(theme)
+        spinner = Spinner(theme)
+        streamer = StreamPrinter(theme, spinner=spinner)
+        runtime.event_callback = make_event_printer(theme, spinner=spinner)
     else:
+        spinner = None
         streamer = StreamPrinter(theme, session.writer("assistant"))
         runtime.event_callback = make_event_printer(
             theme, session.writer("tool"))
@@ -3275,15 +3279,21 @@ def cmd_repl(args) -> int:
                 else:
                     print("unknown command %s; /help lists commands" % command)
             continue
+        if spinner is not None:
+            spinner.start()
         try:
             result = runtime.run(
                 ask_callback=session.ask if session is not None
                 else _ask_user_cli,
                 task=line, messages=messages)
         except KeyboardInterrupt:
+            if spinner is not None:
+                spinner.stop()
             streamer.finish()
             print(render_status(theme, "interrupted"))
             continue
+        if spinner is not None:
+            spinner.stop()
         streamer.finish()
         messages = result.get("messages")
         if not streamer.any:

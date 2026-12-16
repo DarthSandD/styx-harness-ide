@@ -8,7 +8,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "src"))
 from styx_harness.tui import (
     StreamPrinter, Theme, make_event_printer, read_multiline,
     render_approval, render_assistant, render_banner, render_diff,
-    render_prompt, render_slash, render_tool_card, tui_enabled)
+    render_markdown, render_prompt, render_slash, render_tool_card,
+    tui_enabled)
 
 
 class TuiTests(unittest.TestCase):
@@ -23,7 +24,7 @@ class TuiTests(unittest.TestCase):
         self.assertIn("v0.14.0", text)
         self.assertIn("mock", text)
         self.assertIn("/ws", text)
-        self.assertIn("/help for commands", text)
+        self.assertIn("/help commands", text)
         self.assertTrue(text.startswith("╭"))
         self.assertNotIn("\033[", text)
         self.assertIn("\033[", render_banner(
@@ -37,14 +38,19 @@ class TuiTests(unittest.TestCase):
 
     def test_tool_card_and_diff_and_approval(self):
         card = render_tool_card(self.plain, "edit", {"path": "a.py"})
-        self.assertEqual(card, "\u25cf edit(a.py)")
+        self.assertEqual(card, "\u25cf Edit(a.py)")
         self.assertIn("✓", render_tool_card(
             self.plain, "edit", ok=True))
         self.assertIn("✗ boom", render_tool_card(
             self.plain, "bash", ok=False, summary="boom"))
-        diff = render_diff(self.color, "-old\n+new\n@@ -1 +1 @@")
-        self.assertIn("-old", diff)
-        self.assertIn("+new", diff)
+        diff = render_diff(
+            self.color,
+            "--- a/a.py\n+++ b/a.py\n@@ -12,2 +12,2 @@\n-old\n+new")
+        self.assertIn("12 - old", diff)
+        self.assertIn("12 + new", diff)
+        self.assertIn("+1 -1", diff)
+        self.assertIn("a.py", diff)
+        self.assertNotIn("a/a.py", diff)
         self.assertIn("48;2;", diff)
         approval = render_approval(
             self.plain, "edit a.py", "/ws", "medium", ["file edit"],
@@ -66,8 +72,44 @@ class TuiTests(unittest.TestCase):
         on_event({"type": "tool_call", "name": "grep",
                   "args": {"pattern": "TODO"}})
         on_event({"type": "tool_result", "name": "grep", "ok": True})
-        self.assertIn("\u25cf grep(TODO)", events.getvalue())
-        self.assertIn("\u2514 \u2713", events.getvalue())
+        self.assertIn('\u25cf Grep("TODO")', events.getvalue())
+        self.assertIn("\u2514  \u2713", events.getvalue())
+
+    def test_markdown_rendering(self):
+        text = render_markdown(
+            self.plain,
+            "# Fix\nParser **rejects** `empty` input.\n"
+            "- one\n1. first\n> note\n"
+            "```python\nraise ValueError()\n```\n"
+            "see [docs](https://example.com)")
+        self.assertIn("Fix", text)
+        self.assertIn("Parser rejects empty input.", text)
+        self.assertNotIn("**", text)
+        self.assertNotIn("`", text)
+        self.assertIn("\u2022 one", text)
+        self.assertIn("1. first", text)
+        self.assertIn("python", text)
+        self.assertIn("raise ValueError()", text)
+        self.assertIn("docs (https://example.com)", text)
+        colored = render_markdown(self.color, "**bold** and `code`")
+        self.assertIn("\033[", colored)
+        self.assertNotIn("**", colored)
+
+    def test_stream_markdown_and_tool_elapsed(self):
+        stream = io.StringIO()
+        printer = StreamPrinter(self.plain, stream)
+        printer.delta("**Hel")
+        printer.delta("lo** world\n- item")
+        printer.finish()
+        self.assertEqual(stream.getvalue(),
+                         "\n\u25cf Hello world\n  \u2022 item\n")
+        card = render_tool_card(self.plain, "bash", ok=True,
+                                summary="done", elapsed=2.34)
+        self.assertIn("\u2713 done", card)
+        self.assertIn("2.3s", card)
+        selected = render_slash(
+            self.plain, [("/help", "h"), ("/model", "m")], selected=1)
+        self.assertIn("\u25b8 /model", selected)
 
     def test_multiline_and_env_gates(self):
         answers = iter(["first \\", "second"])

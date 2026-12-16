@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.18.0
+
+Stage 23 CLI refinement beyond the 0.17 redesign:
+
+- Assistant markdown renders in the terminal: headings, bold,
+  italic, inline code, links, bullets, numbered lists, quotes,
+  and fenced code blocks with a language label. Streaming deltas
+  render per complete line, so raw `**` markers never flash.
+- Diffs get a line-number gutter, single file header, hunk
+  context, width truncation, and a `+x -y` count footer.
+- Tool cards use pretty names (Read/Edit/Bash/Grep), quoted
+  search subjects, corner-branch results with summary and
+  elapsed time. Tool results now actually reach the event
+  printer (they were recorded but never emitted).
+- Working spinner with elapsed seconds in the line REPL,
+  clearing on first delta or tool call; approval cards show
+  `[1] yes [2] no [3] cancel`; slash palette has a selection
+  marker; banner drops its dead rows; full-screen status bar
+  is dim text instead of a reversed bar.
+
 ## 0.17.0
 
 CLI redesign, Claude Code class terminal UX:

@@ -24,6 +24,7 @@ import re
 import shutil
 import sys
 import threading
+import time
 import unicodedata
 from dataclasses import dataclass, field
 
@@ -39,6 +40,9 @@ CYAN = AMBER
 USER_BG = "\033[48;2;38;38;36m"
 ADD_BG = "\033[48;2;24;42;28m"
 DEL_BG = "\033[48;2;46;28;24m"
+CODE_BG = "\033[48;2;34;32;28m"
+ITALIC = "\033[3m"
+UNDERLINE = "\033[4m"
 RESET = "\033[0m"
 
 
@@ -72,20 +76,24 @@ class Theme:
 
 def render_banner(theme, version, workspace, provider, model, mode,
                   profile="default"):
+    """Compact welcome box: no dead rows, facts on three lines."""
     w = min(theme.width(), 76)
     sep = " - " if theme.ascii else " \u00b7 "
-    title = "Welcome to Styx"
-    rows = [("title", title, "v%s" % version), ("", "", ""),
-            ("dim", "  /help for commands, /status for session", ""),
-            ("", "", ""),
-            ("dim", "  %s%s%s%s%s" % (provider, sep, model or "not set", sep, mode), ""),
-            ("faint", "  %s" % workspace, "")]
+    spark = "*" if theme.ascii else "\u2733"
+    title = "%s Welcome to Styx" % spark
+    hints = "/help commands  /status session  /exit quit"
+    rows = [("title", title, "v%s" % version),
+            ("dim", "  %s%s%s%s%s" % (provider, sep, model or "not set",
+                                      sep, mode), ""),
+            ("faint", "  %s" % workspace, hints)]
     if profile and profile != "default":
         rows.append(("faint", "  profile %s" % profile, ""))
     tl, tr, bl, br, hz, vt = ("+", "+", "+", "+", "-", "|") if theme.ascii else ("\u256d", "\u256e", "\u2570", "\u256f", "\u2500", "\u2502")
     inner = w - 4
     out = [theme.paint(tl + hz * (w - 2) + tr, FAINT)]
     for style, line, right in rows:
+        if right and len(line) + len(right) + 2 > inner:
+            line = line[:max(0, inner - len(right) - 2)]
         text = line[:inner]
         if right:
             text = text + right.rjust(max(0, inner - len(text)))
@@ -116,47 +124,200 @@ def render_user(theme, text):
     return USER_BG + TEXT + (" " + mark + text).ljust(theme.width()) + RESET
 
 
+_INLINE_RE = re.compile(
+    r"`([^`]+)`|\*\*([^*]+)\*\*|(?<!\w)\*([^\s*][^*]*?)\*(?!\w)"
+    r"|\[([^\]]+)\]\(([^)\s]+)\)")
+
+
+def render_inline(theme, text):
+    """Inline markdown: code, bold, italic, links. Plain strips marks."""
+    out, pos = [], 0
+    for match in _INLINE_RE.finditer(str(text)):
+        out.append(str(text)[pos:match.start()])
+        code, bold, italic, label, url = match.groups()
+        if code is not None:
+            out.append(theme.paint(code, AMBER, CODE_BG)
+                       if theme.enabled else code)
+        elif bold is not None:
+            out.append(theme.paint(bold, TEXT, BOLD)
+                       if theme.enabled else bold)
+        elif italic is not None:
+            out.append(theme.paint(italic, ITALIC)
+                       if theme.enabled else italic)
+        else:
+            shown = theme.paint(label, UNDERLINE) if theme.enabled else label
+            if url and url != label:
+                shown += theme.paint(" (%s)" % url, FAINT)
+            out.append(shown)
+        pos = match.end()
+    out.append(str(text)[pos:])
+    return "".join(out)
+
+
+class MarkdownRenderer:
+    """Line-at-a-time markdown-lite; safe for streaming deltas."""
+
+    def __init__(self, theme):
+        self.theme = theme
+        self.in_code = False
+        self.code_lang = ""
+
+    def feed(self, line):
+        theme, raw = self.theme, str(line).rstrip("\n")
+        stripped = raw.strip()
+        if stripped.startswith("```"):
+            if self.in_code:
+                self.in_code = False
+                return theme.paint("  " + ("-" if theme.ascii else "\u2500") * 24, FAINT)
+            self.in_code = True
+            self.code_lang = stripped[3:].strip()
+            label = self.code_lang or "code"
+            return theme.paint("  " + ("-" if theme.ascii else "\u2500") * 3
+                               + " " + label, FAINT)
+        if self.in_code:
+            body = "    " + raw
+            return theme.paint(body, TEXT, CODE_BG) if theme.enabled else body
+        if not stripped:
+            return ""
+        heading = re.match(r"^(#{1,6})\s+(.*)$", stripped)
+        if heading:
+            text = render_inline(theme, heading.group(2))
+            return theme.paint(text, AMBER if len(heading.group(1)) == 1
+                               else TEXT, BOLD) if theme.enabled else text
+        if re.match(r"^(-{3,}|\*{3,}|_{3,})$", stripped):
+            return theme.paint((" -" if theme.ascii else " \u2500") * 24, FAINT)
+        bullet = re.match(r"^(\s*)[-*+]\s+(.*)$", raw)
+        if bullet:
+            mark = "-" if theme.ascii else "\u2022"
+            return "%s%s %s" % (bullet.group(1), theme.paint(mark, AMBER),
+                                render_inline(theme, bullet.group(2)))
+        numbered = re.match(r"^(\s*)(\d+)[.)]\s+(.*)$", raw)
+        if numbered:
+            return "%s%s %s" % (numbered.group(1),
+                                theme.paint(numbered.group(2) + ".", AMBER),
+                                render_inline(theme, numbered.group(3)))
+        if stripped.startswith(">"):
+            bar = "|" if theme.ascii else "\u2502"
+            return theme.paint(bar + " ", FAINT) + theme.paint(
+                render_inline(theme, stripped[1:].strip()), MUTED)
+        return render_inline(theme, raw)
+
+
+def render_markdown(theme, text):
+    renderer = MarkdownRenderer(theme)
+    return "\n".join(renderer.feed(line)
+                     for line in str(text).splitlines())
+
+
 def render_assistant(theme, text):
-    lines = str(text).splitlines() or [""]
+    lines = render_markdown(theme, text).splitlines() or [""]
     head = theme.paint(("* " if theme.ascii else "\u25cf "), TEXT) + lines[0]
-    rest = ["  " + line for line in lines[1:]]
+    rest = [("  " + line) if line else "" for line in lines[1:]]
     return "\n".join([head] + rest)
+
+
+_TOOL_NAMES = {
+    "read": "Read", "edit": "Edit", "write": "Write", "bash": "Bash",
+    "grep": "Grep", "glob": "Glob", "web_fetch": "Fetch",
+    "web_search": "Search", "delegate": "Task", "ask_user": "Ask",
+    "lsp": "LSP", "browser": "Browser", "computer": "Computer",
+}
 
 
 def _tool_subject(name, args):
     args = args or {}
     for key in ("path", "command", "pattern", "url", "query", "operation"):
         if args.get(key):
-            return str(args[key])[:90]
+            value = str(args[key]).replace("\n", " ")
+            if key in ("pattern", "query"):
+                value = '"%s"' % value
+            return value[:90] + ("\u2026" if len(value) > 90 else "")
     return ""
 
 
-def render_tool_card(theme, name, args=None, ok=None, summary=""):
-    subject = _tool_subject(name, args)
-    label = theme.paint(("* " if theme.ascii else "\u25cf "), TEXT) + theme.paint(name, TEXT, BOLD)
-    if subject:
-        label += theme.paint("(%s)" % subject, MUTED)
+def render_tool_card(theme, name, args=None, ok=None, summary="",
+                     elapsed=None):
     if ok is None:
+        subject = _tool_subject(name, args)
+        label = theme.paint(("* " if theme.ascii else "\u25cf "), TEXT) \
+            + theme.paint(_TOOL_NAMES.get(name, name), TEXT, BOLD)
+        if subject:
+            label += theme.paint("(%s)" % subject, MUTED)
         return label
-    mark = theme.paint("ok" if theme.ascii else "✓", GREEN) if ok else theme.paint("x" if theme.ascii else "✗", RED)
-    tail = (" " + summary[:110]) if summary else ""
-    return ("  -> %s%s" if theme.ascii else "  \u2514 %s%s") % (mark, tail)
+    mark = theme.paint("ok" if theme.ascii else "\u2713", GREEN) if ok \
+        else theme.paint("x" if theme.ascii else "\u2717", RED)
+    tail = (" " + str(summary)[:110]) if summary else ""
+    if not ok and tail:
+        tail = theme.paint(tail, RED)
+    if elapsed is not None and elapsed >= 0.05:
+        tail += theme.paint(" \u00b7 %.1fs" % elapsed, FAINT)
+    branch = "  -> " if theme.ascii else "  \u2514  "
+    return "%s%s%s" % (theme.paint(branch, FAINT), mark, tail)
 
 
 def render_diff(theme, diff, limit=60):
-    out = []
-    for line in str(diff).splitlines()[:limit]:
-        if line.startswith("+") and not line.startswith("+++"):
-            out.append(theme.paint(line.ljust(min(theme.width(), 100)), GREEN, ADD_BG) if theme.enabled else line)
-        elif line.startswith("-") and not line.startswith("---"):
-            out.append(theme.paint(line.ljust(min(theme.width(), 100)), RED, DEL_BG) if theme.enabled else line)
-        elif line.startswith("@@"):
-            out.append(theme.paint(line, FAINT))
+    """Unified diff with line-number gutter and +/- counts."""
+    lines = str(diff).splitlines()
+    old_no = new_no = None
+    parsed = []
+    for line in lines:
+        hunk = re.match(r"@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@(.*)", line)
+        if hunk:
+            old_no, new_no = int(hunk.group(1)), int(hunk.group(2))
+            parsed.append(("hunk", None, line))
+        elif line.startswith("---"):
+            continue
+        elif line.startswith("+++"):
+            name = line[4:].strip()
+            parsed.append(("file", None,
+                           name[2:] if name.startswith("b/") else name))
+        elif line.startswith("+"):
+            parsed.append(("add", new_no, line[1:]))
+            if new_no is not None:
+                new_no += 1
+        elif line.startswith("-"):
+            parsed.append(("del", old_no, line[1:]))
+            if old_no is not None:
+                old_no += 1
         else:
-            out.append(line)
-    if len(str(diff).splitlines()) > limit:
+            parsed.append(("ctx", new_no,
+                           line[1:] if line.startswith(" ") else line))
+            if old_no is not None:
+                old_no += 1
+            if new_no is not None:
+                new_no += 1
+    adds = sum(1 for kind, _n, _t in parsed if kind == "add")
+    dels = sum(1 for kind, _n, _t in parsed if kind == "del")
+    gutter = max(2, len(str(max([n or 0 for _k, n, _t in parsed] + [0]))))
+    width = min(theme.width(), 100)
+    out = []
+    for kind, number, text in parsed[:limit]:
+        if kind == "file":
+            out.append(theme.paint("  " + text, MUTED, BOLD))
+            continue
+        if kind == "hunk":
+            out.append(theme.paint("  " + text, FAINT))
+            continue
+        sign = {"add": "+", "del": "-", "ctx": " "}[kind]
+        num = ("%*s" % (gutter, number)) if number is not None \
+            else " " * gutter
+        body = " %s %s %s" % (num, sign, text.expandtabs(4))
+        if len(body) > width:
+            body = body[:width - 1] + "\u2026"
+        if kind == "add":
+            out.append(theme.paint(body.ljust(width), GREEN, ADD_BG)
+                       if theme.enabled else body)
+        elif kind == "del":
+            out.append(theme.paint(body.ljust(width), RED, DEL_BG)
+                       if theme.enabled else body)
+        else:
+            out.append(theme.paint(body, MUTED))
+    if len(parsed) > limit:
         out.append(theme.paint(
-            "… diff truncated for display; approval binds full content", DIM))
+            "\u2026 diff truncated for display; approval binds full content",
+            DIM))
+    if adds or dels:
+        out.append(theme.paint("  +%d -%d" % (adds, dels), FAINT))
     return "\n".join(out)
 
 
@@ -182,6 +343,8 @@ def render_approval(theme, command_or_key, cwd, risk, reasons,
             out.append(vt + " " + line)
     out.append(theme.paint(
         vt + " Approving covers this exact command or key only.", DIM))
+    out.append(vt + " " + theme.paint("[1] yes", GREEN, BOLD)
+               + "   [2] no   [3] cancel")
     out.append(theme.paint("+--" if theme.ascii else "╰─", AMBER))
     return "\n".join(out)
 
@@ -190,54 +353,154 @@ def render_status(theme, text):
     return theme.paint("  " + text, FAINT)
 
 
-def render_slash(theme, rows):
-    return "\n".join(
-        "  %s %s" % (theme.paint("%-14s" % name, AMBER), desc)
-        for name, desc in rows)
+def render_hint(theme, text="? for shortcuts \u00b7 /help commands"):
+    return theme.paint("  " + text, FAINT)
+
+
+def render_slash(theme, rows, selected=None):
+    out = []
+    for index, (name, desc) in enumerate(rows):
+        marker = "\u25b8 " if selected == index else "  "
+        label = "%s%-16s" % (marker, name)
+        if selected == index and theme.enabled:
+            out.append(theme.paint(label, AMBER, BOLD)
+                       + theme.paint(desc, TEXT))
+        else:
+            out.append(theme.paint(label, AMBER)
+                       + theme.paint(desc, MUTED))
+    return "\n".join(out)
+
+
+class Spinner:
+    """Working indicator for the line REPL; TTY only, clears itself."""
+
+    FRAMES = "\u2736\u2738\u2739\u273a\u2739\u2738"
+
+    def __init__(self, theme, stream=None, label="Working"):
+        self.theme = theme
+        self.stream = stream or sys.stdout
+        self.label = label
+        self._stop = threading.Event()
+        self._thread = None
+        self._started = None
+
+    def start(self):
+        if not self.theme.enabled or self._thread is not None:
+            return self
+        self._started = time.monotonic()
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+        return self
+
+    def _run(self):
+        tick = 0
+        while not self._stop.wait(0.12):
+            frame = self.FRAMES[tick % len(self.FRAMES)]
+            tick += 1
+            elapsed = int(time.monotonic() - self._started)
+            text = "\r%s %s\u2026 %ds  (ctrl+c to interrupt)" % (
+                frame, self.label, elapsed)
+            try:
+                self.stream.write(self.theme.paint(text, AMBER))
+                self.stream.flush()
+            except Exception:
+                return
+
+    def stop(self):
+        if self._thread is None:
+            return
+        self._stop.set()
+        self._thread.join(timeout=1)
+        self._thread = None
+        try:
+            self.stream.write("\r" + " " * 48 + "\r")
+            self.stream.flush()
+        except Exception:
+            pass
 
 
 class StreamPrinter:
-    """Streaming assistant deltas with a \u25cf head, Claude Code style."""
+    """Streaming assistant deltas, markdown rendered per complete line."""
 
-    def __init__(self, theme, stream=None):
+    def __init__(self, theme, stream=None, spinner=None):
         self.theme = theme
         self.stream = stream or sys.stdout
+        self.spinner = spinner
         self.started = False
         self.any = False
+        self._buffer = ""
+        self._renderer = MarkdownRenderer(theme)
+        self._first = True
+
+    def _emit_line(self, line):
+        rendered = self._renderer.feed(line)
+        if self._first:
+            self.stream.write(
+                "\n" + self.theme.paint(
+                    "* " if self.theme.ascii else "\u25cf ", TEXT)
+                + rendered + "\n")
+            self._first = False
+        else:
+            self.stream.write(("  " + rendered if rendered else "") + "\n")
+        self.stream.flush()
 
     def delta(self, text):
         if not text:
             return
-        if not self.started:
-            self.stream.write("\n" + self.theme.paint("* " if self.theme.ascii else "\u25cf ", TEXT))
-            self.started = True
+        if self.spinner is not None:
+            self.spinner.stop()
+        self.started = True
         self.any = True
-        self.stream.write(text)
-        self.stream.flush()
+        self._buffer += str(text)
+        while "\n" in self._buffer:
+            line, self._buffer = self._buffer.split("\n", 1)
+            self._emit_line(line)
 
     def finish(self):
-        if self.started:
-            self.stream.write("\n")
-            self.stream.flush()
+        if self._buffer:
+            self._emit_line(self._buffer)
+            self._buffer = ""
         self.started = False
+        self._first = True
+        self._renderer = MarkdownRenderer(self.theme)
 
 
-def make_event_printer(theme, stream=None):
+def _result_summary(entry):
+    if entry.get("summary"):
+        return str(entry["summary"])[:110]
+    if not entry.get("ok", True):
+        return str(entry.get("error") or "failed")[:110]
+    content = str(entry.get("content") or "").strip()
+    if content:
+        first = content.splitlines()[0].strip()
+        return first[:110]
+    return ""
+
+
+def make_event_printer(theme, stream=None, spinner=None):
     """Tool cards from runtime events; deltas handled separately."""
     out = stream or sys.stdout
+    started = {}
 
     def on_event(entry):
         kind = entry.get("type")
         if kind == "tool_call":
+            if spinner is not None:
+                spinner.stop()
+            started[entry.get("tool_call_id") or entry.get("name")] = \
+                time.monotonic()
             out.write("\n" + render_tool_card(
                 theme, entry.get("name", "tool"), entry.get("args")) + "\n")
             out.flush()
         elif kind == "tool_result":
-            ok = bool(entry.get("ok"))
-            summary = "" if ok else str(entry.get("error") or "")[:110]
+            key = entry.get("tool_call_id") or entry.get("name")
+            begin = started.pop(key, None)
+            elapsed = (time.monotonic() - begin) if begin else None
             out.write(render_tool_card(
-                theme, entry.get("name", "tool"), ok=ok,
-                summary=summary) + "\n")
+                theme, entry.get("name", "tool"),
+                ok=bool(entry.get("ok")),
+                summary=_result_summary(entry), elapsed=elapsed) + "\n")
             out.flush()
         elif kind == "checkpoint_created":
             out.write(render_status(
@@ -1282,7 +1545,7 @@ class FullscreenSession:
     """
 
     STYLE_PAIRS = {
-        "header": 1, "prompt": 2, "user": 2, "assistant": 0,
+        "header": 1, "prompt": 2, "user": 7, "assistant": 3,
         "tool": 3, "status": 4, "statusbar": 4, "error": 5, "palette": 4,
         "palette_selected": 6, "separator": 4, "editor": 0,
         "plain": 0, "modal": 0, "modal_title": 2,
@@ -1332,6 +1595,7 @@ class FullscreenSession:
                         (4, curses.COLOR_WHITE, -1),
                         (5, curses.COLOR_RED, -1),
                         (6, curses.COLOR_BLACK, curses.COLOR_YELLOW),
+                        (7, curses.COLOR_WHITE, curses.COLOR_BLACK),
                     ]
                     for number, fg, bg in pairs:
                         curses.init_pair(number, fg, bg)
@@ -1411,8 +1675,6 @@ class FullscreenSession:
             attr |= curses.A_BOLD
         if style in ("status", "statusbar", "separator", "palette"):
             attr |= curses.A_DIM
-        if style == "statusbar":
-            attr |= curses.A_REVERSE
         return attr
 
     def draw(self):

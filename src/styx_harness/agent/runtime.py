@@ -2929,6 +2929,10 @@ class AgentRuntime:
             "tool_call_id": call["id"], "name": name, "content": content,
             "ok": normalized["ok"], "error": normalized["error"],
         })
+        self._emit({"type": "tool_result", "tool_call_id": call["id"],
+                    "name": name, "ok": normalized["ok"],
+                    "error": normalized["error"],
+                    "content": redact_text(str(content))[:500]})
         messages.append({"role": "tool", "tool_call_id": call["id"],
                          "name": name, "content": content})
         if name == "bash" and normalized["data"].get("command") is not None \

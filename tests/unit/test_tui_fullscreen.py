@@ -393,7 +393,7 @@ class DriverTests(unittest.TestCase):
                       session.app.frame_text(80, 24))
         scrollback = "\n".join(
             line.text for line in session.app.scrollback)
-        self.assertIn("-old", scrollback)  # exact diff kept
+        self.assertIn("- old", scrollback)  # exact diff kept
         self.assertIn("exact command or key only", scrollback)
         session.close()
         session, _window = make_session(["3"])
