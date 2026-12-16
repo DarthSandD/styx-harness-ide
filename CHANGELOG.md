@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.14.0
+
+Stage 19 parity push: Claude Code-class terminal UX (ranked
+gap 2, TUI/REPL surface).
+
+- New `src/styx_harness/tui.py`: banner box with model,
+  workspace, mode, profile; amber ❯ prompt; streaming ⏺
+  assistant text; ⏺ tool-call cards with ✓/✗ results;
+  colored diffs; approval card with exact command, cwd, why,
+  diff, 1/2/3 answer; dim status line; themed slash palette.
+- Keyboard: readline history (persisted in styx home), Tab
+  slash completion, trailing-backslash multiline, Ctrl-C
+  interrupts a turn, Ctrl-D exits.
+- Colors only on a real TTY; NO_COLOR or STYX_TUI=0 disables.
+  Pipes and CI keep stable plain text.
+- Honest limits: line-based REPL, not a full-screen curses
+  TUI; no mouse, no inline autocomplete ghost text, no
+  mid-turn steering queue yet.
+- Verified with 5 new TUI tests plus REPL smoke.
+
 ## 0.13.0
 
 Stage 18 parity push: LSP code intelligence (ranked gap 8).

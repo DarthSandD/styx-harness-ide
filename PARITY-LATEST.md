@@ -609,3 +609,14 @@ next audit re-tags rows. Remaining ranked gaps: publish
 (blocked on Darren token+word), full-screen TUI,
 marketplace/catalog, OS computer use, OTEL export, live
 voice.
+
+## Addendum 2026-12-16: Stage 19 terminal UX
+
+Landed 0.14.0: banner, ❯ prompt, streaming ⏺ text, tool
+cards, colored diffs, approval card, slash palette with Tab
+completion, readline history, multiline continuation,
+Ctrl-C interrupt, dim status line. Line-based, not
+full-screen curses; no mouse/ghost autocomplete/steering
+queue. Interactive-terminal row stays partial, closer.
+Evidence: evidence/tui-repl-0.14.0.png (rendered from real
+REPL output shape), evidence/cli-0.13.0.png.

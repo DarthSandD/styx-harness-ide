@@ -255,29 +255,15 @@ def format_status_line(config, runtime, messages=None) -> str:
 
 def cli_approval_callback(command_or_key: str, cwd: str, risk: str,
                           reasons: list[str], detail: dict | None = None):
-    print("\n+-- Approval required (%s risk) ----------------" % risk)
-    if detail and detail.get("subagent"):
-        print("| From: %s" % detail["subagent"])
-    if detail and detail.get("tool"):
-        print("| Tool: %s%s" % (detail["tool"],
-              ("  " + detail["path"]) if detail.get("path") else ""))
-    print("| Exact command or key: %s" % command_or_key)
-    print("| Working directory: %s" % cwd)
-    if reasons:
-        print("| Why: %s" % "; ".join(reasons))
-    if detail and detail.get("diff"):
-        print("| --- exact change ---")
-        for line in detail["diff"].splitlines()[:60]:
-            print("| " + line)
-        if len(detail["diff"].splitlines()) > 60:
-            print("| ... diff truncated for display; the key above "
-                  "binds the full exact content")
-    print("| Approving covers this exact command or key only.")
-    print("+------------------------------------------------")
-    answer = input("Approve? [yes/no/cancel]: ").strip().lower()
-    if answer in ("yes", "y"):
+    from styx_harness.tui import Theme, render_approval
+
+    print()
+    print(render_approval(Theme(), command_or_key, cwd, risk,
+                          reasons, detail))
+    answer = input("Approve? [1 yes / 2 no / 3 cancel]: ").strip().lower()
+    if answer in ("yes", "y", "1"):
         return True
-    if answer in ("cancel", "c"):
+    if answer in ("cancel", "c", "3"):
         return "cancel"
     return False
 
@@ -779,10 +765,16 @@ def cmd_run(args) -> int:
             print("Settings warning: %s" % warning, file=sys.stderr)
     streamed = {"any": False}
 
+    from styx_harness.tui import StreamPrinter, Theme, make_event_printer
+
+    _streamer = StreamPrinter(Theme())
+
     def on_delta(delta: str) -> None:
         streamed["any"] = True
-        sys.stdout.write(delta)
-        sys.stdout.flush()
+        _streamer.delta(delta)
+
+    if output_format != "json" and args.interactive:
+        runtime.event_callback = make_event_printer(Theme())
 
     if output_format != "json" and (args.interactive or config.stream):
         runtime.stream_callback = on_delta
@@ -2412,7 +2404,9 @@ def render_slash_palette(prefix: str = "") -> str:
             if name.startswith(prefix)]
     if not rows:
         return "no slash command matches %s; /commands lists all" % prefix
-    return "\n".join("  %-14s %s" % row for row in rows)
+    from styx_harness.tui import Theme, render_slash
+
+    return render_slash(Theme(), rows)
 
 
 def cmd_repl(args) -> int:
@@ -2427,20 +2421,32 @@ def cmd_repl(args) -> int:
     except ValueError as exc:
         print("Styx: %s" % exc, file=sys.stderr)
         return 2
-    print("Styx REPL. Workspace: %s" % runtime.workspace.root)
-    print("Provider: %s  Model: %s  Permission mode: %s"
-          % (config.provider, config.effective_model() or "not set",
-             config.permission_mode))
+    from styx_harness.tui import (
+        StreamPrinter, Theme, make_event_printer, read_multiline,
+        render_banner, render_prompt, render_status, save_history,
+        setup_readline)
+
+    theme = Theme()
+    print(render_banner(
+        theme, __version__, runtime.workspace.root, config.provider,
+        config.effective_model() or "not set", config.permission_mode,
+        getattr(config, "profile", "default")))
     if runtime.terminal.sandbox is not None:
-        print(runtime.terminal.sandbox.describe())
-    print(format_status_line(config, runtime))
-    print("Type /help for commands, /exit to leave.")
+        print(render_status(theme, runtime.terminal.sandbox.describe()))
+    print(render_status(theme, format_status_line(config, runtime)))
+    history_path = os.path.join(
+        str(getattr(config, "styx_home", "") or ""), "repl_history")
+    setup_readline([name for name, _ in SLASH_COMMANDS], history_path)
+    streamer = StreamPrinter(theme)
+    runtime.stream_callback = streamer.delta
+    runtime.event_callback = make_event_printer(theme)
     messages = None
     while True:
         try:
-            line = input("styx> ").strip()
+            line = read_multiline(render_prompt(theme)).strip()
         except (EOFError, KeyboardInterrupt):
             print()
+            save_history(history_path)
             runtime.close()
             return 0
         if not line:
@@ -2450,6 +2456,7 @@ def cmd_repl(args) -> int:
             command = parts[0].lower()
             rest = parts[1] if len(parts) > 1 else ""
             if command in ("/exit", "/quit"):
+                save_history(history_path)
                 runtime.close()
                 return 0
             if command == "/help":
@@ -2827,16 +2834,28 @@ def cmd_repl(args) -> int:
                 else:
                     print("unknown command %s; /help lists commands" % command)
             continue
-        result = runtime.run(
-            ask_callback=_ask_user_cli,
-            task=line, messages=messages)
+        try:
+            result = runtime.run(
+                ask_callback=_ask_user_cli,
+                task=line, messages=messages)
+        except KeyboardInterrupt:
+            streamer.finish()
+            print(render_status(theme, "interrupted"))
+            continue
+        streamer.finish()
         messages = result.get("messages")
-        print(result["summary"])
+        if not streamer.any:
+            from styx_harness.tui import render_assistant
+
+            print(render_assistant(theme, result["summary"]))
+        streamer.any = False
         if result.get("plan_path"):
-            print("Plan written to %s" % result["plan_path"])
-        print("Session: %s  Status: %s"
-              % (result["session_id"], result["status"]))
-        print(format_status_line(config, runtime, messages))
+            print(render_status(
+                theme, "Plan written to %s" % result["plan_path"]))
+        print(render_status(theme, "Session: %s  Status: %s"
+                            % (result["session_id"], result["status"])))
+        print(render_status(
+            theme, format_status_line(config, runtime, messages)))
 
 
 
