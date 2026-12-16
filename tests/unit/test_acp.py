@@ -470,6 +470,9 @@ class TestAcpCli(unittest.TestCase):
             env["PYTHONPATH"] = os.path.join(repo, "src")
             env["HOME"] = os.path.join(tmp, "home")
             env["USERPROFILE"] = os.path.join(tmp, "home")
+            # If a prompt hangs, thread stacks land on stderr and
+            # the rpc timeout assertion below reports them.
+            env["STYX_ACP_TRACEBACK_AFTER"] = "15"
             proc = subprocess.Popen(
                 [sys.executable, "-m", "styx_harness.cli", "acp",
                  "--provider", "mock", "--mock-script", script,

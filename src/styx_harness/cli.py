@@ -1487,6 +1487,19 @@ def cmd_acp(args) -> int:
         clone.session_id = ""
         return load_config(clone)
 
+    # Debug aid for a stdio server that cannot be inspected
+    # interactively: STYX_ACP_TRACEBACK_AFTER=<seconds> dumps all
+    # thread stacks to stderr after that delay (protocol stdout
+    # stays pure). Off unless set.
+    traceback_after = os.environ.get("STYX_ACP_TRACEBACK_AFTER", "")
+    if traceback_after:
+        try:
+            import faulthandler
+
+            faulthandler.dump_traceback_later(
+                float(traceback_after), repeat=True, file=sys.stderr)
+        except (ValueError, RuntimeError):
+            pass
     server = AcpServer(stdin=sys.stdin, stdout=sys.stdout,
                        stderr=sys.stderr,
                        config_factory=config_factory,
