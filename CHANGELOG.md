@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.13.0
+
+Stage 18 parity push: LSP code intelligence (ranked gap 8).
+
+- New `lsp` agent tool and `styx lsp` CLI
+  (`src/styx_harness/lsp.py`, `tools/lsp_tool.py`): read-only
+  diagnostics, document symbols, definition, references, hover
+  via an operator-installed language server over stdio
+  (pyright/pylsp, typescript-language-server, gopls,
+  rust-analyzer, clangd; `STYX_LSP_<LANG>` override). Styx ships
+  and downloads no server; `lsp status` reports discovery
+  honestly. Read-only approval class, plan-mode safe,
+  subagent-inheritable, path-restriction checked.
+- Architecture diagram as showcase SVG with Archify candidate
+  JSON (`docs/diagrams/`), embedded in README.
+- Benchmark capability probes now report `lsp: true`.
+- Verified with 4 new tests (fake LSP server end to end).
+
 ## 0.12.0
 
 Stage 17 parity push: ACP server for editors (ranked gap 6,

@@ -1,0 +1,70 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="680" viewBox="0 0 1200 680" font-family="Inter, system-ui, sans-serif">
+  <rect width="1200" height="680" fill="#0E1013"/>
+  <text x="48" y="56" fill="#F2EFE9" font-size="30" font-weight="700">Styx Harness architecture</text>
+  <text x="48" y="86" fill="#A8A59C" font-size="15">One runtime, every surface. Clean-room codebase, exact approvals everywhere.</text>
+  <defs>
+    <marker id="a" markerWidth="8" markerHeight="8" refX="7" refY="3" orient="auto"><path d="M0,0 L7,3 L0,6" fill="none" stroke="#FFB224" stroke-width="1.6"/></marker>
+  </defs>
+  <!-- surfaces -->
+  <g fill="#181C22" stroke="#2A2F38" rx="14">
+    <rect x="48" y="130" width="210" height="86" rx="14"/>
+    <rect x="48" y="246" width="210" height="86" rx="14"/>
+    <rect x="48" y="362" width="210" height="86" rx="14"/>
+    <rect x="48" y="478" width="210" height="86" rx="14"/>
+  </g>
+  <g fill="#F2EFE9" font-size="17" font-weight="600">
+    <text x="72" y="166">CLI + REPL</text>
+    <text x="72" y="282">Desktop IDE</text>
+    <text x="72" y="398">ACP server</text>
+    <text x="72" y="514">Gateways</text>
+  </g>
+  <g fill="#A8A59C" font-size="13">
+    <text x="72" y="190">run, repl, doctor, lsp</text>
+    <text x="72" y="306">Electron, same session service</text>
+    <text x="72" y="422">Zed / VS Code / JetBrains</text>
+    <text x="72" y="538">Telegram Discord Slack WhatsApp</text>
+    <text x="72" y="556">Signal Email</text>
+  </g>
+  <!-- core -->
+  <rect x="380" y="180" width="330" height="320" rx="18" fill="#181C22" stroke="#FFB224" stroke-width="2"/>
+  <text x="412" y="226" fill="#FFB224" font-size="19" font-weight="700">Agent runtime (Python core)</text>
+  <g fill="#F2EFE9" font-size="15">
+    <text x="412" y="264">Tool loop + streaming</text>
+    <text x="412" y="296">Exact approvals, permission modes</text>
+    <text x="412" y="328">Sandbox, hooks, checkpoints</text>
+    <text x="412" y="360">Subagents, worktrees, background</text>
+    <text x="412" y="392">Context engine, compaction</text>
+    <text x="412" y="424">Memory, skills, learning inbox</text>
+    <text x="412" y="456">Event log (append-only)</text>
+  </g>
+  <!-- tools -->
+  <g fill="#181C22" stroke="#2A2F38">
+    <rect x="830" y="130" width="322" height="86" rx="14"/>
+    <rect x="830" y="246" width="322" height="86" rx="14"/>
+    <rect x="830" y="362" width="322" height="86" rx="14"/>
+    <rect x="830" y="478" width="322" height="86" rx="14"/>
+  </g>
+  <g fill="#F2EFE9" font-size="17" font-weight="600">
+    <text x="854" y="166">Native tools</text>
+    <text x="854" y="282">MCP + plugins</text>
+    <text x="854" y="398">LSP code intelligence</text>
+    <text x="854" y="514">Browser, voice, cron</text>
+  </g>
+  <g fill="#A8A59C" font-size="13">
+    <text x="854" y="190">read edit write glob grep bash process</text>
+    <text x="854" y="306">stdio/http servers, checksum-pinned</text>
+    <text x="854" y="422">diagnostics symbols definition refs hover</text>
+    <text x="854" y="538">vault fill, TTS/STT seam, durable jobs</text>
+  </g>
+  <g stroke="#FFB224" stroke-width="1.8" fill="none" marker-end="url(#a)">
+    <path d="M258 173 H380"/>
+    <path d="M258 289 H380"/>
+    <path d="M258 405 H380"/>
+    <path d="M258 521 H380"/>
+    <path d="M710 240 H830"/>
+    <path d="M710 320 H830"/>
+    <path d="M710 400 H830"/>
+    <path d="M710 480 H830"/>
+  </g>
+  <text x="48" y="640" fill="#A8A59C" font-size="13">Darren Labs. Node wrapper spawns the stdlib-only Python core. No competitor code.</text>
+</svg>

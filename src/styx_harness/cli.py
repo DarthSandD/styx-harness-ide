@@ -1456,6 +1456,26 @@ def cmd_doctor(args) -> int:
     return 1 if report["summary"]["fail"] else 0
 
 
+def cmd_lsp(args) -> int:
+    """Read-only LSP query: status|diagnostics|symbols|definition|references|hover."""
+    from styx_harness.lsp import LspError, query, server_status
+
+    if args.operation == "status":
+        print(json.dumps({"servers": server_status()}, indent=2))
+        return 0
+    config = load_config(args)
+    root = str(getattr(config, "workspace", "") or ".")
+    path = args.path if os.path.isabs(args.path) else os.path.join(root, args.path)
+    try:
+        data = query(root, path, args.operation,
+                     line=args.line, column=args.column)
+    except LspError as exc:
+        print("Styx: %s" % exc, file=sys.stderr)
+        return 1
+    print(json.dumps(data, indent=2))
+    return 0
+
+
 def cmd_acp(args) -> int:
     """ACP server for editors: JSON-RPC 2.0 over stdio.
 
@@ -3040,6 +3060,20 @@ def build_parser() -> argparse.ArgumentParser:
                        help="deterministic mock script, as in run "
                             "(needs --provider mock)")
     acp_p.set_defaults(func=cmd_acp)
+
+    lsp_p = sub.add_parser(
+        "lsp",
+        help="Code intelligence via an installed language server "
+             "(read-only): status, diagnostics, symbols, definition, "
+             "references, hover")
+    _add_global_args(lsp_p, suppress=True)
+    lsp_p.add_argument("operation", choices=[
+        "status", "diagnostics", "symbols", "definition",
+        "references", "hover"])
+    lsp_p.add_argument("path", nargs="?", default="")
+    lsp_p.add_argument("--line", type=int, default=1)
+    lsp_p.add_argument("--column", type=int, default=1)
+    lsp_p.set_defaults(func=cmd_lsp)
 
     from styx_harness.persistence_cli import (
         cmd_cron, cmd_gateway, cmd_mcp, cmd_plugins, cmd_profile,

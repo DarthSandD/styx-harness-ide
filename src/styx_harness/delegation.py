@@ -38,7 +38,7 @@ PERMISSION_MODES = ("observe", "ask", "auto", "trusted", "plan")
 _MODE_RANK = {"trusted": 0, "auto": 1, "ask": 2, "plan": 3,
               "observe": 4}
 
-READ_ONLY_TOOLS = ["read", "glob", "grep"]
+READ_ONLY_TOOLS = ["read", "glob", "grep", "lsp"]
 # Tools a child may never receive, whatever a profile asks for.
 # ask_user stays parent-only: a child question would bypass the
 # delegate envelope. MCP tools are inherited when the parent has

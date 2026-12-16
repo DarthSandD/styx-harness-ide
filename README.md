@@ -10,6 +10,8 @@ The core is standard-library-only Python (3.10 or newer). The npm
 package is a thin Node wrapper that finds your Python and spawns
 the bundled core. There are no Python dependencies to install.
 
+![Styx architecture](docs/diagrams/styx-architecture.svg)
+
 ## Install
 
 Requirements: Node 18 or newer and Python 3.10 or newer on PATH

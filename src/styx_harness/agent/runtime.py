@@ -89,8 +89,8 @@ from styx_harness.tools.registry import build_native_registry
 from styx_harness.tools.terminal import TerminalTool
 from styx_harness.workspace.manager import WorkspaceManager
 
-READ_ONLY_TOOLS = {"read", "glob", "grep"}
-FILE_TOOLS = {"read", "edit", "write", "glob", "grep"}
+READ_ONLY_TOOLS = {"read", "glob", "grep", "lsp"}
+FILE_TOOLS = {"read", "edit", "write", "glob", "grep", "lsp"}
 WEB_TOOLS = {"web_fetch", "web_search"}
 DELEGATION_TOOLS = {"delegate", "code"}
 COMPUTER_TOOLS = {"browser", "process"}

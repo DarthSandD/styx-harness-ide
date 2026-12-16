@@ -283,3 +283,13 @@ acp: true alongside all previous probes. Versions: Styx
 canary.20261215T065603Z-v1.0.4 re-checked via the GitHub
 releases API on 16 Dec 2026, no movement, competitors not
 rerun (fallback route timing out).
+
+## Stage 18 rerun (2026-12-16 Asia/Jakarta, Styx 0.13.0, local cells only)
+
+Affected local cells rerun after LSP landed: `startup` pass,
+--version median 0.243s (n=5), --help median 0.222s (n=3).
+`capability_probes` pass, now also reporting `lsp: true`
+alongside all previous probes. Model cells not rerun: route
+was timing out in Stage 17 and LSP does not touch the model
+loop; no model movement claimed. Last full same-task score:
+Styx 11/12, Claude Code 12/12, Hermes 6/12 (Stage 9 bench).

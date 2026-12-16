@@ -23,6 +23,7 @@ from styx_harness.tools.files import (
     WriteTool,
 )
 from styx_harness.tools.browser import BrowserOptions, BrowserTool
+from styx_harness.tools.lsp_tool import LspTool
 from styx_harness.tools.process_tool import ProcessTool
 from styx_harness.tools.voice_tool import SpeakTool, TranscribeTool
 from styx_harness.tools.web import WebFetchTool, WebOptions, WebSearchTool
@@ -175,6 +176,7 @@ def build_native_registry(workspace, terminal, state=None,
         GrepTool(workspace, shared_state, max_output_chars),
     ):
         registry.register(tool)
+    registry.register(LspTool(workspace, max_output_chars))
     if terminal is not None:
         registry.register(BashTool(terminal))
     options = web_options or WebOptions(max_output_chars=max_output_chars)

@@ -590,3 +590,22 @@ fallback cbai/deepseek-v4.1-flash timed out at 75s on both
 shapes, so model cells were unrunnable and no model
 movement is claimed; the ACP change does not touch the
 model loop.
+
+## Addendum 2026-12-16: Stage 18 LSP code intelligence
+
+Landed in the 16 Dec 2026 parity run (0.13.0): LSP client
+(ranked gap 8). `lsp` agent tool plus `styx lsp
+status|diagnostics|symbols|definition|references|hover`
+against an operator-installed server (pyright/pylsp,
+typescript-language-server, gopls, rust-analyzer, clangd;
+env override per language). Read-only operations only, so it
+stays in the read-only approval class and plan mode. Honest
+limits: no bundled/downloaded server, one short-lived server
+process per query, no rename/formatting/code actions, no
+live-server claim on this VM (none installed; verified
+against a fake LSP server in tests). LSP row moves from
+missing to partial; scorecard counts unchanged until the
+next audit re-tags rows. Remaining ranked gaps: publish
+(blocked on Darren token+word), full-screen TUI,
+marketplace/catalog, OS computer use, OTEL export, live
+voice.
