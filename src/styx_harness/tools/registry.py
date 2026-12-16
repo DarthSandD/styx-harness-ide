@@ -23,6 +23,7 @@ from styx_harness.tools.files import (
     WriteTool,
 )
 from styx_harness.tools.browser import BrowserOptions, BrowserTool
+from styx_harness.tools.computer_use import ComputerOptions, ComputerTool
 from styx_harness.tools.lsp_tool import LspTool
 from styx_harness.tools.process_tool import ProcessTool
 from styx_harness.tools.voice_tool import SpeakTool, TranscribeTool
@@ -156,7 +157,8 @@ def build_native_registry(workspace, terminal, state=None,
                           browser_options: BrowserOptions | None = None,
                           process_enabled: bool = True,
                           stack_options: dict | None = None,
-                          voice_options: VoiceOptions | None = None) -> ToolRegistry:
+                          voice_options: VoiceOptions | None = None,
+                          computer_options: ComputerOptions | None = None) -> ToolRegistry:
     """Build the native registry around one shared FileState.
 
     Web tools are always registered; whether they may reach the
@@ -187,6 +189,11 @@ def build_native_registry(workspace, terminal, state=None,
     # reported honestly by the tool, never hidden from the model.
     if browser_options is not None:
         registry.register(BrowserTool(browser_options))
+    # OS computer use is opt-in (computer_options given): it drives
+    # the real desktop at high risk, so it is never advertised by
+    # default. Availability is reported honestly by status.
+    if computer_options is not None:
+        registry.register(ComputerTool(computer_options))
     if terminal is not None and process_enabled:
         registry.register(ProcessTool(terminal, max_output_chars))
     # Stage 9 voice seam. Registered even when unconfigured, so

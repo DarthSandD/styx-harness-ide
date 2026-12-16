@@ -529,28 +529,38 @@ def check_gateway(config) -> dict:
 
 def check_voice(config) -> dict:
     # Configured-or-not only: the command strings themselves are
-    # operator argv templates and are not echoed.
-    tts = bool(str(getattr(config, "voice_tts_command", "")
-                   or "").strip())
-    stt = bool(str(getattr(config, "voice_stt_command", "")
-                   or "").strip())
+    # operator argv templates and are not echoed, and neither is
+    # any realtime key. Live-loop readiness rides along in the
+    # detail; `styx voice doctor` has the per-stage checks.
+    from styx_harness.voice_live import LiveVoiceOptions
+
+    options = LiveVoiceOptions.from_config(config)
+    tts = options.tts_backend != "none"
+    stt = options.stt_backend != "none"
+    live = "live loop ready" if options.live_ready else \
+        "live loop missing %s" % "; ".join(options.missing())
     if tts and stt:
         return _entry("voice", "ok",
-                      "voice TTS and STT commands configured")
+                      "voice TTS (%s) and STT (%s) configured; %s"
+                      % (options.tts_backend, options.stt_backend,
+                         live))
     if tts or stt:
         missing = "STT (STYX_VOICE_STT_COMMAND)" if tts \
             else "TTS (STYX_VOICE_TTS_COMMAND)"
         return _entry("voice", "warn",
-                      "voice %s configured, %s not"
-                      % ("TTS" if tts else "STT", missing),
-                      fix="set %s for the other direction"
+                      "voice %s configured, %s not; %s"
+                      % ("TTS" if tts else "STT", missing, live),
+                      fix="set %s or STYX_VOICE_REALTIME_BASE_URL "
+                          "for the other direction"
                           % missing.split(" ")[-1].strip("()"))
     return _entry("voice", "warn",
                   "voice TTS/STT not configured "
                   "(STYX_VOICE_TTS_COMMAND / STYX_VOICE_STT_COMMAND "
-                  "unset)",
+                  "/ STYX_VOICE_REALTIME_BASE_URL unset); %s" % live,
                   fix="set STYX_VOICE_TTS_COMMAND and/or "
-                      "STYX_VOICE_STT_COMMAND; voice is optional")
+                      "STYX_VOICE_STT_COMMAND, or "
+                      "STYX_VOICE_REALTIME_BASE_URL; voice is "
+                      "optional")
 
 
 def check_memory_files(config) -> dict:

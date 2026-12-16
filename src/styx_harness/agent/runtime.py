@@ -93,7 +93,7 @@ READ_ONLY_TOOLS = {"read", "glob", "grep", "lsp"}
 FILE_TOOLS = {"read", "edit", "write", "glob", "grep", "lsp"}
 WEB_TOOLS = {"web_fetch", "web_search"}
 DELEGATION_TOOLS = {"delegate", "code"}
-COMPUTER_TOOLS = {"browser", "process"}
+COMPUTER_TOOLS = {"browser", "process", "computer"}
 STACK_TOOLS = {"todo", "goal", "artifact", "notify", "connector"}
 VOICE_TOOLS = {"speak", "transcribe"}
 KNOWN_TOOLS = FILE_TOOLS | {"bash"} | WEB_TOOLS | DELEGATION_TOOLS \
@@ -172,6 +172,14 @@ class AgentRuntime:
                     config, "vault_passphrase_env", "") or ""),
                 vault_passphrase_file=str(getattr(
                     config, "vault_passphrase_file", "") or ""))
+        computer_options = None
+        if getattr(config, "computer_enabled", False) and depth == 0:
+            # Real-desktop control is parent-surface only and opt-in.
+            from styx_harness.tools.computer_use import ComputerOptions
+
+            computer_options = ComputerOptions.from_config(
+                config,
+                workspace=getattr(workspace, "root", str(workspace)))
         from styx_harness.voice import VoiceOptions
 
         self.voice_options = VoiceOptions.from_config(
@@ -186,7 +194,8 @@ class AgentRuntime:
                 "styx_home": str(getattr(config, "styx_home", "") or ""),
                 "session_id": str(session.get("id") or ""),
             },
-            voice_options=self.voice_options)
+            voice_options=self.voice_options,
+            computer_options=computer_options)
         # Kept for callers that inspected the old attribute.
         self.file_tools = {name: self.registry.get(name) for name in sorted(FILE_TOOLS)}
         self.event_log_path = os.path.join(config.data_dir, "events.sqlite3")
@@ -1219,6 +1228,8 @@ class AgentRuntime:
                           "error": redact_text(reason)})
             return self._blocked_result("hook denied: %s" % reason), "blocked"
 
+        if name == "computer":
+            return self._execute_computer(call, tool, args)
         if name == "browser":
             return self._execute_browser(call, tool, args)
         if name == "process":
@@ -1424,6 +1435,67 @@ class AgentRuntime:
                 return self._blocked_result(
                     "approval required for %s; no approval callback"
                     % key), "blocked"
+        result = self._run_tool(tool, args)
+        return result, "ok" if result["ok"] else "error"
+
+    def _execute_computer(self, call: dict, tool, args: dict) -> tuple[dict, str]:
+        """OS computer use through rules, mode, exact approval.
+
+        status and dry-run previews touch nothing and run without a
+        prompt (including plan/observe). Every real desktop action
+        is high risk with force=True: auto-approve settings, allow
+        rules, and the auto reviewer never wave it through; only a
+        deny rule or the human decides. The approval key binds a
+        hash of the canonical args, so typed text never enters the
+        key, card, or log. Plan/observe block real actions.
+        """
+        from styx_harness.tools.computer_use import (
+            approval_key_for, approval_reason_for, canonical_action,
+            is_dry_run)
+
+        action = canonical_action(args)
+        decision, rule = self._rule_decision("computer", action)
+        if decision == "deny":
+            self._record({"type": "policy_blocked",
+                          "command": "computer %s" % action,
+                          "risk_level": "high",
+                          "reasons": ["permission rule deny"],
+                          "error": "permission rule denied: %s" % rule})
+            return self._blocked_result(
+                "permission rule denied: %s" % rule), "blocked"
+        if action == "status" or is_dry_run(tool.options, args):
+            result = self._run_tool(tool, args)
+            return result, "ok" if result["ok"] else "error"
+        mode = self._permission_mode()
+        if mode in ("observe", "plan"):
+            error = ("%s mode: computer %s is blocked (it drives "
+                     "the real desktop); status and dry_run "
+                     "previews still work" % (mode, action))
+            self._record({"type": "policy_blocked",
+                          "command": "computer %s" % action,
+                          "risk_level": "high",
+                          "reasons": ["%s mode" % mode],
+                          "error": error})
+            return self._blocked_result(error), "blocked"
+        key = approval_key_for(args)
+        reasons = [approval_reason_for(args)]
+        allowed, outcome = self._approve_exact(
+            call, key, "high", reasons, force=True)
+        if not allowed:
+            if outcome == "cancel":
+                return self._blocked_result("cancelled by user"), "cancel"
+            if outcome == "rejected":
+                self._record({"type": "approval_rejected",
+                              "command": key, "risk_level": "high",
+                              "reasons": reasons})
+                return self._blocked_result(
+                    "approval rejected for %s" % key), "rejected"
+            self._record({"type": "policy_blocked", "command": key,
+                          "risk_level": "high", "reasons": reasons,
+                          "error": "approval required for %s" % key})
+            return self._blocked_result(
+                "approval required for %s; no approval callback"
+                % key), "blocked"
         result = self._run_tool(tool, args)
         return result, "ok" if result["ok"] else "error"
 

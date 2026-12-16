@@ -172,6 +172,13 @@ class StyxConfig:
     browser_cdp_url: str = ""
     browser_headless: bool = True
     process_enabled: bool = True
+    # OS computer use (tools/computer_use.py) is opt-in: it drives
+    # the real desktop, so the tool is only registered when
+    # computer_enabled is on. Backend/dry-run are operator config,
+    # blocked from untrusted workspace settings.
+    computer_enabled: bool = False
+    computer_backend: str = "auto"
+    computer_dry_run: bool = False
     # Stage 9 credential vault + voice seam. The vault passphrase
     # itself never lives in config: vault_passphrase_env names the
     # environment variable holding it, vault_passphrase_file names
@@ -184,6 +191,20 @@ class StyxConfig:
     voice_tts_command: str = ""
     voice_stt_command: str = ""
     voice_timeout_seconds: float = 120.0
+    # Live voice loop (voice_live.py): mic/speaker argv templates
+    # plus an optional OpenAI-compatible realtime HTTP endpoint
+    # for STT/TTS. The realtime key itself never lives in config:
+    # voice_realtime_api_key_env names the variable holding it.
+    voice_mic_command: str = ""
+    voice_speaker_command: str = ""
+    voice_realtime_base_url: str = ""
+    voice_realtime_api_key_env: str = "OPENAI_API_KEY"
+    voice_realtime_stt_model: str = "whisper-1"
+    voice_realtime_tts_model: str = "tts-1"
+    voice_realtime_tts_voice: str = "alloy"
+    voice_record_seconds: float = 8.0
+    voice_push_to_talk: bool = True
+    voice_approval_confirm: bool = True
 
     @classmethod
     def from_env(cls) -> "StyxConfig":
@@ -292,6 +313,12 @@ class StyxConfig:
                 "STYX_BROWSER_HEADLESS", defaults.browser_headless),
             process_enabled=_env_bool(
                 "STYX_PROCESS_ENABLED", defaults.process_enabled),
+            computer_enabled=_env_bool(
+                "STYX_COMPUTER_ENABLED", defaults.computer_enabled),
+            computer_backend=os.environ.get(
+                "STYX_COMPUTER_BACKEND", defaults.computer_backend),
+            computer_dry_run=_env_bool(
+                "STYX_COMPUTER_DRY_RUN", defaults.computer_dry_run),
             vault_passphrase_env=os.environ.get(
                 "STYX_VAULT_PASSPHRASE_ENV",
                 defaults.vault_passphrase_env),
@@ -305,6 +332,36 @@ class StyxConfig:
             voice_timeout_seconds=_env_float(
                 "STYX_VOICE_TIMEOUT_SECONDS",
                 defaults.voice_timeout_seconds),
+            voice_mic_command=os.environ.get(
+                "STYX_VOICE_MIC_COMMAND",
+                defaults.voice_mic_command),
+            voice_speaker_command=os.environ.get(
+                "STYX_VOICE_SPEAKER_COMMAND",
+                defaults.voice_speaker_command),
+            voice_realtime_base_url=os.environ.get(
+                "STYX_VOICE_REALTIME_BASE_URL",
+                defaults.voice_realtime_base_url),
+            voice_realtime_api_key_env=os.environ.get(
+                "STYX_VOICE_REALTIME_API_KEY_ENV",
+                defaults.voice_realtime_api_key_env),
+            voice_realtime_stt_model=os.environ.get(
+                "STYX_VOICE_REALTIME_STT_MODEL",
+                defaults.voice_realtime_stt_model),
+            voice_realtime_tts_model=os.environ.get(
+                "STYX_VOICE_REALTIME_TTS_MODEL",
+                defaults.voice_realtime_tts_model),
+            voice_realtime_tts_voice=os.environ.get(
+                "STYX_VOICE_REALTIME_TTS_VOICE",
+                defaults.voice_realtime_tts_voice),
+            voice_record_seconds=_env_float(
+                "STYX_VOICE_RECORD_SECONDS",
+                defaults.voice_record_seconds),
+            voice_push_to_talk=_env_bool(
+                "STYX_VOICE_PUSH_TO_TALK",
+                defaults.voice_push_to_talk),
+            voice_approval_confirm=_env_bool(
+                "STYX_VOICE_APPROVAL_CONFIRM",
+                defaults.voice_approval_confirm),
         )
 
     def effective_model(self) -> str:

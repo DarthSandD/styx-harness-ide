@@ -3,6 +3,7 @@
 Usage:
   styx run --task "Create hello.txt" --workspace ./workspace
   styx repl --workspace ./workspace
+  styx tui --workspace ./workspace   (full-screen; repl --fullscreen too)
   styx demo
   styx sessions list
   styx sessions show <id>
@@ -10,6 +11,7 @@ Usage:
   styx sessions resume <id> --task "continue"
   styx config explain --workspace ./workspace
   styx doctor [--json] --workspace ./workspace
+  styx otel status|export|test [--json] [--session ID] [--dry-run]
   styx checkpoints list --workspace ./workspace
   styx checkpoints restore <id> --workspace ./workspace
   styx trust --workspace ./workspace
@@ -46,11 +48,14 @@ Usage:
   styx recipe list | show <name> | validate <name> | run <name>
   styx mcp list | health | tools
   styx plugins list | show <name>
+  styx marketplace list | search <query> | install <name[@version]> | remove <name> | verify [name]
   styx context --workspace ./workspace
   styx agents list | show <name>
   styx vault add <name> --origin https://example.com [--username u]
   styx vault list | remove <name>
-  styx voice status | speak --text "..." [--out file] | transcribe <file>
+  styx voice status | doctor [--probe] | live [--max-turns N]
+  styx computer status [--backend auto|xdotool|ydotool|pyautogui|cliclick|powershell]
+  styx voice speak --text "..." [--out file] | transcribe <file>
   styx background start --task "..." --workspace ./workspace
   styx background list | status <id> | output <id> | cancel <id>
   styx background resume <id> [--task "continue with ..."]
@@ -473,11 +478,24 @@ _ENV_FIELDS = {
     "STYX_BROWSER_CDP_URL": "browser_cdp_url",
     "STYX_BROWSER_HEADLESS": "browser_headless",
     "STYX_PROCESS_ENABLED": "process_enabled",
+    "STYX_COMPUTER_ENABLED": "computer_enabled",
+    "STYX_COMPUTER_BACKEND": "computer_backend",
+    "STYX_COMPUTER_DRY_RUN": "computer_dry_run",
     "STYX_VAULT_PASSPHRASE_ENV": "vault_passphrase_env",
     "STYX_VAULT_PASSPHRASE_FILE": "vault_passphrase_file",
     "STYX_VOICE_TTS_COMMAND": "voice_tts_command",
     "STYX_VOICE_STT_COMMAND": "voice_stt_command",
     "STYX_VOICE_TIMEOUT_SECONDS": "voice_timeout_seconds",
+    "STYX_VOICE_MIC_COMMAND": "voice_mic_command",
+    "STYX_VOICE_SPEAKER_COMMAND": "voice_speaker_command",
+    "STYX_VOICE_REALTIME_BASE_URL": "voice_realtime_base_url",
+    "STYX_VOICE_REALTIME_API_KEY_ENV": "voice_realtime_api_key_env",
+    "STYX_VOICE_REALTIME_STT_MODEL": "voice_realtime_stt_model",
+    "STYX_VOICE_REALTIME_TTS_MODEL": "voice_realtime_tts_model",
+    "STYX_VOICE_REALTIME_TTS_VOICE": "voice_realtime_tts_voice",
+    "STYX_VOICE_RECORD_SECONDS": "voice_record_seconds",
+    "STYX_VOICE_PUSH_TO_TALK": "voice_push_to_talk",
+    "STYX_VOICE_APPROVAL_CONFIRM": "voice_approval_confirm",
 }
 
 
@@ -1234,6 +1252,34 @@ def cmd_browser(args) -> int:
         return 1
     return 0
 
+def cmd_computer(args) -> int:
+    """OS computer-use status for humans and wrappers.
+
+    Read-only probe: reports the selected backend, whether it is
+    usable here, and the exact fix when it is not. It never moves
+    the mouse, types, or screenshots. Exit 0 when a backend is
+    available, 1 when none is. The agent tool itself is opt-in
+    (STYX_COMPUTER_ENABLED=1) and high-risk approval-gated.
+    """
+    config = load_config(args)
+    from styx_harness.tools.computer_use import (
+        ComputerOptions, computer_status)
+
+    options = ComputerOptions.from_config(
+        config, workspace=os.path.abspath(config.workspace))
+    if getattr(args, "backend", ""):
+        options.backend = args.backend
+    status = computer_status(options)
+    status["tool_enabled"] = bool(
+        getattr(config, "computer_enabled", False))
+    print(json.dumps(status, indent=2, sort_keys=True))
+    if not status.get("available"):
+        print("No usable computer-use backend. %s"
+              % (status.get("hint") or status.get("reason") or ""),
+              file=sys.stderr)
+        return 1
+    return 0
+
 def cmd_vault(args) -> int:
     """Credential vault for browser sign-in.
 
@@ -1306,22 +1352,93 @@ def cmd_vault(args) -> int:
 
 
 def cmd_voice(args) -> int:
-    """Voice seam for humans: status, speak, transcribe.
+    """Voice seam for humans: status, doctor, speak, transcribe,
+    and the live push-to-talk loop (voice_live.py).
 
-    Direct CLI use is the operator acting, so no approval prompt;
-    the agent tools go through exact approval in the runtime.
+    Direct speak/transcribe is the operator acting, so no
+    approval prompt; the agent tools go through exact approval
+    in the runtime. In the live loop, exact approvals are
+    spoken and answered by voice (typed fallback, then denial).
     """
     config = load_config(args)
     from styx_harness.voice import (
         CommandVoiceProvider, VoiceError, VoiceOptions)
+    from styx_harness.voice_live import (
+        LiveVoiceOptions, LiveVoiceSession, live_doctor)
 
-    options = VoiceOptions.from_config(
-        config, workspace=os.path.abspath(config.workspace))
+    workspace = os.path.abspath(config.workspace)
+    options = VoiceOptions.from_config(config, workspace=workspace)
     provider = CommandVoiceProvider(options)
+    live_options = LiveVoiceOptions.from_config(
+        config, workspace=workspace)
+    if getattr(args, "record_seconds", None):
+        live_options.record_seconds = max(
+            0.5, float(args.record_seconds))
+    if getattr(args, "no_push_to_talk", False):
+        live_options.push_to_talk = False
+    if getattr(args, "no_voice_approval", False):
+        live_options.approval_voice_confirm = False
+    if getattr(args, "text_fallback", False):
+        live_options.text_fallback = True
     try:
         if args.action == "status":
-            print(json.dumps(provider.status(), indent=2,
-                             sort_keys=True))
+            status = provider.status()
+            status["live"] = live_options.status()
+            print(json.dumps(status, indent=2, sort_keys=True))
+            return 0
+        if args.action == "doctor":
+            checks = live_doctor(
+                live_options,
+                probe=bool(getattr(args, "probe", False)))
+            if getattr(args, "json", False):
+                print(json.dumps(
+                    {"checks": checks,
+                     "live": live_options.status()},
+                    indent=2, sort_keys=True))
+            else:
+                for check in checks:
+                    print("%-4s %-24s %s" % (
+                        check["status"].upper(), check["name"],
+                        check["detail"]))
+                    if check["fix"]:
+                        print("     fix: %s" % check["fix"])
+            return 1 if any(c["status"] == "fail"
+                            for c in checks) else 0
+        if args.action == "live":
+            if not live_options.live_ready:
+                print("Styx: live voice is not ready; missing: "
+                      "%s. Run `styx voice doctor` for setup."
+                      % "; ".join(live_options.missing()),
+                      file=sys.stderr)
+                return 1
+            runtime, _sessions, _memory = make_runtime(
+                config, "voice session", None, interactive=False)
+            state = {"messages": None}
+
+            def agent_fn(text, approval_callback):
+                runtime.approval_callback = approval_callback
+                result = runtime.run(
+                    ask_callback=_ask_user_cli, task=text,
+                    messages=state["messages"])
+                state["messages"] = result.get("messages")
+                return result
+
+            session = LiveVoiceSession(live_options, agent_fn)
+            print("Styx voice live: %s STT, %s TTS, %s. "
+                  "Say 'goodbye' or press q to end."
+                  % (live_options.stt_backend,
+                     live_options.tts_backend,
+                     "push-to-talk" if live_options.push_to_talk
+                     else "continuous"))
+            try:
+                session.run(max_turns=int(
+                    getattr(args, "max_turns", 0) or 0))
+            finally:
+                runtime.close()
+                if runtime.plugins is not None:
+                    runtime.plugins.stop_all()
+                if runtime.context_engine is not None:
+                    runtime.context_engine.close()
             return 0
         if args.action == "speak":
             if not args.text:
@@ -1355,6 +1472,26 @@ def cmd_voice(args) -> int:
         return 1
     print("unknown voice action", file=sys.stderr)
     return 2
+
+
+
+def cmd_marketplace(args) -> int:
+    """Catalog of skills, plugins, and MCP manifests for the
+    selected profile. Install/remove need exact approval bound to
+    name, version, and checksum; see styx_harness.marketplace."""
+    try:
+        profile = resolve_profile(args)
+    except ValueError as exc:
+        print("Styx: %s" % exc, file=sys.stderr)
+        return 1
+    if not profile.is_default and not profile.exists:
+        print("Styx: profile %r does not exist; create it with: "
+              "styx profile create %s" % (profile.name, profile.name),
+              file=sys.stderr)
+        return 1
+    from styx_harness.marketplace import cli_marketplace
+
+    return cli_marketplace(args, profile.home)
 
 
 def cmd_stack(args) -> int:
@@ -1446,6 +1583,118 @@ def cmd_doctor(args) -> int:
     else:
         print(format_human(report))
     return 1 if report["summary"]["fail"] else 0
+
+
+def cmd_otel(args) -> int:
+    """OpenTelemetry export: status|export|test (otel.py).
+
+    status is read-only and never prints header values or endpoint
+    credentials. export sends the event store window (all sessions,
+    or --session, paging with --after-seq/--limit) as OTLP/HTTP
+    JSON traces, metrics, and logs; --dry-run builds the payloads
+    without sending. test sends one labelled synthetic event.
+    Export needs an endpoint in the environment
+    (OTEL_EXPORTER_OTLP_ENDPOINT); without one it exits 2 and
+    sends nothing. Exit 1 means the collector rejected or could
+    not be reached, or reported partial success.
+    """
+    from styx_harness.otel import (
+        OtelConfig, OtelConfigError, OtelExportError, build_payloads,
+        event_store_stats, export_events, read_events, send_test)
+
+    config = load_config(args)
+    db_path = os.path.join(config.data_dir, "events.sqlite3")
+    try:
+        otel = OtelConfig.from_env()
+    except OtelConfigError as exc:
+        print("Styx: %s" % exc, file=sys.stderr)
+        return 2
+    signals = getattr(args, "signal", None) or None
+    if getattr(args, "after_seq", 0) < 0 \
+            or getattr(args, "limit", 0) < 0:
+        print("Styx: --after-seq and --limit must be >= 0",
+              file=sys.stderr)
+        return 2
+    if args.action == "status":
+        status = otel.status()
+        status["event_store"] = event_store_stats(db_path)
+        if getattr(args, "json", False):
+            print(json.dumps(status, indent=2, sort_keys=True))
+        else:
+            print("otel: %s (service %s, content %s)"
+                  % ("enabled" if status["enabled"] else "disabled",
+                     status["service_name"],
+                     "on" if status["include_content"] else "off"))
+            for name in ("traces", "metrics", "logs"):
+                signal = status["signals"][name]
+                print("  %s: %s %s" % (
+                    name,
+                    "on" if signal["enabled"] else "off",
+                    signal["endpoint"] or "(no endpoint)"))
+                if signal["headers"]:
+                    print("    headers: %s (values hidden)"
+                          % ", ".join(signal["headers"]))
+            store = status["event_store"]
+            print("  event store: %s (%s)"
+                  % (store["path"],
+                     "%d events, %d sessions, last seq %d"
+                     % (store["events"], store["sessions"],
+                        store["last_seq"])
+                     if store["exists"] else "not created yet"))
+            for warning in status["warnings"]:
+                print("  warning: %s" % warning)
+        return 0
+    try:
+        if args.action == "test":
+            if getattr(args, "dry_run", False):
+                print("otel test does not support --dry-run; "
+                      "use export --dry-run", file=sys.stderr)
+                return 2
+            result = send_test(otel, signals=signals)
+        else:
+            events = read_events(
+                db_path, session_id=getattr(args, "otel_session", ""),
+                after_seq=getattr(args, "after_seq", 0),
+                limit=getattr(args, "limit", 0))
+            if getattr(args, "dry_run", False):
+                payloads = build_payloads(events, otel, signals=signals)
+                result = {"ok": True, "dry_run": True,
+                          "events": len(events),
+                          "signals": sorted(payloads)}
+                if getattr(args, "json", False):
+                    result["payloads"] = payloads
+                    print(json.dumps(result, indent=2, sort_keys=True))
+                else:
+                    print("otel export dry-run: %d events, signals %s "
+                          "(nothing sent)"
+                          % (len(events), ", ".join(sorted(payloads))))
+                return 0
+            result = export_events(events, otel, signals=signals)
+    except OtelConfigError as exc:
+        print("Styx: %s" % exc, file=sys.stderr)
+        return 2
+    except (OtelExportError, FileNotFoundError, ValueError) as exc:
+        print("Styx: otel %s failed: %s" % (args.action, exc),
+              file=sys.stderr)
+        return 1
+    if getattr(args, "json", False):
+        print(json.dumps(result, indent=2, sort_keys=True))
+    else:
+        print("otel %s: %d events, %d sessions"
+              % (args.action, result["events"], result["sessions"]))
+        for name in ("traces", "metrics", "logs"):
+            signal = result["signals"].get(name)
+            if signal:
+                print("  %s: %d items, %d request(s) -> %s (HTTP %s%s)"
+                      % (name, signal["items"], signal["requests"],
+                         signal["endpoint"],
+                         ",".join(str(code)
+                                  for code in signal["status_codes"]),
+                         ", %d rejected" % signal["rejected"]
+                         if signal["rejected"] else ""))
+        if result["skipped"]:
+            print("  skipped: %s" % ", ".join(result["skipped"]))
+    return 0 if result.get("ok") else 1
 
 
 def cmd_lsp(args) -> int:
@@ -2374,6 +2623,9 @@ SLASH_HELP = """Slash commands:
   /exit          leave the REPL
 Typing a partial slash command (for example /mem) lists matches.
 Anything else is sent as a task. Approvals are exact, per command.
+Full-screen (styx tui): Alt+Enter newline, Tab completes slash,
+PgUp/PgDn scrollback, mouse wheel/click optional (--no-mouse),
+Ctrl-L clears scrollback, Ctrl-D or /exit leaves.
 Web tools (web_fetch, web_search) ask for exact approval showing
 the URL or query, unless a WebFetch/WebSearch allow rule covers it."""
 
@@ -2426,7 +2678,46 @@ def cmd_repl(args) -> int:
         render_banner, render_prompt, render_status, save_history,
         setup_readline)
 
-    theme = Theme()
+    history_path = os.path.join(
+        str(getattr(config, "styx_home", "") or ""), "repl_history")
+    # Full-screen is opt-in (`styx tui` / `repl --fullscreen`); where
+    # curses or a TTY is missing (Windows, pipes) the line REPL below
+    # is the fallback and says so once.
+    session = None
+    if getattr(args, "fullscreen", False):
+        from styx_harness.tui import (
+            FullscreenApp, FullscreenSession, fullscreen_unavailable_reason,
+            load_history)
+
+        reason = fullscreen_unavailable_reason()
+        if reason:
+            print("Styx: %s; using line REPL" % reason, file=sys.stderr)
+        else:
+            mouse = getattr(args, "mouse", True) and \
+                os.environ.get("STYX_TUI_MOUSE", "").strip() != "0"
+            app = FullscreenApp(
+                SLASH_COMMANDS,
+                title="✳ Styx %s · %s/%s · %s" % (
+                    __version__, config.provider,
+                    config.effective_model() or "not set",
+                    runtime.workspace.root),
+                status=format_status_line(config, runtime),
+                history=load_history(history_path))
+            session = FullscreenSession(app, mouse=mouse)
+            try:
+                session.start()
+            except Exception as exc:
+                print("Styx: full-screen failed (%s); using line REPL"
+                      % exc, file=sys.stderr)
+                session.close()
+                session = None
+            else:
+                import atexit
+
+                atexit.register(session.close)
+                session.install_stdout()
+                runtime.approval_callback = session.approval_callback
+    theme = Theme(enabled=False) if session is not None else Theme()
     print(render_banner(
         theme, __version__, runtime.workspace.root, config.provider,
         config.effective_model() or "not set", config.permission_mode,
@@ -2434,30 +2725,53 @@ def cmd_repl(args) -> int:
     if runtime.terminal.sandbox is not None:
         print(render_status(theme, runtime.terminal.sandbox.describe()))
     print(render_status(theme, format_status_line(config, runtime)))
-    history_path = os.path.join(
-        str(getattr(config, "styx_home", "") or ""), "repl_history")
-    setup_readline([name for name, _ in SLASH_COMMANDS], history_path)
-    streamer = StreamPrinter(theme)
+    if session is None:
+        setup_readline([name for name, _ in SLASH_COMMANDS], history_path)
+        streamer = StreamPrinter(theme)
+        runtime.event_callback = make_event_printer(theme)
+    else:
+        streamer = StreamPrinter(theme, session.writer("assistant"))
+        runtime.event_callback = make_event_printer(
+            theme, session.writer("tool"))
     runtime.stream_callback = streamer.delta
-    runtime.event_callback = make_event_printer(theme)
     messages = None
-    while True:
-        try:
-            line = read_multiline(render_prompt(theme)).strip()
-        except (EOFError, KeyboardInterrupt):
-            print()
+
+    def _close_repl():
+        if session is not None:
+            from styx_harness.tui import save_history_entries
+
+            save_history_entries(history_path,
+                                 session.app.editor.history)
+            session.close()
+        else:
             save_history(history_path)
-            runtime.close()
+        runtime.close()
+
+    while True:
+        if session is not None:
+            session.set_status(format_status_line(config, runtime,
+                                                  messages))
+            session.set_busy(False)
+        try:
+            if session is not None:
+                line = session.read_line().strip()
+            else:
+                line = read_multiline(render_prompt(theme)).strip()
+        except (EOFError, KeyboardInterrupt):
+            if session is None:
+                print()
+            _close_repl()
             return 0
         if not line:
             continue
+        if session is not None:
+            session.set_busy(True)
         if line.startswith("/"):
             parts = line.split(maxsplit=1)
             command = parts[0].lower()
             rest = parts[1] if len(parts) > 1 else ""
             if command in ("/exit", "/quit"):
-                save_history(history_path)
-                runtime.close()
+                _close_repl()
                 return 0
             if command == "/help":
                 print(SLASH_HELP)
@@ -2747,7 +3061,9 @@ def cmd_repl(args) -> int:
                     def repl_fetch(url):
                         # Same web_fetch gate as the tool: exact
                         # approval showing the URL.
-                        verdict = cli_approval_callback(
+                        approve = runtime.approval_callback or \
+                            cli_approval_callback
+                        verdict = approve(
                             "web_fetch %s" % url,
                             runtime.workspace.root, "medium",
                             ["learn from URL: %s" % url])
@@ -2836,7 +3152,8 @@ def cmd_repl(args) -> int:
             continue
         try:
             result = runtime.run(
-                ask_callback=_ask_user_cli,
+                ask_callback=session.ask if session is not None
+                else _ask_user_cli,
                 task=line, messages=messages)
         except KeyboardInterrupt:
             streamer.finish()
@@ -3001,7 +3318,25 @@ def build_parser() -> argparse.ArgumentParser:
     repl_p = sub.add_parser("repl", help="Interactive session with slash commands")
     _add_global_args(repl_p, suppress=True)
     repl_p.add_argument("--mock-script", default="")
+    repl_p.add_argument("--fullscreen", action="store_true",
+                        help="full-screen TUI (alternate screen); "
+                             "falls back to the line REPL without "
+                             "curses or a TTY, e.g. on Windows")
+    repl_p.add_argument("--mouse", action=argparse.BooleanOptionalAction,
+                        default=True,
+                        help="mouse wheel/click in full-screen mode "
+                             "(--no-mouse keeps terminal selection)")
     repl_p.set_defaults(func=cmd_repl)
+
+    tui_p = sub.add_parser(
+        "tui", help="Full-screen terminal UI (same session as repl)")
+    _add_global_args(tui_p, suppress=True)
+    tui_p.add_argument("--mock-script", default="")
+    tui_p.add_argument("--mouse", action=argparse.BooleanOptionalAction,
+                       default=True,
+                       help="mouse wheel/click (--no-mouse keeps "
+                            "terminal selection)")
+    tui_p.set_defaults(func=cmd_repl, fullscreen=True)
 
     config_p = sub.add_parser("config", help="Explain settings scopes")
     _add_global_args(config_p, suppress=True)
@@ -3068,6 +3403,29 @@ def build_parser() -> argparse.ArgumentParser:
                           help="print {checks, summary, version} "
                                "as JSON")
     doctor_p.set_defaults(func=cmd_doctor)
+
+    otel_p = sub.add_parser(
+        "otel",
+        help="OpenTelemetry export of the event store: "
+             "status, export, test (OTLP/HTTP JSON, "
+             "OTEL_* environment)")
+    _add_global_args(otel_p, suppress=True)
+    otel_p.add_argument("action", choices=["status", "export", "test"])
+    otel_p.add_argument("--json", action="store_true",
+                        help="print the result as JSON")
+    otel_p.add_argument("--session", dest="otel_session", default="",
+                        help="export only this session id")
+    otel_p.add_argument("--after-seq", type=int, default=0,
+                        help="export events after this event seq")
+    otel_p.add_argument("--limit", type=int, default=0,
+                        help="cap the exported window (oldest first)")
+    otel_p.add_argument("--signal", action="append", default=[],
+                        choices=["traces", "metrics", "logs"],
+                        help="export only this signal (repeatable)")
+    otel_p.add_argument("--dry-run", action="store_true",
+                        help="build payloads without sending "
+                             "(export only)")
+    otel_p.set_defaults(func=cmd_otel)
 
     acp_p = sub.add_parser(
         "acp",
@@ -3215,11 +3573,64 @@ def build_parser() -> argparse.ArgumentParser:
     plugins_p.add_argument("name", nargs="?", default="")
     plugins_p.set_defaults(func=cmd_plugins)
 
+
+    marketplace_p = sub.add_parser(
+        "marketplace",
+        help="Catalog: list, search, install, remove, verify "
+             "skills, plugins, and MCP manifests")
+    _add_global_args(marketplace_p, suppress=True)
+    marketplace_p.add_argument(
+        "action",
+        choices=["list", "search", "install", "remove", "verify"])
+    marketplace_p.add_argument(
+        "name", nargs="*", default=[],
+        help="entry name[@version], or search words")
+    marketplace_p.add_argument(
+        "--kind", choices=["skill", "plugin", "mcp"], default="")
+    marketplace_p.add_argument(
+        "--catalog", action="append", default=[],
+        help="extra catalog index: local JSON file or https URL "
+             "(repeatable; bundled and profile-local always load)")
+    marketplace_p.add_argument(
+        "--approve", default="",
+        help="exact approval phrase for install/remove, as shown "
+             "by the command; omit to be prompted")
+    marketplace_p.add_argument(
+        "--trust-source", action="append", default=[],
+        help="exact catalog source to trust for high-risk entries")
+    marketplace_p.add_argument(
+        "--trust-publisher", action="append", default=[],
+        help="exact publisher to trust for high-risk entries")
+    marketplace_p.add_argument(
+        "--force", action="store_true",
+        help="back up an unmanaged destination (install) or "
+             "remove edited MCP settings (remove)")
+    marketplace_p.add_argument(
+        "--dry-run", action="store_true",
+        help="install/remove: show the plan and exact approval "
+             "phrase, change nothing")
+    marketplace_p.add_argument(
+        "--installed", action="store_true",
+        help="list installed entries instead of the catalog")
+    marketplace_p.add_argument("--json", action="store_true")
+    marketplace_p.set_defaults(func=cmd_marketplace)
+
     browser_p = sub.add_parser(
         "browser", help="Browser tool: status, check")
     _add_global_args(browser_p, suppress=True)
     browser_p.add_argument("action", choices=["status", "check"])
     browser_p.set_defaults(func=cmd_browser)
+
+    computer_p = sub.add_parser(
+        "computer",
+        help="OS computer use: status (backend probe, read-only)")
+    _add_global_args(computer_p, suppress=True)
+    computer_p.add_argument("action", choices=["status"])
+    computer_p.add_argument(
+        "--backend", default="",
+        help="pin a backend: auto, xdotool, ydotool, pyautogui, "
+             "cliclick, powershell")
+    computer_p.set_defaults(func=cmd_computer)
 
     vault_p = sub.add_parser(
         "vault",
@@ -3241,17 +3652,40 @@ def build_parser() -> argparse.ArgumentParser:
 
     voice_p = sub.add_parser(
         "voice",
-        help="Voice seam: status, speak, transcribe "
-             "(operator-configured commands)")
+        help="Voice seam: status, doctor, live loop, speak, "
+             "transcribe (operator commands / realtime HTTP)")
     _add_global_args(voice_p, suppress=True)
-    voice_p.add_argument("action",
-                         choices=["status", "speak", "transcribe"])
+    voice_p.add_argument(
+        "action",
+        choices=["status", "doctor", "live", "speak",
+                 "transcribe"])
     voice_p.add_argument("file", nargs="?", default="",
                          help="audio file for transcribe")
     voice_p.add_argument("--text", default="",
                          help="text for speak")
     voice_p.add_argument("--out", default="",
                          help="audio output file for speak")
+    voice_p.add_argument("--json", action="store_true",
+                         help="doctor: print JSON")
+    voice_p.add_argument("--probe", action="store_true",
+                         help="doctor: also GET the realtime "
+                              "/models route")
+    voice_p.add_argument("--max-turns", type=int, default=0,
+                         help="live: stop after N turns "
+                              "(0 = until quit)")
+    voice_p.add_argument("--record-seconds", type=float,
+                         default=None,
+                         help="live: seconds recorded per turn")
+    voice_p.add_argument("--no-push-to-talk", action="store_true",
+                         help="live: record back-to-back instead "
+                              "of waiting for Enter")
+    voice_p.add_argument("--no-voice-approval",
+                         action="store_true",
+                         help="live: answer exact approvals by "
+                              "typing instead of voice")
+    voice_p.add_argument("--text-fallback", action="store_true",
+                         help="live: typed turns when no mic is "
+                              "configured (replies still spoken)")
     voice_p.set_defaults(func=cmd_voice)
 
     goal_p = sub.add_parser(
@@ -3295,12 +3729,12 @@ def _dispatch(args) -> int:
         args.output_format = "text"
         args.output_schema = ""
         args.schema_repair_retries = 2
-    if args.command in ("config", "checkpoints", "trust", "doctor", "acp", "repomap",
+    if args.command in ("config", "checkpoints", "trust", "doctor", "otel", "acp", "repomap",
                         "skills", "context", "memory", "agents",
                         "worktree", "background-worker", "inbox",
                         "search", "journey", "learn", "reflect",
                         "curator", "trajectory", "profile", "cron",
-                        "gateway", "recipe", "mcp", "plugins", "browser", "vault", "voice", "goal",
+                        "gateway", "recipe", "mcp", "plugins", "marketplace", "browser", "computer", "vault", "voice", "goal",
                         "artifact", "connector", "notify"):
         if not hasattr(args, "task"):
             args.task = ""

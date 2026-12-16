@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.15.0
+
+- Full-screen curses TUI (`styx tui`, `repl --fullscreen`) with scrollback, multiline editor, slash palette, mouse, bracketed paste, approval modals; line REPL fallback.
+- Marketplace catalog: list/search/install/remove/verify skills, plugins, MCP manifests with checksum pinning and security scan.
+- OS computer use tool (opt-in, high-risk exact approval): screenshot, mouse, keyboard, windows across Linux/macOS/Windows backends, dry-run.
+- OpenTelemetry OTLP/HTTP JSON export of traces, metrics, logs with redaction, opt-in endpoint.
+- Live voice loop: push-to-talk STT to agent to TTS via operator commands or OpenAI-compatible realtime HTTP, voice approval confirmation, doctor.
+
 ## 0.14.0
 
 Stage 19 parity push: Claude Code-class terminal UX (ranked

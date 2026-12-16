@@ -232,6 +232,28 @@ and `STYX_VOICE_STT_COMMAND` (for example `whisper-cli -f {file}
 unconfigured voice errors honestly with the exact setting to add.
 Untrusted workspace settings cannot configure the vault or voice.
 
+`styx voice live` runs the full push-to-talk loop: press Enter,
+speak, the transcript goes to the same agent runtime as `styx run`
+(conversation and exact approvals carry across turns), and the
+reply is spoken back. It adds a mic command
+(`STYX_VOICE_MIC_COMMAND`, for example
+`arecord -d {seconds} -f cd {out}`) and, when TTS writes a file
+instead of speaking directly, a speaker command
+(`STYX_VOICE_SPEAKER_COMMAND`, for example `aplay {file}`).
+Instead of local STT/TTS commands, `STYX_VOICE_REALTIME_BASE_URL`
+points at an OpenAI-compatible HTTP endpoint (`/audio/transcriptions`
+and `/audio/speech` under the base, key read from the variable named
+by `STYX_VOICE_REALTIME_API_KEY_ENV`, default `OPENAI_API_KEY`;
+command backends win when both are set). Exact approvals during a
+turn are spoken and answered by voice ("yes", "no", "cancel");
+ambiguous speech falls back to a typed prompt, then denial, never
+approval. `styx voice doctor [--probe]` checks each stage without
+opening the mic (`--probe` also GETs the realtime `/models` route),
+and `styx voice status` reports live readiness alongside the
+one-shot seam. Flags: `--max-turns N`, `--record-seconds S`,
+`--no-push-to-talk`, `--no-voice-approval`, `--text-fallback`
+(typed turns, spoken replies, when no mic is configured).
+
 ## Wrapper stack: todo, goal, artifact, notify, connector
 
 The same runtime carries the product surfaces around the agent.

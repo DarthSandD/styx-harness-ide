@@ -1,17 +1,31 @@
-"""Terminal UX layer (Stage 19): Claude Code-class REPL surface.
+"""Terminal UX layer: line REPL surface plus full-screen TUI.
 
-Clean-room ANSI rendering, stdlib only. Banner box, amber prompt,
-streaming assistant text, tool-call cards, colored diffs, approval
-cards, slash palette, status line, readline history + slash tab
-completion, multiline continuation. Colors only on a real TTY and
-never when NO_COLOR is set or STYX_TUI=0; plain text otherwise so
-pipes, CI, and tests see stable output.
+Clean-room rendering, stdlib only. The line surface provides the
+banner box, amber prompt, streaming assistant text, tool-call cards,
+colored diffs, approval cards, slash palette, status line, readline
+history + slash tab completion, and multiline continuation. Colors
+only on a real TTY and never when NO_COLOR is set or STYX_TUI=0;
+plain text otherwise so pipes, CI, and tests see stable output.
+
+The full-screen surface (``styx tui`` / ``styx repl --fullscreen``)
+is a curses alternate-screen app: scrollback pane, multiline prompt
+editor, live slash palette, status bar, optional mouse (wheel scroll,
+click to place the cursor or pick a palette row), bracketed paste,
+and modal approval / question prompts that never leave the screen.
+Its state machine (``FullscreenApp``) is pure and unit-testable
+without a TTY; ``FullscreenSession`` is the thin curses driver.
+Where curses or a TTY is unavailable (Windows, pipes, TERM=dumb,
+STYX_TUI=0) callers fall back to the line REPL.
 """
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import sys
+import threading
+import unicodedata
+from dataclasses import dataclass, field
 
 AMBER = "\033[38;5;214m"
 DIM = "\033[2m"
@@ -269,3 +283,1372 @@ def read_multiline(prompt, continuation="… ", input_fn=input):
             continue
         parts.append(line)
         return "\n".join(parts)
+
+
+# ---------------------------------------------------------------------------
+# Full-screen TUI
+# ---------------------------------------------------------------------------
+
+_ANSI_RE = re.compile(r"\033\[[0-9;?]*[ -/]*[@-~]|\033\][^\007]*\007|\001|\002")
+
+
+def strip_ansi(text):
+    return _ANSI_RE.sub("", str(text))
+
+
+def fullscreen_unavailable_reason(platform=None, environ=None,
+                                  stdin=None, stdout=None,
+                                  curses_module="auto"):
+    """Why full-screen cannot start, or "" when it can.
+
+    Windows has no stdlib curses, so it always falls back to the
+    line REPL; the same applies to pipes, TERM=dumb, and STYX_TUI=0.
+    NO_COLOR does not block full-screen: it renders monochrome.
+    """
+    platform = sys.platform if platform is None else platform
+    environ = os.environ if environ is None else environ
+    if platform.startswith("win"):
+        return "full-screen TUI needs curses, unavailable on Windows"
+    if str(environ.get("STYX_TUI", "")).strip() == "0":
+        return "STYX_TUI=0 disables the full-screen TUI"
+    if environ.get("TERM", "") == "dumb":
+        return "TERM=dumb cannot do full-screen"
+    stdin = sys.stdin if stdin is None else stdin
+    stdout = sys.stdout if stdout is None else stdout
+    if not getattr(stdin, "isatty", lambda: False)():
+        return "stdin is not a TTY"
+    if not getattr(stdout, "isatty", lambda: False)():
+        return "stdout is not a TTY"
+    if curses_module == "auto":
+        try:
+            import curses  # noqa: F401
+        except ImportError:
+            return "curses module unavailable"
+    elif curses_module is None:
+        return "curses module unavailable"
+    return ""
+
+
+def fullscreen_available(**kwargs):
+    return fullscreen_unavailable_reason(**kwargs) == ""
+
+
+def char_width(char):
+    if unicodedata.combining(char):
+        return 0
+    return 2 if unicodedata.east_asian_width(char) in ("W", "F") else 1
+
+
+def display_width(text):
+    return sum(char_width(char) for char in str(text))
+
+
+def truncate_display(text, width):
+    """Clip text to a display width, marking the cut with an ellipsis."""
+    text = str(text)
+    if width <= 0:
+        return ""
+    if display_width(text) <= width:
+        return text
+    out, used = [], 0
+    for char in text:
+        step = char_width(char)
+        if used + step > width - 1:
+            break
+        out.append(char)
+        used += step
+    return "".join(out) + "…"
+
+
+def wrap_display(text, width):
+    """Word-wrap one logical line to display width; never drops text.
+
+    Leading indent is kept on the first row and mirrored (capped) on
+    continuation rows so code and diffs stay readable.
+    """
+    text = str(text).expandtabs(4)
+    if width < 4:
+        width = 4
+    if display_width(text) <= width:
+        return [text]
+    indent = text[:len(text) - len(text.lstrip(" "))]
+    hang = indent[:max(0, width // 3)]
+    rows, current = [], ""
+    for token in re.findall(r"\S+|\s+", text):
+        if token.isspace():
+            if (current or not rows) and \
+                    display_width(current + token) <= width:
+                current += token
+            continue
+        word = token
+        if display_width(current + word) <= width:
+            current += word
+            continue
+        if current.strip():
+            rows.append(current.rstrip())
+            current = hang
+        elif current:
+            # Indent alone fills the row; keep it with the word.
+            pass
+        # A single word longer than the row is hard-split.
+        while display_width(word) > width - display_width(current):
+            room = width - display_width(current)
+            cut, used = 0, 0
+            for char in word:
+                if used + char_width(char) > room:
+                    break
+                used += char_width(char)
+                cut += 1
+            if cut == 0:
+                break
+            rows.append(current + word[:cut])
+            word = word[cut:]
+            current = hang
+        current += word
+    if current or not rows:
+        rows.append(current)
+    return rows
+
+
+class PromptEditor:
+    """Multiline prompt buffer with cursor, word ops, and history."""
+
+    def __init__(self, history=None):
+        self.text = ""
+        self.cursor = 0
+        self.history = list(history or [])
+        self._history_index = None
+        self._draft = ""
+
+    def set_text(self, text, cursor=None):
+        self.text = str(text)
+        self.cursor = len(self.text) if cursor is None else \
+            max(0, min(cursor, len(self.text)))
+        self._history_index = None
+
+    def clear(self):
+        self.text = ""
+        self.cursor = 0
+        self._history_index = None
+        self._draft = ""
+
+    def insert(self, text):
+        text = str(text).replace("\r\n", "\n").replace("\r", "\n")
+        text = "".join(char for char in text
+                       if char in ("\n", "\t") or ord(char) >= 32)
+        if not text:
+            return
+        self.text = self.text[:self.cursor] + text + \
+            self.text[self.cursor:]
+        self.cursor += len(text)
+        self._history_index = None
+
+    def backspace(self):
+        if self.cursor > 0:
+            self.text = self.text[:self.cursor - 1] + \
+                self.text[self.cursor:]
+            self.cursor -= 1
+
+    def delete(self):
+        if self.cursor < len(self.text):
+            self.text = self.text[:self.cursor] + \
+                self.text[self.cursor + 1:]
+
+    def _line_start(self, pos=None):
+        pos = self.cursor if pos is None else pos
+        return self.text.rfind("\n", 0, pos) + 1
+
+    def _line_end(self, pos=None):
+        pos = self.cursor if pos is None else pos
+        end = self.text.find("\n", pos)
+        return len(self.text) if end < 0 else end
+
+    def cursor_row_col(self):
+        start = self._line_start()
+        return self.text.count("\n", 0, self.cursor), self.cursor - start
+
+    def line_count(self):
+        return self.text.count("\n") + 1
+
+    def move_left(self):
+        self.cursor = max(0, self.cursor - 1)
+
+    def move_right(self):
+        self.cursor = min(len(self.text), self.cursor + 1)
+
+    def move_home(self):
+        self.cursor = self._line_start()
+
+    def move_end(self):
+        self.cursor = self._line_end()
+
+    def move_up(self):
+        """Move a line up; False when already on the first line."""
+        row, col = self.cursor_row_col()
+        if row == 0:
+            return False
+        start = self._line_start()
+        prev_end = start - 1
+        prev_start = self._line_start(prev_end)
+        self.cursor = min(prev_start + col, prev_end)
+        return True
+
+    def move_down(self):
+        row, col = self.cursor_row_col()
+        if row >= self.line_count() - 1:
+            return False
+        next_start = self._line_end() + 1
+        self.cursor = min(next_start + col, self._line_end(next_start))
+        return True
+
+    def move_word_left(self):
+        pos = self.cursor
+        while pos > 0 and self.text[pos - 1].isspace():
+            pos -= 1
+        while pos > 0 and not self.text[pos - 1].isspace():
+            pos -= 1
+        self.cursor = pos
+
+    def move_word_right(self):
+        pos, end = self.cursor, len(self.text)
+        while pos < end and not self.text[pos].isspace():
+            pos += 1
+        while pos < end and self.text[pos].isspace():
+            pos += 1
+        self.cursor = pos
+
+    def kill_to_end(self):
+        end = self._line_end()
+        if end == self.cursor and end < len(self.text):
+            end += 1  # swallow the newline, like Emacs C-k
+        self.text = self.text[:self.cursor] + self.text[end:]
+
+    def kill_to_start(self):
+        start = self._line_start()
+        self.text = self.text[:start] + self.text[self.cursor:]
+        self.cursor = start
+
+    def kill_word_back(self):
+        start = self.cursor
+        self.move_word_left()
+        self.text = self.text[:self.cursor] + self.text[start:]
+
+    def history_prev(self):
+        if not self.history:
+            return False
+        if self._history_index is None:
+            self._draft = self.text
+            self._history_index = len(self.history) - 1
+        elif self._history_index > 0:
+            self._history_index -= 1
+        else:
+            return False
+        self.text = self.history[self._history_index]
+        self.cursor = len(self.text)
+        return True
+
+    def history_next(self):
+        if self._history_index is None:
+            return False
+        if self._history_index < len(self.history) - 1:
+            self._history_index += 1
+            self.text = self.history[self._history_index]
+        else:
+            self._history_index = None
+            self.text = self._draft
+        self.cursor = len(self.text)
+        return True
+
+    def remember(self, text):
+        text = str(text).strip()
+        if text and (not self.history or self.history[-1] != text):
+            self.history.append(text)
+            del self.history[:-500]
+
+
+def load_history(path):
+    """History entries; multiline entries are stored with \\n escapes."""
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as handle:
+            lines = handle.read().splitlines()
+    except OSError:
+        return []
+    return [line.replace("\\n", "\n") for line in lines if line.strip()][-500:]
+
+
+def save_history_entries(path, entries):
+    if not path:
+        return False
+    try:
+        directory = os.path.dirname(path)
+        if directory:
+            os.makedirs(directory, exist_ok=True)
+        with open(path, "w", encoding="utf-8") as handle:
+            for entry in entries[-500:]:
+                handle.write(str(entry).replace("\n", "\\n") + "\n")
+        return True
+    except OSError:
+        return False
+
+
+@dataclass
+class ScrollLine:
+    text: str
+    style: str = "plain"
+
+
+@dataclass
+class Modal:
+    """Blocking prompt shown inside the full-screen frame."""
+
+    kind: str                      # "choice" or "text"
+    title: str
+    body: list = field(default_factory=list)
+    choices: list = field(default_factory=list)   # [(key, label, value)]
+    editor: PromptEditor = field(default_factory=PromptEditor)
+    result: object = None
+    done: bool = False
+
+
+@dataclass
+class Frame:
+    rows: list                     # list[list[(text, style)]]
+    cursor: object = None          # (y, x) or None when hidden
+    width: int = 0
+    height: int = 0
+
+    def text(self):
+        lines = []
+        for row in self.rows:
+            line = "".join(segment for segment, _style in row)
+            lines.append(line.ljust(self.width)[:self.width])
+        return "\n".join(lines)
+
+
+class FullscreenApp:
+    """Pure full-screen state: scrollback, editor, palette, modal.
+
+    Keys arrive normalized (see ``FullscreenSession.read_key``):
+    printable characters as themselves, named keys such as "enter",
+    "alt-enter", "pageup", "ctrl-c". ``handle_key`` returns
+    ("submit", text), ("exit",), ("modal", value), or None.
+    """
+
+    MAX_PALETTE_ROWS = 8
+    MAX_EDITOR_ROWS = 8
+    MAX_MODAL_ROWS = 14
+    SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+
+    def __init__(self, slash_commands=None, title="Styx", status="",
+                 history=None, max_scrollback=2000, ascii=False):
+        self.slash_commands = list(slash_commands or [])
+        self.title = title
+        self.status = status
+        self.max_scrollback = max_scrollback
+        self.ascii = ascii
+        self.scrollback = []
+        self.editor = PromptEditor(history)
+        self.palette_selected = 0
+        self._palette_query = None
+        self._palette_dismissed = None
+        self.scroll_offset = 0     # wrapped rows above the bottom
+        self.busy = False
+        self.tick = 0
+        self.modal = None
+        self._open_line = None     # index of a streaming partial line
+        self._wrap_width = None
+        self._wrapped = []         # [(text, style, line_index)]
+        self._wrap_dirty_from = 0
+        self._layout = {}
+        self._lock = threading.RLock()
+
+    # -- scrollback ---------------------------------------------------
+    def append_line(self, text="", style="plain"):
+        with self._lock:
+            self._open_line = None
+            for part in strip_ansi(text).split("\n"):
+                self.scrollback.append(ScrollLine(part, style))
+            self._trim_scrollback()
+            self._wrap_dirty_from = min(
+                self._wrap_dirty_from, len(self.scrollback) - 1)
+
+    def append_block(self, text, style="plain"):
+        self.append_line(str(text).rstrip("\n"), style)
+
+    def append_text(self, text, style="plain"):
+        """Streaming append; a trailing partial line stays open."""
+        if not text:
+            return
+        with self._lock:
+            chunks = strip_ansi(text).split("\n")
+            for index, chunk in enumerate(chunks):
+                if index > 0:
+                    self._open_line = None
+                if self._open_line is not None and \
+                        self.scrollback[self._open_line].style == style:
+                    line = self.scrollback[self._open_line]
+                    line.text += chunk
+                    self._wrap_dirty_from = min(
+                        self._wrap_dirty_from, self._open_line)
+                else:
+                    self.scrollback.append(ScrollLine(chunk, style))
+                    self._open_line = len(self.scrollback) - 1
+                    self._wrap_dirty_from = min(
+                        self._wrap_dirty_from, self._open_line)
+            if str(text).endswith("\n"):
+                self._open_line = None
+            self._trim_scrollback()
+
+    def _trim_scrollback(self):
+        overflow = len(self.scrollback) - self.max_scrollback
+        if overflow > 0:
+            del self.scrollback[:overflow]
+            if self._open_line is not None:
+                self._open_line -= overflow
+                if self._open_line < 0:
+                    self._open_line = None
+            self._wrap_dirty_from = 0
+
+    def clear_scrollback(self):
+        with self._lock:
+            self.scrollback = []
+            self._open_line = None
+            self.scroll_offset = 0
+            self._wrapped = []
+            self._wrap_dirty_from = 0
+
+    def set_status(self, status):
+        self.status = str(status)
+
+    def set_busy(self, busy):
+        self.busy = bool(busy)
+
+    # -- slash palette --------------------------------------------------
+    def palette_query(self):
+        text = self.editor.text
+        if text.startswith("/") and not any(
+                char.isspace() for char in text):
+            return text
+        return None
+
+    def palette_matches(self):
+        query = self.palette_query()
+        if query is None or query == self._palette_dismissed:
+            return []
+        prefix = [(name, desc) for name, desc in self.slash_commands
+                  if name.startswith(query)]
+        contains = [(name, desc) for name, desc in self.slash_commands
+                    if query[1:] and query[1:] in name
+                    and not name.startswith(query)]
+        return prefix + contains
+
+    def _sync_palette(self):
+        query = self.palette_query()
+        if query != self._palette_query:
+            self._palette_query = query
+            self.palette_selected = 0
+            if query != self._palette_dismissed:
+                self._palette_dismissed = None
+        matches = self.palette_matches()
+        if matches:
+            self.palette_selected = max(
+                0, min(self.palette_selected, len(matches) - 1))
+
+    def palette_visible(self):
+        self._sync_palette()
+        return bool(self.palette_matches())
+
+    def _complete_palette(self, add_space=True):
+        matches = self.palette_matches()
+        if not matches:
+            return False
+        name = matches[self.palette_selected][0]
+        self.editor.set_text(name + (" " if add_space else ""))
+        self._palette_dismissed = None
+        return True
+
+    # -- modal ------------------------------------------------------------
+    def open_modal(self, modal):
+        self.modal = modal
+        return modal
+
+    def close_modal(self):
+        modal, self.modal = self.modal, None
+        return modal
+
+    # -- key handling -----------------------------------------------------
+    def handle_paste(self, text):
+        if self.modal is not None:
+            if self.modal.kind == "text":
+                self.modal.editor.insert(
+                    str(text).replace("\n", " "))
+            return None
+        self.editor.insert(text)
+        self._sync_palette()
+        return None
+
+    def handle_key(self, key):
+        if self.modal is not None:
+            return self._handle_modal_key(key)
+        self._sync_palette()
+        palette = self.palette_matches()
+        editor = self.editor
+        if key == "ctrl-d":
+            if not editor.text:
+                return ("exit",)
+            editor.delete()
+        elif key == "ctrl-c":
+            if palette:
+                self._palette_dismissed = self.palette_query()
+            elif editor.text:
+                editor.clear()
+            else:
+                self.append_line(
+                    "Ctrl-D or /exit leaves; Ctrl-L clears scrollback",
+                    "status")
+        elif key == "ctrl-l":
+            self.clear_scrollback()
+        elif key == "esc":
+            if palette:
+                self._palette_dismissed = self.palette_query()
+            else:
+                editor.clear()
+        elif key in ("enter",):
+            if palette and \
+                    palette[self.palette_selected][0] != editor.text:
+                # First Enter accepts the highlighted command into
+                # the editor; a second Enter runs it. No surprises.
+                self._complete_palette(add_space=False)
+                return None
+            return self._submit()
+        elif key in ("alt-enter", "ctrl-j"):
+            editor.insert("\n")
+        elif key == "tab":
+            if palette:
+                self._complete_palette()
+            else:
+                editor.insert("    ")
+        elif key == "shift-tab":
+            if palette:
+                self.palette_selected = (
+                    self.palette_selected - 1) % len(palette)
+        elif key == "backspace":
+            editor.backspace()
+        elif key == "delete":
+            editor.delete()
+        elif key == "left":
+            editor.move_left()
+        elif key == "right":
+            editor.move_right()
+        elif key == "ctrl-left":
+            editor.move_word_left()
+        elif key == "ctrl-right":
+            editor.move_word_right()
+        elif key == "home" or key == "ctrl-a":
+            editor.move_home()
+        elif key == "end" or key == "ctrl-e":
+            editor.move_end()
+        elif key == "ctrl-k":
+            editor.kill_to_end()
+        elif key == "ctrl-u":
+            editor.kill_to_start()
+        elif key == "ctrl-w" or key == "alt-backspace":
+            editor.kill_word_back()
+        elif key == "up":
+            if palette:
+                self.palette_selected = (
+                    self.palette_selected - 1) % len(palette)
+            elif not editor.move_up():
+                editor.history_prev()
+        elif key == "down":
+            if palette:
+                self.palette_selected = (
+                    self.palette_selected + 1) % len(palette)
+            elif not editor.move_down():
+                editor.history_next()
+        elif key == "pageup":
+            self.scroll_by(self._layout.get("page", 10))
+        elif key == "pagedown":
+            self.scroll_by(-self._layout.get("page", 10))
+        elif key == "ctrl-home":
+            self.scroll_offset = 10 ** 9  # clamped at render
+        elif key == "ctrl-end":
+            self.scroll_offset = 0
+        elif key == "resize":
+            self._wrap_width = None
+            self._wrap_dirty_from = 0
+        elif len(key) == 1 and key >= " ":
+            editor.insert(key)
+        self._sync_palette()
+        return None
+
+    def _submit(self):
+        text = self.editor.text
+        if text.endswith("\\") and not text.endswith("\\\\") and \
+                "\n" not in text:
+            # Line-REPL parity: trailing backslash continues.
+            self.editor.text = text[:-1] + "\n"
+            self.editor.cursor = len(self.editor.text)
+            return None
+        self.editor.remember(text)
+        self.editor.clear()
+        self.scroll_offset = 0
+        if text.strip():
+            mark = "> " if self.ascii else "❯ "
+            for index, part in enumerate(text.strip().split("\n")):
+                self.append_line((mark if index == 0 else "  ") + part,
+                                 "user")
+        return ("submit", text)
+
+    def _handle_modal_key(self, key):
+        modal = self.modal
+        if modal.kind == "choice":
+            for choice_key, _label, value in modal.choices:
+                if key == choice_key:
+                    modal.result = value
+                    modal.done = True
+                    return ("modal", value)
+            if key in ("ctrl-c", "esc"):
+                cancel = [value for _k, _l, value in modal.choices
+                          if value == "cancel"]
+                modal.result = cancel[0] if cancel else False
+                modal.done = True
+                return ("modal", modal.result)
+            if key in ("pageup", "pagedown"):
+                self.scroll_by(self._layout.get("page", 10)
+                               if key == "pageup"
+                               else -self._layout.get("page", 10))
+            return None
+        editor = modal.editor
+        if key == "enter":
+            modal.result = editor.text
+            modal.done = True
+            return ("modal", modal.result)
+        if key in ("ctrl-c", "esc"):
+            modal.result = ""
+            modal.done = True
+            return ("modal", "")
+        if key == "backspace":
+            editor.backspace()
+        elif key == "delete":
+            editor.delete()
+        elif key == "left":
+            editor.move_left()
+        elif key == "right":
+            editor.move_right()
+        elif key == "home" or key == "ctrl-a":
+            editor.move_home()
+        elif key == "end" or key == "ctrl-e":
+            editor.move_end()
+        elif key == "ctrl-u":
+            editor.kill_to_start()
+        elif key == "ctrl-w":
+            editor.kill_word_back()
+        elif len(key) == 1 and key >= " ":
+            editor.insert(key)
+        return None
+
+    def scroll_by(self, rows):
+        self.scroll_offset = max(0, self.scroll_offset + rows)
+
+    def handle_mouse(self, y, x, button):
+        """button: "wheel-up", "wheel-down", or "click"."""
+        if button == "wheel-up":
+            self.scroll_by(3)
+            return None
+        if button == "wheel-down":
+            self.scroll_by(-3)
+            return None
+        if button != "click" or self.modal is not None:
+            return None
+        palette_rows = self._layout.get("palette_rows", {})
+        if y in palette_rows:
+            self.palette_selected = palette_rows[y]
+            self._complete_palette()
+            return None
+        editor_rows = self._layout.get("editor_rows", {})
+        if y in editor_rows:
+            start, _text = editor_rows[y]
+            gutter = 2
+            column = max(0, x - gutter)
+            offset, used = 0, 0
+            for char in _text:
+                if used + char_width(char) > column:
+                    break
+                used += char_width(char)
+                offset += 1
+            self.editor.cursor = min(
+                len(self.editor.text), start + offset)
+        return None
+
+    # -- rendering --------------------------------------------------------
+    def _ensure_wrapped(self, width):
+        if self._wrap_width != width:
+            self._wrap_width = width
+            self._wrapped = []
+            self._wrap_dirty_from = 0
+        dirty = self._wrap_dirty_from
+        if dirty is None or dirty > len(self.scrollback):
+            return
+        keep = [row for row in self._wrapped if row[2] < dirty]
+        self._wrapped = keep
+        for index in range(dirty, len(self.scrollback)):
+            line = self.scrollback[index]
+            for part in wrap_display(line.text, width):
+                self._wrapped.append((part, line.style, index))
+        self._wrap_dirty_from = len(self.scrollback)
+
+    def _editor_visual(self, width):
+        """(rows, cursor_row, cursor_col); rows are (start, text)."""
+        gutter = 2
+        avail = max(4, width - gutter)
+        rows = []
+        cursor_row = cursor_col = 0
+        pos = 0
+        for logical in self.editor.text.split("\n"):
+            # Hard chunks (not word wrap) so cursor math and mouse
+            # clicks map exactly onto buffer offsets.
+            if display_width(logical) > avail:
+                chunks, rest, start = [], logical, pos
+                while display_width(rest) > avail:
+                    cut, used = 0, 0
+                    for char in rest:
+                        if used + char_width(char) > avail:
+                            break
+                        used += char_width(char)
+                        cut += 1
+                    chunks.append((start, rest[:cut]))
+                    rest = rest[cut:]
+                    start += cut
+                chunks.append((start, rest))
+            else:
+                chunks = [(pos, logical)]
+            for start, chunk in chunks:
+                if start <= self.editor.cursor <= start + len(chunk):
+                    cursor_row = len(rows)
+                    cursor_col = gutter + display_width(
+                        chunk[:self.editor.cursor - start])
+                rows.append((start, chunk))
+            pos += len(logical) + 1
+        return rows, cursor_row, cursor_col
+
+    def render_frame(self, width, height):
+        width = max(10, int(width))
+        height = max(4, int(height))
+        with self._lock:
+            return self._render_frame(width, height)
+
+    def _render_frame(self, width, height):
+        self._sync_palette()
+        if width < 40 or height < 8:
+            message = "Terminal too small for Styx full-screen " \
+                      "(need 40x8); resize, or Ctrl-D to exit"
+            rows = [[(truncate_display(message, width), "error")]]
+            rows += [[] for _ in range(height - 1)]
+            self._layout = {"page": 1}
+            return Frame(rows[:height], None, width, height)
+
+        modal_rows, modal_cursor = [], None
+        palette_rows = []
+        editor_rows, editor_cursor = [], None
+        if self.modal is not None:
+            modal_rows, modal_cursor = self._modal_visual(width)
+            bottom = modal_rows
+        else:
+            matches = self.palette_matches()
+            if matches:
+                start = max(0, min(
+                    self.palette_selected - self.MAX_PALETTE_ROWS // 2,
+                    len(matches) - self.MAX_PALETTE_ROWS))
+                visible = matches[start:start + self.MAX_PALETTE_ROWS]
+                for offset, (name, desc) in enumerate(visible):
+                    index = start + offset
+                    marker = "▸" if not self.ascii else ">"
+                    label = "%s %-14s %s" % (
+                        marker if index == self.palette_selected else " ",
+                        name, desc)
+                    label = label + " " * max(
+                        0, width - display_width(label))
+                    style = "palette_selected" \
+                        if index == self.palette_selected else "palette"
+                    palette_rows.append((index, [(truncate_display(
+                        label, width), style)]))
+            visual, cursor_row, cursor_col = self._editor_visual(width)
+            view_start = 0
+            if len(visual) > self.MAX_EDITOR_ROWS:
+                view_start = max(0, min(
+                    cursor_row - self.MAX_EDITOR_ROWS + 1,
+                    len(visual) - self.MAX_EDITOR_ROWS))
+            shown = visual[view_start:view_start + self.MAX_EDITOR_ROWS]
+            mark = "> " if self.ascii else "❯ "
+            for offset, (start, chunk) in enumerate(shown):
+                gutter = mark if view_start + offset == 0 else "  "
+                editor_rows.append((start, chunk, [
+                    (gutter, "prompt"), (chunk, "editor")]))
+            editor_cursor = (cursor_row - view_start, cursor_col)
+            bottom = [row for _index, row in palette_rows]
+
+        separator = [("─" * width if not self.ascii else "-" * width,
+                      "separator")]
+        status_row = [(self._status_text(width), "statusbar")]
+        fixed = 1 + len(bottom) + 1 + \
+            (0 if self.modal is not None else len(editor_rows)) + 1
+        scroll_height = max(1, height - fixed)
+        self._ensure_wrapped(width)
+        total = len(self._wrapped)
+        self.scroll_offset = max(
+            0, min(self.scroll_offset, max(0, total - scroll_height)))
+        end = total - self.scroll_offset
+        start = max(0, end - scroll_height)
+        visible = self._wrapped[start:end]
+        rows = [[(self._header_text(width), "header")]]
+        rows += [[(text, style)] for text, style, _i in visible]
+        rows += [[] for _ in range(scroll_height - len(visible))]
+        rows += bottom
+        rows.append(separator)
+        layout = {"page": max(1, scroll_height - 1),
+                  "palette_rows": {}, "editor_rows": {}}
+        first_palette_y = 1 + scroll_height
+        for offset, (index, _row) in enumerate(palette_rows):
+            layout["palette_rows"][first_palette_y + offset] = index
+        cursor = None
+        if self.modal is not None:
+            if modal_cursor is not None:
+                cursor = (1 + scroll_height + modal_cursor[0],
+                          modal_cursor[1])
+        else:
+            editor_y = 1 + scroll_height + len(palette_rows) + 1
+            for offset, (start_pos, chunk, row) in enumerate(editor_rows):
+                layout["editor_rows"][editor_y + offset] = \
+                    (start_pos, chunk)
+                rows.append(row)
+            cursor = (editor_y + editor_cursor[0],
+                      min(width - 1, editor_cursor[1]))
+        rows.append(status_row)
+        rows = rows[:height]
+        while len(rows) < height:
+            rows.append([])
+        self._layout = layout
+        return Frame(rows, cursor, width, height)
+
+    def _header_text(self, width):
+        hints = "Alt+Enter newline · / palette · PgUp scroll · " \
+                "Ctrl+D exit"
+        if self.ascii:
+            hints = "Alt+Enter newline - / palette - PgUp scroll" \
+                    " - Ctrl+D exit"
+        title = self.title
+        if display_width(title) + 3 + display_width(hints) <= width:
+            gap = width - display_width(title) - display_width(hints)
+            return title + " " * gap + hints
+        title = truncate_display(title, width)
+        return title + " " * max(0, width - display_width(title))
+
+    def _status_text(self, width):
+        left = self.status or "ready"
+        if self.busy:
+            spinner = self.SPINNER[self.tick % len(self.SPINNER)] \
+                if not self.ascii else "*"
+            left = "%s working · %s" % (spinner, left)
+        right = ""
+        if self.scroll_offset:
+            right = "scrolled +%d rows · PgDn follows" % self.scroll_offset
+        elif self.modal is not None:
+            right = "modal prompt"
+        if right and display_width(left) + 3 + \
+                display_width(right) <= width:
+            gap = width - display_width(left) - display_width(right)
+            return left + " " * gap + right
+        left = truncate_display(left, width)
+        return left + " " * max(0, width - display_width(left))
+
+    def _modal_visual(self, width):
+        modal = self.modal
+        rows = [[(truncate_display(modal.title, width), "modal_title")]]
+        body = []
+        for line in modal.body:
+            body.extend(wrap_display(line, width - 2))
+        room = self.MAX_MODAL_ROWS - 2
+        if len(body) > room:
+            body = body[:room - 1] + [
+                "… (%d more lines in scrollback after answering)"
+                % (len(body) - room + 1)]
+        rows += [[("  " + line, "modal")] for line in body]
+        cursor = None
+        if modal.kind == "choice":
+            seen, unique = set(), []
+            for key, label, value in modal.choices:
+                if repr(value) not in seen:
+                    seen.add(repr(value))
+                    unique.append((key, label))
+            labels = "   ".join("[%s] %s" % (key, label)
+                                 for key, label in unique)
+            rows.append([(truncate_display(labels, width), "modal_choice")])
+        else:
+            text = modal.editor.text
+            rows.append([("❯ " if not self.ascii else "> ", "prompt"),
+                         (text, "editor")])
+            cursor = (len(rows) - 1,
+                      2 + display_width(text[:modal.editor.cursor]))
+        return rows, cursor
+
+    def frame_text(self, width=100, height=32):
+        return self.render_frame(width, height).text()
+
+
+def parse_escape_sequence(sequence):
+    """Normalize the bytes after ESC into a key name.
+
+    Returns "paste-start" for bracketed paste, "esc" for a bare
+    Escape, "alt-enter"/"alt-backspace"/"alt-<char>", or a named
+    key for CSI sequences curses did not already translate.
+    """
+    if not sequence:
+        return "esc"
+    if sequence == "[200~":
+        return "paste-start"
+    if sequence == "[201~":
+        return "paste-end"
+    csi = {
+        "[A": "up", "[B": "down", "[C": "right", "[D": "left",
+        "[H": "home", "[F": "end", "[Z": "shift-tab",
+        "[5~": "pageup", "[6~": "pagedown", "[3~": "delete",
+        "[1;5C": "ctrl-right", "[1;5D": "ctrl-left",
+        "[1;5H": "ctrl-home", "[1;5F": "ctrl-end",
+        "[5C": "ctrl-right", "[5D": "ctrl-left",
+        "OA": "up", "OB": "down", "OC": "right", "OD": "left",
+        "OH": "home", "OF": "end",
+    }
+    if sequence in csi:
+        return csi[sequence]
+    if len(sequence) == 1:
+        char = sequence
+        if char in ("\r", "\n"):
+            return "alt-enter"
+        if char in ("\x7f", "\x08"):
+            return "alt-backspace"
+        if char == "\x1b":
+            return "esc"
+        return "alt-" + char.lower()
+    return "unknown"
+
+
+class _ScrollbackWriter:
+    """File-like sink: print()/streaming land in the scrollback."""
+
+    encoding = "utf-8"
+
+    def __init__(self, session, style="plain"):
+        self.session = session
+        self.style = style
+
+    def write(self, text):
+        if text:
+            self.session.app.append_text(str(text), self.style)
+            self.session.app.tick += 1
+            self.session.draw()
+        return len(str(text))
+
+    def flush(self):
+        pass
+
+    def isatty(self):
+        return False
+
+    def writable(self):
+        return True
+
+
+class FullscreenSession:
+    """Curses driver around a FullscreenApp.
+
+    ``window``/``curses_module`` are injectable for tests; in real
+    use the alternate screen comes from curses initscr/endwin.
+    Ctrl-C stays a signal (cbreak, not raw) so it can interrupt a
+    running agent turn; in the editor it is caught and treated as
+    the clear-editor key.
+    """
+
+    STYLE_PAIRS = {
+        "header": 1, "prompt": 2, "user": 2, "assistant": 0,
+        "tool": 3, "status": 4, "statusbar": 4, "error": 5, "palette": 4,
+        "palette_selected": 6, "separator": 4, "editor": 0,
+        "plain": 0, "modal": 0, "modal_title": 2,
+        "modal_choice": 3,
+    }
+
+    def __init__(self, app, mouse=True, window=None, curses_module=None,
+                 environ=None):
+        self.app = app
+        self.mouse = mouse
+        self.window = window
+        self._curses = curses_module
+        self._environ = os.environ if environ is None else environ
+        self._started = False
+        self._owns_window = window is None
+        self._saved_stdout = None
+        self._draw_lock = threading.RLock()
+        self._colors = False
+
+    # -- lifecycle ------------------------------------------------------
+    def start(self):
+        if self._started:
+            return self
+        if self._curses is None:
+            import curses
+
+            self._curses = curses
+        curses = self._curses
+        if self.window is None:
+            self.window = curses.initscr()
+        try:
+            curses.noecho()
+            curses.cbreak()
+            self.window.keypad(True)
+            try:
+                curses.curs_set(1)
+            except Exception:
+                pass
+            if not self._environ.get("NO_COLOR"):
+                try:
+                    curses.start_color()
+                    curses.use_default_colors()
+                    pairs = [
+                        (1, curses.COLOR_YELLOW, -1),
+                        (2, curses.COLOR_YELLOW, -1),
+                        (3, curses.COLOR_CYAN, -1),
+                        (4, curses.COLOR_WHITE, -1),
+                        (5, curses.COLOR_RED, -1),
+                        (6, curses.COLOR_BLACK, curses.COLOR_YELLOW),
+                    ]
+                    for number, fg, bg in pairs:
+                        curses.init_pair(number, fg, bg)
+                    self._colors = True
+                except Exception:
+                    self._colors = False
+            if self.mouse:
+                try:
+                    curses.mousemask(curses.ALL_MOUSE_EVENTS)
+                except Exception:
+                    self.mouse = False
+            self._write_tty("\033[?2004h")  # bracketed paste on
+        except Exception:
+            self.close()
+            raise
+        self._started = True
+        self.draw()
+        return self
+
+    def close(self):
+        if self._saved_stdout is not None:
+            if sys.stdout is not self._saved_stdout:
+                sys.stdout = self._saved_stdout
+            self._saved_stdout = None
+        if not self._started and self.window is None:
+            return
+        self._started = False
+        curses = self._curses
+        if curses is None:
+            return
+        self._write_tty("\033[?2004l")
+        try:
+            if self.mouse:
+                curses.mousemask(0)
+        except Exception:
+            pass
+        try:
+            if self.window is not None:
+                self.window.keypad(False)
+            curses.nocbreak()
+            curses.echo()
+            if self._owns_window:
+                curses.endwin()
+        except Exception:
+            pass
+
+    def _write_tty(self, text):
+        if not self._owns_window:
+            return
+        try:
+            os.write(1, text.encode("ascii"))
+        except OSError:
+            pass
+
+    def install_stdout(self):
+        """Route print() into the scrollback until close()."""
+        if self._saved_stdout is None:
+            self._saved_stdout = sys.stdout
+            sys.stdout = _ScrollbackWriter(self, "plain")
+        return sys.stdout
+
+    def writer(self, style="plain"):
+        return _ScrollbackWriter(self, style)
+
+    # -- drawing ----------------------------------------------------------
+    def _attr(self, style):
+        curses = self._curses
+        if curses is None:
+            return 0
+        attr = 0
+        if self._colors:
+            pair = self.STYLE_PAIRS.get(style, 0)
+            if pair:
+                attr |= curses.color_pair(pair)
+        if style in ("header", "prompt", "user", "modal_title",
+                     "palette_selected", "modal_choice"):
+            attr |= curses.A_BOLD
+        if style in ("status", "statusbar", "separator", "palette"):
+            attr |= curses.A_DIM
+        if style == "statusbar":
+            attr |= curses.A_REVERSE
+        return attr
+
+    def draw(self):
+        if not self._started or self.window is None:
+            return
+        with self._draw_lock:
+            try:
+                height, width = self.window.getmaxyx()
+            except Exception:
+                return
+            frame = self.app.render_frame(width, height)
+            try:
+                self.window.erase()
+                for y, row in enumerate(frame.rows):
+                    x = 0
+                    for text, style in row:
+                        if x >= width:
+                            break
+                        piece = truncate_display(text, width - x) \
+                            if display_width(text) > width - x else text
+                        if piece:
+                            try:
+                                self.window.addstr(
+                                    y, x, piece, self._attr(style))
+                            except Exception:
+                                pass  # bottom-right cell quirk
+                        x += display_width(piece)
+                if frame.cursor is not None:
+                    try:
+                        self.window.move(frame.cursor[0], frame.cursor[1])
+                    except Exception:
+                        pass
+                self.window.refresh()
+            except Exception:
+                pass
+
+    # -- input --------------------------------------------------------------
+    def read_key(self):
+        """One normalized key; mouse events return ("mouse", y, x, btn)."""
+        curses = self._curses
+        self.window.timeout(-1)
+        key = self.window.get_wch()
+        if isinstance(key, int):
+            return self._named_key(key)
+        if key == "\x1b":
+            return self._read_escape()
+        return self._char_key(key)
+
+    def _char_key(self, key):
+        # "\n" is Enter here; Ctrl-J sends the same byte, so newline
+        # insertion is Alt+Enter (ESC then Enter) instead.
+        mapping = {
+            "\n": "enter", "\r": "enter", "\t": "tab",
+            "\x7f": "backspace", "\x08": "backspace",
+            "\x01": "ctrl-a", "\x03": "ctrl-c", "\x04": "ctrl-d",
+            "\x05": "ctrl-e", "\x0b": "ctrl-k",
+            "\x0c": "ctrl-l", "\x15": "ctrl-u", "\x17": "ctrl-w",
+        }
+        return mapping.get(key, key)
+
+    def _named_key(self, code):
+        curses = self._curses
+        if curses is not None and code == curses.KEY_MOUSE:
+            try:
+                _id, x, y, _z, state = curses.getmouse()
+            except Exception:
+                return "unknown"
+            button = self._mouse_button(state)
+            return ("mouse", y, x, button) if button else "unknown"
+        names = {}
+        if curses is not None:
+            names = {
+                curses.KEY_UP: "up", curses.KEY_DOWN: "down",
+                curses.KEY_LEFT: "left", curses.KEY_RIGHT: "right",
+                curses.KEY_HOME: "home", curses.KEY_END: "end",
+                curses.KEY_BACKSPACE: "backspace",
+                curses.KEY_DC: "delete", curses.KEY_PPAGE: "pageup",
+                curses.KEY_NPAGE: "pagedown", curses.KEY_BTAB: "shift-tab",
+                curses.KEY_RESIZE: "resize", curses.KEY_ENTER: "enter",
+                10: "enter", 13: "enter", 9: "tab", 27: "esc",
+                127: "backspace", 8: "backspace",
+            }
+            for attr, name in (("KEY_SLEFT", "ctrl-left"),
+                               ("KEY_SRIGHT", "ctrl-right")):
+                if hasattr(curses, attr):
+                    names[getattr(curses, attr)] = name
+        return names.get(code, "unknown")
+
+    def _mouse_button(self, state):
+        curses = self._curses
+        if curses is None:
+            return None
+        wheel_up = getattr(curses, "BUTTON4_PRESSED", 0) | \
+            getattr(curses, "BUTTON4_CLICKED", 0)
+        wheel_down = getattr(curses, "BUTTON5_PRESSED", 0) | \
+            getattr(curses, "BUTTON5_CLICKED", 0)
+        click = getattr(curses, "BUTTON1_PRESSED", 0) | \
+            getattr(curses, "BUTTON1_CLICKED", 0)
+        if state & wheel_up:
+            return "wheel-up"
+        if state & wheel_down:
+            return "wheel-down"
+        if state & click:
+            return "click"
+        return None
+
+    def _read_escape(self):
+        sequence = ""
+        self.window.timeout(30)
+        try:
+            while len(sequence) < 16:
+                try:
+                    char = self.window.get_wch()
+                except Exception:
+                    break
+                if isinstance(char, int):
+                    break
+                sequence += char
+                if sequence.startswith("[") and \
+                        char.isalpha() or char == "~":
+                    break
+                if not sequence.startswith("[") and \
+                        not sequence.startswith("O"):
+                    break
+                if sequence.startswith("O") and len(sequence) == 2:
+                    break
+        finally:
+            self.window.timeout(-1)
+        key = parse_escape_sequence(sequence)
+        if key == "paste-start":
+            return ("paste", self._read_paste())
+        return key
+
+    def _read_paste(self):
+        chars = []
+        end_marker = "\x1b[201~"
+        buffer = ""
+        self.window.timeout(1000)
+        try:
+            while len(chars) < 262144:
+                try:
+                    char = self.window.get_wch()
+                except Exception:
+                    break
+                if isinstance(char, int):
+                    continue
+                buffer += char
+                if buffer.endswith(end_marker):
+                    buffer = buffer[:-len(end_marker)]
+                    break
+                if len(buffer) > len(end_marker):
+                    chars.append(buffer[:-len(end_marker)])
+                    buffer = buffer[-len(end_marker):]
+            chars.append(buffer)
+        finally:
+            self.window.timeout(-1)
+        text = "".join(chars)
+        return text.replace("\r\n", "\n").replace("\r", "\n")
+
+    def _dispatch_key(self, key):
+        if isinstance(key, tuple) and key and key[0] == "mouse":
+            return self.app.handle_mouse(key[1], key[2], key[3])
+        if isinstance(key, tuple) and key and key[0] == "paste":
+            return self.app.handle_paste(key[1])
+        return self.app.handle_key(key)
+
+    # -- blocking loops -------------------------------------------------------
+    def read_line(self):
+        """Editor loop; returns submitted text, raises EOFError to exit."""
+        self.app.set_busy(False)
+        while True:
+            self.draw()
+            try:
+                key = self.read_key()
+            except KeyboardInterrupt:
+                key = "ctrl-c"
+            action = self._dispatch_key(key)
+            if action is None:
+                continue
+            if action[0] == "submit":
+                self.draw()
+                return action[1]
+            if action[0] == "exit":
+                raise EOFError
+
+    def _run_modal(self, modal):
+        self.app.open_modal(modal)
+        try:
+            while not modal.done:
+                self.draw()
+                try:
+                    key = self.read_key()
+                except KeyboardInterrupt:
+                    key = "ctrl-c"
+                self._dispatch_key(key)
+        finally:
+            self.app.close_modal()
+            self.draw()
+        return modal.result
+
+    def approval_callback(self, command_or_key, cwd, risk, reasons,
+                          detail=None):
+        """Exact-approval modal; same verdicts as the line callback."""
+        card = render_approval(Theme(enabled=False), command_or_key,
+                               cwd, risk, reasons, detail)
+        # Full exact card in scrollback (modal body may truncate a
+        # long diff; PgUp inside the modal scrolls to it).
+        self.app.append_block(card)
+        modal = Modal(
+            kind="choice",
+            title="Approval required (%s risk)" % risk,
+            body=card.splitlines(),
+            choices=[("1", "yes, exact command only", True),
+                     ("y", "yes", True),
+                     ("2", "no", False),
+                     ("n", "no", False),
+                     ("3", "cancel", "cancel"),
+                     ("c", "cancel", "cancel")])
+        verdict = self._run_modal(modal)
+        label = {True: "approved", False: "denied",
+                 "cancel": "cancelled"}.get(verdict, str(verdict))
+        self.app.append_line(
+            "Approval %s: %s" % (label, str(command_or_key)[:120]),
+            "status")
+        self.draw()
+        return verdict
+
+    def ask(self, question, options=None):
+        """ask_user modal; numbered options or free text, as line mode."""
+        options = [str(o) for o in (options or []) if str(o).strip()]
+        body = [str(question)]
+        for index, option in enumerate(options, 1):
+            body.append("  %d. %s" % (index, option))
+        if options:
+            body.append("Answer with a number or free text.")
+        self.app.append_line("Styx asks: %s" % question, "status")
+        modal = Modal(kind="text", title="Styx asks", body=body)
+        answer = str(self._run_modal(modal) or "").strip()
+        if options and answer.isdigit() and \
+                1 <= int(answer) <= len(options):
+            answer = options[int(answer) - 1]
+        self.app.append_line("Answer: %s" % answer, "status")
+        self.draw()
+        return answer
+
+    def set_status(self, status):
+        self.app.set_status(status)
+
+    def set_busy(self, busy):
+        self.app.set_busy(busy)
+        self.draw()
