@@ -518,6 +518,8 @@ class CliTests(unittest.TestCase):
                 self.assertEqual(cli.main(
                     ["voice", "live", "--workspace", tmp]), 1)
 
+    @unittest.skipIf(sys.platform.startswith("win"),
+                     "operator command quoting is POSIX in this test")
     def test_live_loop_end_to_end_with_operator_commands(self):
         from styx_harness import cli
 

@@ -1,4 +1,7 @@
-import curses
+try:
+    import curses
+except Exception:  # Windows has no _curses
+    curses = None
 import os
 import subprocess
 import sys
@@ -329,7 +332,7 @@ def fake_curses(mouse_state=0):
                  "A_BOLD", "A_DIM", "A_REVERSE",
                  "COLOR_YELLOW", "COLOR_CYAN", "COLOR_WHITE",
                  "COLOR_RED", "COLOR_BLACK"):
-        setattr(module, name, getattr(curses, name))
+        setattr(module, name, getattr(curses, name, 0))
     module.noecho = lambda: None
     module.cbreak = lambda: None
     module.nocbreak = lambda: None
@@ -402,7 +405,7 @@ class DriverTests(unittest.TestCase):
     def test_mouse_wheel_resize_and_stdout_capture(self):
         session, _window = make_session(
             [curses.KEY_MOUSE, curses.KEY_RESIZE, "\x04"],
-            mouse_state=curses.BUTTON4_PRESSED)
+            mouse_state=getattr(curses, "BUTTON4_PRESSED", 0))
         for index in range(40):
             session.app.append_line("row %d" % index)
         original = sys.stdout
@@ -417,7 +420,7 @@ class DriverTests(unittest.TestCase):
                       session.app.frame_text(80, 24))
         session2, _w = make_session(
             [curses.KEY_MOUSE, "\x04"],
-            mouse_state=curses.BUTTON4_PRESSED)
+            mouse_state=getattr(curses, "BUTTON4_PRESSED", 0))
         for index in range(40):
             session2.app.append_line("row %d" % index)
         with self.assertRaises(EOFError):
