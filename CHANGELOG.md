@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.21.0
+
+Stage 26 full-screen TUI grammar (looks parity):
+
+- The full-screen frame now follows the Claude Code / Hermes
+  grammar: scrollback, slash palette attached to the composer,
+  boxed composer, one status row. The permanent header row is
+  gone; identity lives in the welcome banner and the terminal
+  title.
+- Composer: rounded box with a dim placeholder ("Type a task,
+  or / for commands") and the permission mode as a chip in the
+  bottom rule, amber only for plan/trusted/accept-edits/
+  dont-ask so a non-default mode is visible where you type.
+- Busy status: spinner, elapsed clock, "ctrl+c to interrupt",
+  and cumulative tokens when known, kept moving by a ticker
+  thread during silent model/tool stretches; session status
+  (model, mode, context, cost) moves to the right.
+- "? for shortcuts" appears exactly once (status row in
+  full-screen, composer bottom in the line REPL); it was also
+  in the banner. Banner tips now point at `/rewind`.
+- The welcome banner keeps its per-part colors in the
+  full-screen scrollback (styled segment rows) instead of
+  flattening to one style. Amber is reserved for brand, prompt,
+  spinner, and selection: palette selection is amber-on-black
+  instead of a yellow block, inline code is a quiet chip, and
+  unselected slash names are body text.
+- Approval/question modals render inside the same composer
+  box. Mouse click mapping follows the new gutter.
+
 ## 0.20.0
 
 Stage 25 conversation + code rewind:

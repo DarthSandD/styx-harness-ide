@@ -2852,7 +2852,8 @@ def cmd_repl(args) -> int:
                     config.effective_model() or "not set",
                     runtime.workspace.root),
                 status=format_status_line(config, runtime),
-                history=load_history(history_path))
+                history=load_history(history_path),
+                mode=config.permission_mode)
             session = FullscreenSession(app, mouse=mouse)
             try:
                 session.start()
@@ -2868,10 +2869,24 @@ def cmd_repl(args) -> int:
                 session.install_stdout()
                 runtime.approval_callback = session.approval_callback
     theme = Theme(enabled=False) if session is not None else Theme()
-    print(render_banner(
-        theme, __version__, runtime.workspace.root, config.provider,
-        config.effective_model() or "not set", config.permission_mode,
-        getattr(config, "profile", "default")))
+    if session is not None:
+        # Styled segments, not print(): the banner keeps its colors
+        # in the full-screen scrollback instead of flattening.
+        from styx_harness.tui import render_banner_segments
+
+        session.app.append_styled(render_banner_segments(
+            __version__, runtime.workspace.root, config.provider,
+            config.effective_model() or "not set",
+            config.permission_mode,
+            getattr(config, "profile", "default"),
+            ascii=session.app.ascii))
+        session.draw()
+    else:
+        print(render_banner(
+            theme, __version__, runtime.workspace.root, config.provider,
+            config.effective_model() or "not set",
+            config.permission_mode,
+            getattr(config, "profile", "default")))
     if runtime.terminal.sandbox is not None:
         print(render_status(theme, runtime.terminal.sandbox.describe()))
     print(render_status(theme, format_status_line(config, runtime)))
@@ -2904,6 +2919,7 @@ def cmd_repl(args) -> int:
         if session is not None:
             session.set_status(format_status_line(config, runtime,
                                                   messages))
+            session.set_mode(config.permission_mode)
             session.set_busy(False)
         try:
             if session is not None:

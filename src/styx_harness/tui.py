@@ -79,59 +79,92 @@ def _fit(text, width):
     return text[:width].ljust(width) if len(text) > width else text.ljust(width)
 
 
-def render_banner(theme, version, workspace, provider, model, mode,
-                  profile="default"):
-    """Two-column welcome panel: identity left, tips right.
+_BANNER_ANSI = {
+    "banner_border": (FAINT,),
+    "banner_title": (AMBER, BOLD),
+    "banner_heading": (AMBER, BOLD),
+    "banner_accent": (AMBER,),
+    "banner_text": (TEXT,),
+    "banner_muted": (MUTED,),
+    "banner_faint": (FAINT,),
+    "plain": (),
+}
+
+
+def render_banner_segments(version, workspace, provider, model, mode,
+                           profile="default", ascii=False, width=88):
+    """Welcome panel as styled segment rows: [[(text, style), ...]].
 
     Layout follows the Claude Code / Hermes class of CLI: a bordered
     panel whose title sits in the top rule, identity + model + cwd on
     the left, getting-started tips on the right, divided by a rule.
+    Segment form lets the full-screen scrollback keep the colors the
+    line REPL paints with ANSI; ``render_banner`` is the ANSI view.
     """
-    w = min(theme.width(), 88)
-    sep = " - " if theme.ascii else " \u00b7 "
-    spark = "*" if theme.ascii else "\u2733"
-    tl, tr, bl, br, hz, vt = ("+", "+", "+", "+", "-", "|") if theme.ascii else ("\u256d", "\u256e", "\u2570", "\u256f", "\u2500", "\u2502")
+    w = max(40, min(int(width), 88))
+    sep = " - " if ascii else " \u00b7 "
+    spark = "*" if ascii else "\u2733"
+    tl, tr, bl, br, hz, vt = ("+", "+", "+", "+", "-", "|") if ascii else ("\u256d", "\u256e", "\u2570", "\u256f", "\u2500", "\u2502")
     title = "%s Styx v%s " % (spark, version)
     top = tl + hz * 2 + title + hz * max(0, w - 4 - len(title)) + tr
-    out = [theme.paint(top, FAINT)]
+    out = [[(top, "banner_border")]]
     if w < 76:
-        rows = ["Welcome to Styx",
-                "%s%s%s%s%s" % (provider, sep, model or "not set", sep, mode),
-                str(workspace),
-                "/help commands  /status session  /exit quit"]
-        for i, row in enumerate(rows):
-            style = (AMBER, BOLD) if i == 0 else (MUTED,)
-            out.append(theme.paint(vt, FAINT) + " " +
-                       theme.paint(_fit(row, w - 4), *style) + " " +
-                       theme.paint(vt, FAINT))
-        out.append(theme.paint(bl + hz * (w - 2) + br, FAINT))
-        return "\n".join(out)
+        rows = [("Welcome to Styx", "banner_title"),
+                ("%s%s%s%s%s" % (provider, sep, model or "not set",
+                                 sep, mode), "banner_muted"),
+                (str(workspace), "banner_muted"),
+                ("/help commands  /status session  /exit quit",
+                 "banner_muted")]
+        for row, style in rows:
+            out.append([(vt, "banner_border"), (" ", "plain"),
+                        (_fit(row, w - 4), style), (" ", "plain"),
+                        (vt, "banner_border")])
+        out.append([(bl + hz * (w - 2) + br, "banner_border")])
+        return out
     left_w = 34
     right_w = w - left_w - 7
     boat = ["          |", "        __|__", "       \\_o_o_/"]
-    left = [("Welcome to Styx", (AMBER, BOLD)), ("", ()),
-            (boat[0], (AMBER,)), (boat[1], (AMBER,)), (boat[2], (AMBER,)),
-            ("     ~~~~~~~~~~~", (FAINT,)),
-            ("%s%s%s" % (model or "not set", sep, provider), (TEXT,)),
-            ("%s mode%s%s" % (mode, sep, profile), (MUTED,)),
-            (str(workspace), (FAINT,))]
-    right = [("Tips for getting started", (AMBER, BOLD)),
-             ("Type a task, or / for commands", (MUTED,)),
-             ("@file adds context, !cmd runs shell", (MUTED,)),
-             ("", ()),
-             ("Session", (AMBER, BOLD)),
-             ("/status  model, mode, context", (MUTED,)),
-             ("/plan    read-only planning", (MUTED,)),
-             ("/exit    quit (ctrl+d)", (MUTED,)),
-             ("? for shortcuts", (FAINT,))]
+    left = [("Welcome to Styx", "banner_title"), ("", "plain"),
+            (boat[0], "banner_accent"), (boat[1], "banner_accent"),
+            (boat[2], "banner_accent"),
+            ("     ~~~~~~~~~~~", "banner_faint"),
+            ("%s%s%s" % (model or "not set", sep, provider),
+             "banner_text"),
+            ("%s mode%s%s" % (mode, sep, profile), "banner_muted"),
+            (str(workspace), "banner_faint")]
+    # No "? for shortcuts" here: that hint lives under the composer
+    # (line REPL) / in the status row (full-screen), exactly once.
+    right = [("Tips for getting started", "banner_heading"),
+             ("Type a task, or / for commands", "banner_muted"),
+             ("@file adds context, !cmd runs shell", "banner_muted"),
+             ("", "plain"),
+             ("Session", "banner_heading"),
+             ("/status  model, mode, context", "banner_muted"),
+             ("/plan    read-only planning", "banner_muted"),
+             ("/rewind  undo to a checkpoint", "banner_muted"),
+             ("/exit    quit (ctrl+d)", "banner_muted")]
     for (ltext, lstyle), (rtext, rstyle) in zip(left, right):
-        lcell = theme.paint(_fit(ltext, left_w), *lstyle) if lstyle else _fit(ltext, left_w)
-        rcell = theme.paint(_fit(rtext, right_w), *rstyle) if rstyle else _fit(rtext, right_w)
-        out.append(theme.paint(vt, FAINT) + " " + lcell + " " +
-                   theme.paint(vt, FAINT) + " " + rcell + " " +
-                   theme.paint(vt, FAINT))
-    out.append(theme.paint(bl + hz * (w - 2) + br, FAINT))
-    return "\n".join(out)
+        out.append([(vt, "banner_border"), (" ", "plain"),
+                    (_fit(ltext, left_w), lstyle), (" ", "plain"),
+                    (vt, "banner_border"), (" ", "plain"),
+                    (_fit(rtext, right_w), rstyle), (" ", "plain"),
+                    (vt, "banner_border")])
+    out.append([(bl + hz * (w - 2) + br, "banner_border")])
+    return out
+
+
+def render_banner(theme, version, workspace, provider, model, mode,
+                  profile="default"):
+    rows = render_banner_segments(
+        version, workspace, provider, model, mode, profile,
+        ascii=theme.ascii, width=min(theme.width(), 88))
+    lines = []
+    for row in rows:
+        lines.append("".join(
+            theme.paint(text, *_BANNER_ANSI.get(style, ()))
+            if _BANNER_ANSI.get(style) else text
+            for text, style in row))
+    return "\n".join(lines)
 
 
 def render_composer_top(theme):
@@ -180,7 +213,9 @@ def render_inline(theme, text):
         out.append(str(text)[pos:match.start()])
         code, bold, italic, label, url = match.groups()
         if code is not None:
-            out.append(theme.paint(code, AMBER)
+            # Inline code is a quiet chip, not an amber shout: amber
+            # is reserved for brand, prompt, and selection.
+            out.append(theme.paint(code, TEXT, CODE_BG)
                        if theme.enabled else code)
         elif bold is not None:
             out.append(theme.paint(bold, TEXT, BOLD)
@@ -416,7 +451,7 @@ def render_slash(theme, rows, selected=None):
             out.append(theme.paint(label, AMBER, BOLD)
                        + theme.paint(desc, TEXT))
         else:
-            out.append(theme.paint(label, AMBER)
+            out.append(theme.paint(label, TEXT)
                        + theme.paint(desc, MUTED))
     return "\n".join(out)
 
@@ -937,6 +972,10 @@ def save_history_entries(path, entries):
 class ScrollLine:
     text: str
     style: str = "plain"
+    # Optional [(text, style), ...] covering ``text`` exactly; used
+    # for pre-styled blocks (welcome banner) so the full-screen
+    # scrollback keeps per-part colors instead of one flat style.
+    segments: object = None
 
 
 @dataclass
@@ -981,11 +1020,19 @@ class FullscreenApp:
     MAX_MODAL_ROWS = 14
     SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 
+    # Modes that change what runs without asking get the amber chip;
+    # the rest stay muted so amber keeps meaning "pay attention".
+    ALERT_MODES = ("plan", "trusted", "accept-edits", "dont-ask",
+                   "bypass")
+
     def __init__(self, slash_commands=None, title="Styx", status="",
-                 history=None, max_scrollback=2000, ascii=False):
+                 history=None, max_scrollback=2000, ascii=False,
+                 mode="", placeholder="Type a task, or / for commands"):
         self.slash_commands = list(slash_commands or [])
         self.title = title
         self.status = status
+        self.mode = str(mode or "")
+        self.placeholder = str(placeholder or "")
         self.max_scrollback = max_scrollback
         self.ascii = ascii
         self.scrollback = []
@@ -995,11 +1042,13 @@ class FullscreenApp:
         self._palette_dismissed = None
         self.scroll_offset = 0     # wrapped rows above the bottom
         self.busy = False
+        self.busy_since = None     # time.monotonic() at turn start
+        self.busy_tokens = None    # cumulative tokens, when known
         self.tick = 0
         self.modal = None
         self._open_line = None     # index of a streaming partial line
         self._wrap_width = None
-        self._wrapped = []         # [(text, style, line_index)]
+        self._wrapped = []         # [(segments, line_index)]
         self._wrap_dirty_from = 0
         self._layout = {}
         self._lock = threading.RLock()
@@ -1016,6 +1065,22 @@ class FullscreenApp:
 
     def append_block(self, text, style="plain"):
         self.append_line(str(text).rstrip("\n"), style)
+
+    def append_styled(self, rows):
+        """Append pre-styled segment rows ([[(text, style), ...]])."""
+        with self._lock:
+            self._open_line = None
+            for row in rows:
+                segments = [(str(text), str(style))
+                            for text, style in row]
+                text = "".join(part for part, _style in segments)
+                style = segments[0][1] if segments else "plain"
+                self.scrollback.append(
+                    ScrollLine(text, style, segments))
+            self._trim_scrollback()
+            self._wrap_dirty_from = min(
+                self._wrap_dirty_from,
+                max(0, len(self.scrollback) - len(rows)))
 
     def append_text(self, text, style="plain"):
         """Streaming append; a trailing partial line stays open."""
@@ -1062,8 +1127,19 @@ class FullscreenApp:
     def set_status(self, status):
         self.status = str(status)
 
-    def set_busy(self, busy):
-        self.busy = bool(busy)
+    def set_mode(self, mode):
+        self.mode = str(mode or "")
+
+    def set_busy(self, busy, tokens=None):
+        busy = bool(busy)
+        if busy and not self.busy:
+            self.busy_since = time.monotonic()
+        if not busy:
+            self.busy_since = None
+            self.busy_tokens = None
+        elif tokens is not None:
+            self.busy_tokens = int(tokens)
+        self.busy = busy
 
     # -- slash palette --------------------------------------------------
     def palette_query(self):
@@ -1311,8 +1387,7 @@ class FullscreenApp:
         editor_rows = self._layout.get("editor_rows", {})
         if y in editor_rows:
             start, _text = editor_rows[y]
-            gutter = 2
-            column = max(0, x - gutter)
+            column = max(0, x - self.EDITOR_GUTTER)
             offset, used = 0, 0
             for char in _text:
                 if used + char_width(char) > column:
@@ -1332,18 +1407,29 @@ class FullscreenApp:
         dirty = self._wrap_dirty_from
         if dirty is None or dirty > len(self.scrollback):
             return
-        keep = [row for row in self._wrapped if row[2] < dirty]
+        keep = [row for row in self._wrapped if row[1] < dirty]
         self._wrapped = keep
         for index in range(dirty, len(self.scrollback)):
             line = self.scrollback[index]
+            if line.segments and \
+                    display_width(line.text) <= width:
+                # Pre-styled row that fits: keep its colors. Wider
+                # than the terminal it wraps flat in its base style.
+                self._wrapped.append((list(line.segments), index))
+                continue
             for part in wrap_display(line.text, width):
-                self._wrapped.append((part, line.style, index))
+                self._wrapped.append(([(part, line.style)], index))
         self._wrap_dirty_from = len(self.scrollback)
+
+    # Composer box geometry: "│ ❯ " on the left (border, space,
+    # prompt mark, space), " │" on the right.
+    EDITOR_GUTTER = 4
+    EDITOR_RIGHT = 2
 
     def _editor_visual(self, width):
         """(rows, cursor_row, cursor_col); rows are (start, text)."""
-        gutter = 2
-        avail = max(4, width - gutter)
+        gutter = self.EDITOR_GUTTER
+        avail = max(4, width - gutter - self.EDITOR_RIGHT)
         rows = []
         cursor_row = cursor_col = 0
         pos = 0
@@ -1380,7 +1466,43 @@ class FullscreenApp:
         with self._lock:
             return self._render_frame(width, height)
 
+    def _box_rules(self, width):
+        """(top_row, bottom_row) segment rows for the composer box.
+
+        The bottom rule carries the permission-mode chip on the
+        right, amber only for modes that change what runs without
+        asking, so the mode is visible where the user types.
+        """
+        if self.ascii:
+            tl, tr, bl, br, hz = "+", "+", "+", "+", "-"
+        else:
+            tl, tr, bl, br, hz = "╭", "╮", "╰", "╯", "─"
+        top = [(tl + hz * (width - 2) + tr, "border")]
+        chip = " %s mode " % self.mode if self.mode else ""
+        if chip and display_width(chip) + 4 <= width:
+            style = "mode_alert" if self.mode in self.ALERT_MODES \
+                else "mode"
+            fill = width - 2 - display_width(chip) - 1
+            bottom = [(bl + hz * fill, "border"), (chip, style),
+                      (hz + br, "border")]
+        else:
+            bottom = [(bl + hz * (width - 2) + br, "border")]
+        return top, bottom
+
+    def _boxed(self, row, width):
+        """Wrap one content row in composer side borders."""
+        vt = "|" if self.ascii else "│"
+        used = sum(display_width(text) for text, _style in row)
+        pad = max(0, width - 4 - used)
+        return [(vt + " ", "border")] + list(row) + \
+            [(" " * pad, "plain"), (" " + vt, "border")]
+
     def _render_frame(self, width, height):
+        # Grammar (Claude Code / Hermes class): scrollback, slash
+        # palette attached to the composer, boxed composer with
+        # placeholder and mode chip, one status row. No permanent
+        # header: identity lives in the welcome banner and the
+        # terminal title, hints live in the status row, once.
         self._sync_palette()
         if width < 40 or height < 8:
             message = "Terminal too small for Styx full-screen " \
@@ -1390,12 +1512,12 @@ class FullscreenApp:
             self._layout = {"page": 1}
             return Frame(rows[:height], None, width, height)
 
-        modal_rows, modal_cursor = [], None
         palette_rows = []
         editor_rows, editor_cursor = [], None
+        modal_rows, modal_cursor = [], None
         if self.modal is not None:
-            modal_rows, modal_cursor = self._modal_visual(width)
-            bottom = modal_rows
+            inner, modal_cursor = self._modal_visual(width - 4)
+            modal_rows = [self._boxed(row, width) for row in inner]
         else:
             matches = self.palette_matches()
             if matches:
@@ -1406,9 +1528,11 @@ class FullscreenApp:
                 for offset, (name, desc) in enumerate(visible):
                     index = start + offset
                     marker = "▸" if not self.ascii else ">"
-                    label = "%s %-14s %s" % (
-                        marker if index == self.palette_selected else " ",
-                        name, desc)
+                    # Indented to sit inside the composer's left
+                    # border line, attached to its top rule.
+                    label = "  %s %-14s %s" % (
+                        marker if index == self.palette_selected
+                        else " ", name, desc)
                     label = label + " " * max(
                         0, width - display_width(label))
                     style = "palette_selected" \
@@ -1425,16 +1549,27 @@ class FullscreenApp:
             mark = "> " if self.ascii else "❯ "
             for offset, (start, chunk) in enumerate(shown):
                 gutter = mark if view_start + offset == 0 else "  "
-                editor_rows.append((start, chunk, [
-                    (gutter, "prompt"), (chunk, "editor")]))
+                if not self.editor.text and offset == 0 and \
+                        self.placeholder:
+                    content = [(gutter, "prompt"),
+                               (truncate_display(
+                                   self.placeholder,
+                                   width - self.EDITOR_GUTTER
+                                   - self.EDITOR_RIGHT),
+                                "placeholder")]
+                else:
+                    content = [(gutter, "prompt"), (chunk, "editor")]
+                editor_rows.append((start, chunk,
+                                    self._boxed(content, width)))
             editor_cursor = (cursor_row - view_start, cursor_col)
-            bottom = [row for _index, row in palette_rows]
 
-        separator = [("─" * width if not self.ascii else "-" * width,
-                      "separator")]
-        status_row = [(self._status_text(width), "statusbar")]
-        fixed = 1 + len(bottom) + 1 + \
-            (0 if self.modal is not None else len(editor_rows)) + 1
+        top_rule, bottom_rule = self._box_rules(width)
+        if self.modal is not None:
+            box_rows = [top_rule] + modal_rows + [bottom_rule]
+        else:
+            box_rows = [top_rule] + \
+                [row for _s, _c, row in editor_rows] + [bottom_rule]
+        fixed = len(palette_rows) + len(box_rows) + 1
         scroll_height = max(1, height - fixed)
         self._ensure_wrapped(width)
         total = len(self._wrapped)
@@ -1443,66 +1578,84 @@ class FullscreenApp:
         end = total - self.scroll_offset
         start = max(0, end - scroll_height)
         visible = self._wrapped[start:end]
-        rows = [[(self._header_text(width), "header")]]
-        rows += [[(text, style)] for text, style, _i in visible]
+        rows = [list(segments) for segments, _i in visible]
         rows += [[] for _ in range(scroll_height - len(visible))]
-        rows += bottom
-        rows.append(separator)
         layout = {"page": max(1, scroll_height - 1),
                   "palette_rows": {}, "editor_rows": {}}
-        first_palette_y = 1 + scroll_height
-        for offset, (index, _row) in enumerate(palette_rows):
-            layout["palette_rows"][first_palette_y + offset] = index
+        for offset, (index, row) in enumerate(palette_rows):
+            layout["palette_rows"][scroll_height + offset] = index
+            rows.append(row)
+        rows += box_rows
         cursor = None
         if self.modal is not None:
             if modal_cursor is not None:
-                cursor = (1 + scroll_height + modal_cursor[0],
-                          modal_cursor[1])
+                cursor = (scroll_height + 1 + modal_cursor[0],
+                          modal_cursor[1] + 2)
         else:
-            editor_y = 1 + scroll_height + len(palette_rows) + 1
-            for offset, (start_pos, chunk, row) in enumerate(editor_rows):
+            editor_y = scroll_height + len(palette_rows) + 1
+            for offset, (start_pos, chunk, _row) in \
+                    enumerate(editor_rows):
                 layout["editor_rows"][editor_y + offset] = \
                     (start_pos, chunk)
-                rows.append(row)
             cursor = (editor_y + editor_cursor[0],
                       min(width - 1, editor_cursor[1]))
-        rows.append(status_row)
+        rows.append(self._status_segments(width))
         rows = rows[:height]
         while len(rows) < height:
             rows.append([])
         self._layout = layout
         return Frame(rows, cursor, width, height)
 
-    def _header_text(self, width):
-        hints = "Alt+Enter newline · / palette · PgUp scroll · " \
-                "Ctrl+D exit"
-        if self.ascii:
-            hints = "Alt+Enter newline - / palette - PgUp scroll" \
-                    " - Ctrl+D exit"
-        title = self.title
-        if display_width(title) + 3 + display_width(hints) <= width:
-            gap = width - display_width(title) - display_width(hints)
-            return title + " " * gap + hints
-        title = truncate_display(title, width)
-        return title + " " * max(0, width - display_width(title))
+    @staticmethod
+    def _elapsed_text(seconds):
+        seconds = max(0, int(seconds))
+        if seconds < 60:
+            return "%ds" % seconds
+        return "%dm %02ds" % (seconds // 60, seconds % 60)
 
-    def _status_text(self, width):
-        left = self.status or "ready"
+    def _status_segments(self, width):
+        """One status row: state left, single hint right.
+
+        Idle: session status (model, mode, context, cost, tokens)
+        left, "? for shortcuts" right. Busy: spinner, elapsed, and
+        the interrupt key left; session status right, truncated to
+        fit. Scroll and modal notes replace the hint.
+        """
+        sep = " - " if self.ascii else " · "
+        if self.scroll_offset:
+            right = "scrolled +%d rows%sPgDn follows" % (
+                self.scroll_offset, sep)
+        elif self.modal is not None:
+            right = "modal prompt"
+        elif self.busy:
+            right = self.status or ""
+        else:
+            right = "? for shortcuts"
         if self.busy:
             spinner = self.SPINNER[self.tick % len(self.SPINNER)] \
                 if not self.ascii else "*"
-            left = "%s working · %s" % (spinner, left)
-        right = ""
-        if self.scroll_offset:
-            right = "scrolled +%d rows · PgDn follows" % self.scroll_offset
-        elif self.modal is not None:
-            right = "modal prompt"
-        if right and display_width(left) + 3 + \
-                display_width(right) <= width:
-            gap = width - display_width(left) - display_width(right)
-            return left + " " * gap + right
-        left = truncate_display(left, width)
-        return left + " " * max(0, width - display_width(left))
+            elapsed = self._elapsed_text(
+                time.monotonic() - self.busy_since) \
+                if self.busy_since is not None else "0s"
+            left = [(spinner + " ", "spinner"),
+                    ("working%s%s%sctrl+c to interrupt"
+                     % (sep, elapsed, sep), "statusbar")]
+            if self.busy_tokens:
+                left.append(("%s{:,} tok".format(self.busy_tokens)
+                             % sep, "statusbar"))
+        else:
+            left = [(self.status or "ready", "statusbar")]
+        left_width = sum(display_width(text) for text, _s in left)
+        if right and left_width + 3 + display_width(right) > width:
+            room = width - left_width - 3
+            right = truncate_display(right, room) if room >= 8 else ""
+        if not right:
+            text = "".join(part for part, _s in left)
+            if display_width(text) > width:
+                return [(truncate_display(text, width), "statusbar")]
+            return left
+        gap = width - left_width - display_width(right)
+        return left + [(" " * gap, "plain"), (right, "hint")]
 
     def _modal_visual(self, width):
         modal = self.modal
@@ -1528,10 +1681,18 @@ class FullscreenApp:
             rows.append([(truncate_display(labels, width), "modal_choice")])
         else:
             text = modal.editor.text
+            # Window the input so the cursor stays inside the box
+            # on long answers instead of pushing the border out.
+            room = max(4, width - 2)
+            shown, shown_cursor = text, modal.editor.cursor
+            if display_width(text) > room:
+                start = max(0, modal.editor.cursor - room + 1)
+                shown = text[start:start + room]
+                shown_cursor = modal.editor.cursor - start
             rows.append([("❯ " if not self.ascii else "> ", "prompt"),
-                         (text, "editor")])
+                         (shown, "editor")])
             cursor = (len(rows) - 1,
-                      2 + display_width(text[:modal.editor.cursor]))
+                      2 + display_width(shown[:shown_cursor]))
         return rows, cursor
 
     def frame_text(self, width=100, height=32):
@@ -1611,12 +1772,20 @@ class FullscreenSession:
     the clear-editor key.
     """
 
+    # Color hierarchy: amber (1/2) is brand, prompt, spinner, and
+    # selection only; body text is white (3), chrome and hints are
+    # dim white (4), errors red (5), selection amber on black (6),
+    # user rows white on black (7).
     STYLE_PAIRS = {
         "header": 1, "prompt": 2, "user": 7, "assistant": 3,
         "tool": 3, "status": 4, "statusbar": 4, "error": 5, "palette": 4,
         "palette_selected": 6, "separator": 4, "editor": 0,
         "plain": 0, "modal": 0, "modal_title": 2,
-        "modal_choice": 3,
+        "modal_choice": 3, "border": 4, "placeholder": 4,
+        "mode": 4, "mode_alert": 1, "hint": 4, "spinner": 1,
+        "banner_border": 4, "banner_title": 1, "banner_heading": 1,
+        "banner_accent": 1, "banner_text": 3, "banner_muted": 4,
+        "banner_faint": 4,
     }
 
     def __init__(self, app, mouse=True, window=None, curses_module=None,
@@ -1631,6 +1800,8 @@ class FullscreenSession:
         self._saved_stdout = None
         self._draw_lock = threading.RLock()
         self._colors = False
+        self._ticker_stop = None
+        self._ticker_thread = None
 
     # -- lifecycle ------------------------------------------------------
     def start(self):
@@ -1661,7 +1832,7 @@ class FullscreenSession:
                         (3, curses.COLOR_WHITE, -1),
                         (4, curses.COLOR_WHITE, -1),
                         (5, curses.COLOR_RED, -1),
-                        (6, curses.COLOR_BLACK, curses.COLOR_YELLOW),
+                        (6, curses.COLOR_YELLOW, curses.COLOR_BLACK),
                         (7, curses.COLOR_WHITE, curses.COLOR_BLACK),
                     ]
                     for number, fg, bg in pairs:
@@ -1675,6 +1846,14 @@ class FullscreenSession:
                 except Exception:
                     self.mouse = False
             self._write_tty("\033[?2004h")  # bracketed paste on
+            if self._owns_window and self.app.title:
+                # Identity lives in the terminal title, not a
+                # permanent header row inside the frame.
+                try:
+                    os.write(1, ("\033]0;%s\007" % self.app.title)
+                             .encode("utf-8", "replace"))
+                except OSError:
+                    pass
         except Exception:
             self.close()
             raise
@@ -1690,6 +1869,7 @@ class FullscreenSession:
         if not self._started and self.window is None:
             return
         self._started = False
+        self._stop_ticker()
         curses = self._curses
         if curses is None:
             return
@@ -1738,10 +1918,15 @@ class FullscreenSession:
             if pair:
                 attr |= curses.color_pair(pair)
         if style in ("header", "prompt", "user", "modal_title",
-                     "palette_selected", "modal_choice"):
+                     "palette_selected", "modal_choice", "spinner",
+                     "mode_alert", "banner_title", "banner_heading"):
             attr |= curses.A_BOLD
-        if style in ("status", "statusbar", "separator", "palette"):
+        if style in ("status", "statusbar", "separator", "palette",
+                     "border", "placeholder", "mode", "hint",
+                     "banner_border", "banner_muted", "banner_faint"):
             attr |= curses.A_DIM
+        if style == "placeholder":
+            attr |= getattr(curses, "A_ITALIC", 0)
         return attr
 
     def draw(self):
@@ -1990,6 +2175,39 @@ class FullscreenSession:
     def set_status(self, status):
         self.app.set_status(status)
 
-    def set_busy(self, busy):
-        self.app.set_busy(busy)
+    def set_mode(self, mode):
+        self.app.set_mode(mode)
+
+    def set_busy(self, busy, tokens=None):
+        self.app.set_busy(busy, tokens=tokens)
+        if busy:
+            self._start_ticker()
+        else:
+            self._stop_ticker()
         self.draw()
+
+    # While a turn runs, a ticker keeps the spinner and elapsed
+    # clock moving even when the model is silent; draws are
+    # serialized by the draw lock and paused under a modal, where
+    # the modal loop owns the screen.
+    def _start_ticker(self):
+        if not self._started or self._ticker_thread is not None:
+            return
+        stop = threading.Event()
+        self._ticker_stop = stop
+
+        def run():
+            while not stop.wait(0.25):
+                if self.app.busy and self.app.modal is None:
+                    self.app.tick += 1
+                    self.draw()
+
+        self._ticker_thread = threading.Thread(
+            target=run, name="styx-tui-ticker", daemon=True)
+        self._ticker_thread.start()
+
+    def _stop_ticker(self):
+        if self._ticker_stop is not None:
+            self._ticker_stop.set()
+        self._ticker_stop = None
+        self._ticker_thread = None

@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import types
 import unittest
 
@@ -14,8 +15,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "src"))
 from styx_harness.tui import (
     FullscreenApp, FullscreenSession, Modal, PromptEditor,
     display_width, fullscreen_available, fullscreen_unavailable_reason,
-    load_history, parse_escape_sequence, save_history_entries,
-    truncate_display, wrap_display)
+    load_history, parse_escape_sequence, render_banner_segments,
+    save_history_entries, truncate_display, wrap_display)
 
 REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 COMMANDS = [("/help", "show slash help"), ("/memory", "memory"),
@@ -214,14 +215,89 @@ class AppTests(unittest.TestCase):
         frame = app.render_frame(100, 24)
         self.assertEqual(len(frame.rows), 24)
         text = frame.text()
-        self.assertIn("Alt+Enter newline", text)
+        # No permanent header hints; identity is banner + title.
+        self.assertNotIn("Alt+Enter newline", text)
         self.assertIn("working", text)
+        self.assertIn("ctrl+c to interrupt", text)
         self.assertIn("mock/demo", text)
         self.assertIn("❯", text)
         self.assertIsNotNone(frame.cursor)
         small = app.render_frame(30, 6)
         self.assertIn("too small", small.text())
         self.assertIsNone(small.cursor)
+
+    def test_composer_box_placeholder_mode_chip_and_single_hint(self):
+        app = make_app(mode="ask")
+        app.append_styled(render_banner_segments(
+            "0.21.0", "/ws", "mock", "demo", "ask"))
+        frame = app.render_frame(100, 26)
+        text = frame.text()
+        lines = text.split("\n")
+        # Boxed composer: rounded rules, side borders, placeholder.
+        self.assertTrue(any(line.startswith("╭─") and
+                            line.rstrip().endswith("╮")
+                            for line in lines[-5:]))
+        self.assertIn("│ ❯ Type a task, or / for commands", text)
+        self.assertIn("ask mode ─╯", text)
+        # The shortcut hint appears exactly once in the whole frame.
+        self.assertEqual(text.count("? for shortcuts"), 1)
+        # Banner kept its per-part styles in the scrollback.
+        styles = {style for row in frame.rows
+                  for _text, style in row}
+        self.assertIn("banner_title", styles)
+        self.assertIn("banner_border", styles)
+        self.assertIn("placeholder", styles)
+        # Cursor sits on the placeholder's first cell.
+        self.assertEqual(frame.cursor[1], 4)
+        # Non-default modes get the alert chip style.
+        app.set_mode("plan")
+        frame = app.render_frame(100, 26)
+        chip = [style for row in frame.rows for seg, style in row
+                if "plan mode" in seg]
+        self.assertEqual(chip, ["mode_alert"])
+        # Typing replaces the placeholder (the banner tip keeps the
+        # same words, so check the style, not the text).
+        type_text(app, "hi")
+        frame = app.render_frame(100, 26)
+        self.assertNotIn("placeholder",
+                         {style for row in frame.rows
+                          for _text, style in row})
+        self.assertIn("│ ❯ hi", frame.text())
+
+    def test_palette_attached_to_composer_top_rule(self):
+        app = make_app(mode="ask")
+        type_text(app, "/m")
+        frame = app.render_frame(80, 20)
+        lines = frame.text().split("\n")
+        palette_y = [y for y, line in enumerate(lines)
+                     if "/model" in line][0]
+        self.assertTrue(lines[palette_y + 1].startswith("╭─"))
+        self.assertIn("│ ❯ /m", lines[palette_y + 2])
+
+    def test_busy_status_elapsed_tokens_and_status_right(self):
+        app = make_app(mode="ask")
+        app.set_busy(True, tokens=1240)
+        app.busy_since = time.monotonic() - 75
+        text = app.frame_text(100, 20)
+        self.assertIn("working · 1m 15s · ctrl+c to interrupt", text)
+        self.assertIn("1,240 tok", text)
+        self.assertIn("mock/demo", text)
+        app.set_busy(False)
+        self.assertIsNone(app.busy_since)
+        self.assertIn("? for shortcuts", app.frame_text(100, 20))
+
+    def test_modal_inside_composer_box(self):
+        app = make_app(mode="ask")
+        app.open_modal(Modal(
+            kind="choice", title="Approval required (high risk)",
+            body=["rm -rf build"],
+            choices=[("1", "yes", True), ("2", "no", False)]))
+        lines = app.frame_text(80, 20).split("\n")
+        title_y = [y for y, line in enumerate(lines)
+                   if "Approval required" in line][0]
+        self.assertTrue(lines[title_y - 1].startswith("╭─"))
+        self.assertTrue(lines[title_y].startswith("│ "))
+        self.assertTrue(lines[title_y].rstrip().endswith("│"))
 
     def test_modal_choice_and_text(self):
         app = make_app()
@@ -264,7 +340,8 @@ class AppTests(unittest.TestCase):
         app.editor.set_text("hello world")
         app.render_frame(80, 20)
         editor_y = list(app._layout["editor_rows"])[0]
-        app.handle_mouse(editor_y, 2 + 5, "click")
+        # Composer gutter is "│ ❯ " (4 cells) inside the box.
+        app.handle_mouse(editor_y, 4 + 5, "click")
         self.assertEqual(app.editor.cursor, 5)
 
     def test_paste_and_escape_parsing(self):

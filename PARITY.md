@@ -207,7 +207,7 @@ editor, xterm, panels, palette). Final audit counts are below.
 
 | Capability | Styx stage | Status |
 |---|---|---|
-| Interactive terminal session (REPL/TUI) | 0 basic run, 1 full REPL, 6 status/palette | partial: styx repl with status line, slash palette, approval diff cards; line-based, no full-screen TUI |
+| Interactive terminal session (REPL/TUI) | 0 basic run, 1 full REPL, 6 status/palette, 20 full-screen TUI, 26 grammar | partial: line REPL plus opt-in full-screen curses TUI (boxed composer with placeholder and mode chip, attached slash palette, busy elapsed/interrupt status, modal approvals, mouse, bracketed paste); no ghost-text autocomplete, no mid-turn steering queue |
 | Streaming output | 0 | done |
 | Native tool use: read, edit exact-replace, write, glob, grep, bash | 0 | done |
 | Parallel tool calls | 0 | done (read batches) |
@@ -226,7 +226,7 @@ editor, xterm, panels, palette). Final audit counts are below.
 | Instruction hierarchy (project/user/local files) | 2 | done: capped chain, trust-gated project/local, just-in-time subdirectory files |
 | Auto-memory | 2 bounded + inbox, 4 reflection | done: bounded MEMORY.md/USER.md frozen snapshot, staged inbox approval, background reflection (off, manual, auto) into the unified inbox, curator with ledger and rollback; cap overflow stages a visible consolidation proposal |
 | Compaction with re-injection from disk | 2 | done: prune then extractive summarize, task/plan/files re-injected, event recorded |
-| Checkpoints and rewind | 1 | done: shadow git, files-only restore |
+| Checkpoints and rewind | 1 checkpoints, 25 conversation rewind | done: shadow git, `/rewind` picker restores code, conversation, both, or summary; points same-session/resumed only |
 | Settings scopes | 1 | done: user, project, local, trust gating, config explain |
 | Background sessions | 3 | done: detached subprocess supervisor, durable state, heartbeat, stall detection, list/status/output/cancel, completion event |
 | Worktree isolation | 3 | done: git worktree at HEAD or labelled copy fallback, diff summary, explicit merge-back with conflict refusal, cleanup when unchanged |
@@ -326,10 +326,11 @@ crash-resumable subagents/background, voice seam. 403 tests.
 
 Partial rows and exact reasons:
 
-- Interactive terminal session: the REPL is line-based with a
-  status line, slash palette, and approval diff cards, but there
-  is no full-screen TUI. The desktop IDE covers the visual
-  surface; a TUI is not claimed.
+- Interactive terminal session: line REPL plus opt-in
+  full-screen TUI (Stage 20, grammar aligned Stage 26). Still
+  partial: no ghost-text autocomplete, no mid-turn steering
+  queue, full-screen is opt-in (`styx tui` / `repl
+  --fullscreen`) and unavailable on Windows (line REPL fallback).
 - Sandbox: bubblewrap is verified on Linux; the macOS
   sandbox-exec profile is generated and unit-tested but has not
   been run on macOS in this environment.
@@ -556,3 +557,27 @@ wall-clock bound that flaked CI on windows-latest (39.78s
 runner stall, semantics passing). Competitor baseline:
 Claude Code 2.1.348 unchanged, Hermes moved to v1.0.5
 (16 Dec 2026); see PARITY-LATEST.md.
+
+Stage 26 full-screen TUI grammar (17 Dec 2026, 0.21.0): closes
+the looks deltas recorded in Stage 25. No permanent header row
+(identity in the welcome banner and terminal title); boxed
+composer with placeholder and permission-mode chip in the
+bottom rule (amber only for plan/trusted/accept-edits/dont-ask);
+slash palette attached to the composer top rule; busy status
+shows spinner, elapsed, ctrl+c interrupt, and tokens when
+known, animated by a ticker thread while a turn runs; the
+"? for shortcuts" hint appears exactly once (status row /
+composer bottom, removed from the banner); welcome banner
+keeps per-part colors in the full-screen scrollback via styled
+segment rows; amber reserved for brand, prompt, spinner, and
+selection (palette selection is amber-on-black, inline code is
+a quiet chip, unselected slash names are body text). Modal
+approvals render inside the same box. Evidence:
+evidence/tui-grammar-0.21.0.png (rendered from real frame
+segments, personally inspected), 4 new tests in
+unit/test_tui_fullscreen.py. Honest limits: no ghost-text
+autocomplete, no steering queue, banner rows wider than the
+terminal wrap flat, competitors not installed on the VM so no
+live side-by-side reference screenshot this run. Competitor
+baseline unchanged: Claude Code 2.1.348, Hermes v1.0.5
+(GitHub releases API, 17 Dec 2026); see PARITY-LATEST.md.

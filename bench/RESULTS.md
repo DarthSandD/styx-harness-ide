@@ -313,3 +313,26 @@ proof of function). Versions: Styx 0.20.0; Claude Code baseline
 2.1.348 (installed locally 2.1.346), Hermes baseline moved to
 v1.0.5 on 16 Dec 2026 (installed locally older); competitors
 not rerun (route down for model cells).
+
+## Stage 26 rerun (2026-12-17 Asia/Jakarta, Styx 0.21.0, local cells only)
+
+Route probes against local 9Router http://127.0.0.1:20128:
+router down on arrival (connection refused), restarted from
+~/workspace/9router-local/start-local.sh, GET /v1/models 200
+(54 models). Chat cx/gpt-6-luna 503 in 9.14s (Codex OAuth
+route still dead, upstream 401); chat
+cbai/deepseek-v4.1-flash timed out at 75.08s twice. Model
+cells unrunnable; no model movement claimed. Last full
+same-task score remains Styx 11/12, Claude Code 12/12,
+Hermes 6/12 (Stage 9 bench, older competitor versions).
+
+Affected local cells: `startup` pass, Styx --version median
+0.237s (n=5, min 0.208 max 0.242), --help median 0.225s
+(n=3), in line with earlier ~0.2s figures; Claude Code
+(installed 2.1.346) 0.012s, Hermes (installed older build)
+0.336s. `capability_probes` pass, Styx 19/19 probes true
+(help-text scan, not proof of function); Claude Code 10/19,
+Hermes 11/19 on the same probe set. Versions: Styx 0.21.0;
+Claude Code baseline 2.1.348 and Hermes baseline v1.0.5
+re-checked via the GitHub releases API on 17 Dec 2026, no
+movement; competitors not rerun on model cells (route down).

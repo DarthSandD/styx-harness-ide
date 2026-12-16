@@ -681,3 +681,52 @@ claimed. CI on 0.19.0 was red only on windows-latest python
 3.12: delegation budget test wall bound 39.78s vs 20s with all
 semantic assertions passing (runner stall, not budget failure);
 bound removed in 0.20.0.
+
+## Addendum 2026-12-17: Stage 26 full-screen TUI grammar
+
+Landed in the 17 Dec 2026 parity run (0.21.0): closes the
+looks deltas recorded at Stage 25. Full-screen frame is now
+scrollback, slash palette attached to the composer top rule,
+boxed composer (placeholder, permission-mode chip in the
+bottom rule, amber only for plan/trusted/accept-edits/
+dont-ask), one status row; the permanent header row and its
+hints are gone (identity in banner + terminal title). Busy
+status shows spinner, elapsed, ctrl+c interrupt, and tokens
+when known, animated by a ticker thread while a turn runs.
+"? for shortcuts" appears exactly once. Welcome banner keeps
+per-part colors in the scrollback via styled segment rows.
+Amber reserved for brand/prompt/spinner/selection; palette
+selection amber-on-black, inline code a quiet chip. Modals
+render inside the composer box. Interactive-terminal row
+stays partial: no ghost-text autocomplete, no mid-turn
+steering queue, full-screen opt-in and unavailable on
+Windows. Evidence: evidence/tui-grammar-0.21.0.png (three
+states rendered from real frame segments, personally
+inspected; evidence font lacks the braille spinner glyph,
+drawn with a fallback font), 4 new tests in
+tests/unit/test_tui_fullscreen.py. Neither competitor is
+installed on the VM, so no live side-by-side reference
+screenshot was possible this run; grammar follows the
+documented Claude Code / Hermes layout from earlier audits.
+
+Version watch this run: Claude Code still 2.1.348 latest
+stable and Hermes still v1.0.5 (GitHub releases API, 17 Dec
+2026; unauthenticated API was rate-limited, checked via
+authenticated gh api); no baseline movement. CI on Stage 25
+HEAD was green on ubuntu/macos/windows (run 49815348342).
+npm `styx-harness` latest is still 0.14.0; publishing stays
+behind Darren's staged approval/security-key gate.
+
+Benchmark this run (bench/RESULTS.md Stage 26 rerun): local
+cells only. 9Router down on arrival, restarted; Codex OAuth
+model cx/gpt-6-luna 503 (dead, upstream 401), fallback
+cbai/deepseek-v4.1-flash timed out at 75s twice, so model
+cells unrunnable, no model movement claimed. Startup median
+0.237s, capability probes 19/19.
+
+Remaining ranked gaps: publish/auto-update (Darren gate),
+desktop rewind-to-message and desktop looks pass, agent
+teams/cross-session messaging, advisor consult, dynamic
+workflow scripts, natural-language cron, model-written
+compaction, ghost-text autocomplete and steering queue in
+the TUI, scorecard re-tag audit (counts above are stale).
