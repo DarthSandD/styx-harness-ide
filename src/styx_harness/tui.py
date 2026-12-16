@@ -34,8 +34,12 @@ def tui_enabled(stream=None) -> bool:
 
 
 class Theme:
-    def __init__(self, enabled=None):
+    def __init__(self, enabled=None, ascii=None):
         self.enabled = tui_enabled() if enabled is None else enabled
+        if ascii is None:
+            encoding = (getattr(sys.stdout, "encoding", "") or "").lower()
+            ascii = "utf" not in encoding
+        self.ascii = ascii
 
     def paint(self, text, *codes):
         if not self.enabled:
@@ -49,23 +53,25 @@ class Theme:
 def render_banner(theme, version, workspace, provider, model, mode,
                   profile="default"):
     w = theme.width()
-    title = "✳ Styx %s" % version
+    title = ("%s Styx %s" % ("*" if theme.ascii else "✳", version))
     lines = [
         title,
         "",
-        "  %s · %s" % (provider, model or "not set"),
+        "  %s - %s" % (provider, model or "not set") if theme.ascii else "  %s · %s" % (provider, model or "not set"),
         "  %s" % workspace,
-        "  mode %s · profile %s" % (mode, profile),
+        "  mode %s - profile %s" % (mode, profile) if theme.ascii else "  mode %s · profile %s" % (mode, profile),
         "",
-        "  /help commands · Tab completes slash · \\ continues a line",
-        "  Ctrl-C interrupt · Ctrl-D exit · approvals are exact",
+        "  /help commands - Tab completes slash - \\ continues" if theme.ascii else "  /help commands · Tab completes slash · \\ continues a line",
+        "  Ctrl-C interrupt - Ctrl-D exit - approvals exact" if theme.ascii else "  Ctrl-C interrupt · Ctrl-D exit · approvals are exact",
     ]
     inner = w - 4
-    out = ["╭" + "─" * (w - 2) + "╮"]
+    tl, tr, bl, br, hz, vt = ("+", "+", "+", "+", "-", "|") \
+        if theme.ascii else ("╭", "╮", "╰", "╯", "─", "│")
+    out = [tl + hz * (w - 2) + tr]
     for i, line in enumerate(lines):
         text = ("  " + line) if i == 0 else line
-        out.append("│ " + text[:inner].ljust(inner) + " │")
-    out.append("╰" + "─" * (w - 2) + "╯")
+        out.append(vt + " " + text[:inner].ljust(inner) + " " + vt)
+    out.append(bl + hz * (w - 2) + br)
     rendered = "\n".join(out)
     if theme.enabled:
         rendered = rendered.replace(title, theme.paint(title, AMBER, BOLD), 1)
@@ -74,18 +80,19 @@ def render_banner(theme, version, workspace, provider, model, mode,
 
 def render_prompt(theme):
     # \001/\002 keep readline width math correct around ANSI.
+    mark = ">" if theme.ascii else "❯"
     if theme.enabled:
-        return "\001" + AMBER + BOLD + "\002❯\001" + RESET + "\002 "
-    return "❯ "
+        return "\001" + AMBER + BOLD + "\002" + mark + "\001" + RESET + "\002 "
+    return mark + " "
 
 
 def render_user(theme, text):
-    return theme.paint("❯ ", AMBER, BOLD) + text
+    return theme.paint(("> " if theme.ascii else "❯ "), AMBER, BOLD) + text
 
 
 def render_assistant(theme, text):
     lines = str(text).splitlines() or [""]
-    head = theme.paint("⏺ ", AMBER) + lines[0]
+    head = theme.paint(("* " if theme.ascii else "⏺ "), AMBER) + lines[0]
     rest = ["  " + line for line in lines[1:]]
     return "\n".join([head] + rest)
 
@@ -100,14 +107,14 @@ def _tool_subject(name, args):
 
 def render_tool_card(theme, name, args=None, ok=None, summary=""):
     subject = _tool_subject(name, args)
-    label = theme.paint("⏺ %s" % name, CYAN, BOLD)
+    label = theme.paint(("* %s" if theme.ascii else "⏺ %s") % name, CYAN, BOLD)
     if subject:
         label += theme.paint("(%s)" % subject, DIM)
     if ok is None:
         return label
-    mark = theme.paint("✓", GREEN) if ok else theme.paint("✗", RED)
+    mark = theme.paint("ok" if theme.ascii else "✓", GREEN) if ok else theme.paint("x" if theme.ascii else "✗", RED)
     tail = (" " + summary[:110]) if summary else ""
-    return "  ⎿ %s%s" % (mark, tail)
+    return ("  -> %s%s" if theme.ascii else "  ⎿ %s%s") % (mark, tail)
 
 
 def render_diff(theme, diff, limit=60):
@@ -130,25 +137,26 @@ def render_diff(theme, diff, limit=60):
 def render_approval(theme, command_or_key, cwd, risk, reasons,
                     detail=None):
     w = theme.width()
-    out = [theme.paint("╭─ Approval required (%s risk)" % risk, AMBER, BOLD)]
+    vt = "|" if theme.ascii else "│"
+    out = [theme.paint(("+-- Approval required (%s risk)" if theme.ascii else "╭─ Approval required (%s risk)") % risk, AMBER, BOLD)]
     detail = detail or {}
     if detail.get("subagent"):
-        out.append("│ From: %s" % detail["subagent"])
+        out.append(vt + " From: %s" % detail["subagent"])
     if detail.get("tool"):
-        out.append("│ Tool: %s%s" % (
+        out.append(vt + " Tool: %s%s" % (
             detail["tool"],
             ("  " + detail["path"]) if detail.get("path") else ""))
-    out.append("│ " + theme.paint(str(command_or_key)[:w - 4], BOLD))
-    out.append(theme.paint("│ %s" % cwd, DIM))
+    out.append(vt + " " + theme.paint(str(command_or_key)[:w - 4], BOLD))
+    out.append(theme.paint(vt + " %s" % cwd, DIM))
     if reasons:
-        out.append("│ Why: %s" % "; ".join(reasons))
+        out.append(vt + " Why: %s" % "; ".join(reasons))
     if detail.get("diff"):
-        out.append("│")
+        out.append(vt)
         for line in render_diff(theme, detail["diff"]).splitlines():
-            out.append("│ " + line)
+            out.append(vt + " " + line)
     out.append(theme.paint(
-        "│ Approving covers this exact command or key only.", DIM))
-    out.append(theme.paint("╰─", AMBER))
+        vt + " Approving covers this exact command or key only.", DIM))
+    out.append(theme.paint("+--" if theme.ascii else "╰─", AMBER))
     return "\n".join(out)
 
 
@@ -175,7 +183,7 @@ class StreamPrinter:
         if not text:
             return
         if not self.started:
-            self.stream.write("\n" + self.theme.paint("⏺ ", AMBER))
+            self.stream.write("\n" + self.theme.paint("* " if self.theme.ascii else "⏺ ", AMBER))
             self.started = True
         self.any = True
         self.stream.write(text)

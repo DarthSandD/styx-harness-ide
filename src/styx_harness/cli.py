@@ -3310,11 +3310,6 @@ def _dispatch(args) -> int:
 
 
 def main(argv=None) -> int:
-    for stream in (sys.stdout, sys.stderr):
-        try:
-            stream.reconfigure(encoding="utf-8", errors="replace")
-        except Exception:
-            pass
     args = build_parser().parse_args(argv)
     return _dispatch(args)
 
