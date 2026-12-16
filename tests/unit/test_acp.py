@@ -454,7 +454,11 @@ class TestAcpCli(unittest.TestCase):
         self.assertEqual(args.permission_mode, "ask")
 
     def test_cli_stdio_stdout_is_protocol_only(self):
-        repo = os.path.join(os.path.dirname(__file__), "..", "..")
+        # Absolute: the subprocess runs with cwd=tmp, so a relative
+        # PYTHONPATH would not resolve (Windows CI has no installed
+        # styx_harness to fall back on).
+        repo = os.path.abspath(
+            os.path.join(os.path.dirname(__file__), "..", ".."))
         with tempfile.TemporaryDirectory() as tmp:
             workspace = os.path.join(tmp, "ws")
             os.makedirs(workspace)
@@ -485,13 +489,30 @@ class TestAcpCli(unittest.TestCase):
                     lines.put(line)
 
             threading.Thread(target=pump, daemon=True).start()
+            stderr_lines = []
+
+            def pump_stderr():
+                while True:
+                    line = proc.stderr.readline()
+                    if not line:
+                        break
+                    stderr_lines.append(line)
+
+            threading.Thread(target=pump_stderr, daemon=True).start()
             try:
                 def rpc(payload):
                     proc.stdin.write(json.dumps(payload) + "\n")
                     proc.stdin.flush()
                     seen = []
                     while True:
-                        line = lines.get(timeout=30)
+                        try:
+                            line = lines.get(timeout=30)
+                        except queue.Empty:
+                            raise AssertionError(
+                                "no ACP response to %s; proc poll=%s; "
+                                "stderr: %s" % (
+                                    payload.get("method"), proc.poll(),
+                                    "".join(stderr_lines)[-2000:]))
                         message = json.loads(line)  # stdout purity
                         seen.append(message)
                         if message.get("id") == payload["id"]:
