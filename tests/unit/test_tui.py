@@ -13,8 +13,8 @@ from styx_harness.tui import (
 
 class TuiTests(unittest.TestCase):
     def setUp(self):
-        self.plain = Theme(enabled=False)
-        self.color = Theme(enabled=True)
+        self.plain = Theme(enabled=False, ascii=False)
+        self.color = Theme(enabled=True, ascii=False)
 
     def test_banner_box_and_facts(self):
         text = render_banner(self.plain, "0.14.0", "/ws", "mock",
