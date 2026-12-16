@@ -137,7 +137,13 @@ class AcpServer:
         permission responses while a prompt is in flight.
         """
         stdin = self._stdin if self._stdin is not None else sys.stdin
-        for line in stdin:
+        # readline loop, not iteration: iterating a text stream
+        # readaheads and can block on Windows pipes until the
+        # buffer fills or EOF, stalling the first request.
+        while True:
+            line = stdin.readline()
+            if not line:
+                break
             if isinstance(line, bytes):
                 line = line.decode("utf-8", errors="replace")
             if not line.strip():

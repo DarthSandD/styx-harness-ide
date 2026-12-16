@@ -44,10 +44,14 @@ class QueueReader:
     def close(self):
         self._queue.put(None)
 
+    def readline(self):
+        item = self._queue.get()
+        return "" if item is None else item
+
     def __iter__(self):
         while True:
-            item = self._queue.get()
-            if item is None:
+            item = self.readline()
+            if not item:
                 return
             yield item
 
@@ -472,7 +476,12 @@ class TestAcpCli(unittest.TestCase):
             lines = queue.Queue()
 
             def pump():
-                for line in proc.stdout:
+                # readline, not iteration: text-stream iteration
+                # readaheads and blocks on Windows pipes.
+                while True:
+                    line = proc.stdout.readline()
+                    if not line:
+                        break
                     lines.put(line)
 
             threading.Thread(target=pump, daemon=True).start()
