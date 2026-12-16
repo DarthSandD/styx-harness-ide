@@ -965,6 +965,48 @@ def cmd_setup(args) -> int:
     return 0
 
 
+def cmd_connect(args) -> int:
+    """One-shot Styx ecosystem connection (Router discovery)."""
+    config = load_config(args)
+    from styx_harness.ecosystem import connect_router, discover_router
+    api_key = os.environ.get("STYX_API_KEY", "")
+    if args.action in ("status", "models"):
+        probe = discover_router(getattr(args, "url", ""), api_key)
+        if getattr(args, "json", False):
+            print(json.dumps(probe, indent=2, sort_keys=True))
+        elif not probe["ok"]:
+            print("Styx Router not reachable at %s (%s). Start it: "
+                  "npx -y styx-router" % (probe["url"], probe["error"]),
+                  file=sys.stderr)
+        elif args.action == "models":
+            for name in probe["models"]:
+                print(name)
+        else:
+            print("Styx Router %s at %s, %d models" % (
+                probe["version"] or "connected", probe["url"],
+                len(probe["models"])))
+        return 0 if probe["ok"] else 1
+    result = connect_router(
+        url=getattr(args, "url", ""), model=getattr(args, "model", ""),
+        styx_home=config.styx_home, api_key=api_key,
+        write=not getattr(args, "no_write", False))
+    if getattr(args, "json", False):
+        print(json.dumps(result, indent=2, sort_keys=True))
+    elif not result["ok"]:
+        print("Styx Router not reachable (%s). Start it: "
+              "npx -y styx-router, then: styx connect router"
+              % result["error"], file=sys.stderr)
+    else:
+        print("Connected to Styx Router %s at %s" % (
+            result["version"] or "", result["url"]))
+        print("Model: %s (%d served)" % (
+            result["model"], len(result["models"])))
+        if result["config_path"]:
+            print("Shared config: %s" % result["config_path"])
+        print("Next: styx repl")
+    return 0 if result["ok"] else 1
+
+
 def cmd_style(args) -> int:
     config = load_config(args)
     from styx_harness.surface import (
@@ -2780,7 +2822,8 @@ def cmd_repl(args) -> int:
         return 2
     from styx_harness.tui import (
         StreamPrinter, Theme, make_event_printer, read_multiline,
-        Spinner, render_banner, render_hint, render_prompt,
+        Spinner, render_banner, render_composer_bottom,
+        render_composer_top, render_hint, render_prompt,
         render_status, save_history,
         setup_readline)
 
@@ -2865,7 +2908,11 @@ def cmd_repl(args) -> int:
             if session is not None:
                 line = session.read_line().strip()
             else:
+                print(render_composer_top(theme))
                 line = read_multiline(render_prompt(theme)).strip()
+                print(render_composer_bottom(
+                    theme, right=format_status_line(
+                        config, runtime, messages)))
         except (EOFError, KeyboardInterrupt):
             if session is None:
                 print()
@@ -3349,6 +3396,18 @@ def build_parser() -> argparse.ArgumentParser:
                          help="write suggested .styx/config.json")
     setup_p.add_argument("--force", action="store_true")
     setup_p.set_defaults(func=cmd_setup)
+
+    connect_p = sub.add_parser(
+        "connect", help="Connect Styx products: router one-shot "
+                        "(discovery, health, models, shared config)")
+    _add_global_args(connect_p, suppress=True)
+    connect_p.add_argument("action", choices=["router", "status", "models"])
+    connect_p.add_argument("url", nargs="?", default="",
+                           help="Router URL (default: discover local)")
+    connect_p.add_argument("--no-write", action="store_true",
+                           help="probe only, do not write shared config")
+    connect_p.add_argument("--json", action="store_true")
+    connect_p.set_defaults(func=cmd_connect)
 
     style_p = sub.add_parser(
         "style", help="Output styles: list, show <name>")

@@ -74,47 +74,91 @@ class Theme:
         return max(60, min(shutil.get_terminal_size((100, 24)).columns, 120))
 
 
+def _fit(text, width):
+    text = str(text)
+    return text[:width].ljust(width) if len(text) > width else text.ljust(width)
+
+
 def render_banner(theme, version, workspace, provider, model, mode,
                   profile="default"):
-    """Compact welcome box: no dead rows, facts on three lines."""
-    w = min(theme.width(), 76)
+    """Two-column welcome panel: identity left, tips right.
+
+    Layout follows the Claude Code / Hermes class of CLI: a bordered
+    panel whose title sits in the top rule, identity + model + cwd on
+    the left, getting-started tips on the right, divided by a rule.
+    """
+    w = min(theme.width(), 88)
     sep = " - " if theme.ascii else " \u00b7 "
     spark = "*" if theme.ascii else "\u2733"
-    title = "%s Welcome to Styx" % spark
-    hints = "/help commands  /status session  /exit quit"
-    rows = [("title", title, "v%s" % version),
-            ("dim", "  %s%s%s%s%s" % (provider, sep, model or "not set",
-                                      sep, mode), ""),
-            ("faint", "  %s" % workspace, hints)]
-    if profile and profile != "default":
-        rows.append(("faint", "  profile %s" % profile, ""))
     tl, tr, bl, br, hz, vt = ("+", "+", "+", "+", "-", "|") if theme.ascii else ("\u256d", "\u256e", "\u2570", "\u256f", "\u2500", "\u2502")
-    inner = w - 4
-    out = [theme.paint(tl + hz * (w - 2) + tr, FAINT)]
-    for style, line, right in rows:
-        if right and len(line) + len(right) + 2 > inner:
-            line = line[:max(0, inner - len(right) - 2)]
-        text = line[:inner]
-        if right:
-            text = text + right.rjust(max(0, inner - len(text)))
-        text = text.ljust(inner)
-        if style == "title":
-            text = theme.paint(text[:len(title)], AMBER, BOLD) + theme.paint(text[len(title):], FAINT)
-        elif style == "dim":
-            text = theme.paint(text, MUTED)
-        elif style == "faint":
-            text = theme.paint(text, FAINT)
-        out.append(theme.paint(vt, FAINT) + " " + text + " " + theme.paint(vt, FAINT))
+    title = "%s Styx v%s " % (spark, version)
+    top = tl + hz * 2 + title + hz * max(0, w - 4 - len(title)) + tr
+    out = [theme.paint(top, FAINT)]
+    if w < 76:
+        rows = ["Welcome to Styx",
+                "%s%s%s%s%s" % (provider, sep, model or "not set", sep, mode),
+                str(workspace),
+                "/help commands  /status session  /exit quit"]
+        for i, row in enumerate(rows):
+            style = (AMBER, BOLD) if i == 0 else (MUTED,)
+            out.append(theme.paint(vt, FAINT) + " " +
+                       theme.paint(_fit(row, w - 4), *style) + " " +
+                       theme.paint(vt, FAINT))
+        out.append(theme.paint(bl + hz * (w - 2) + br, FAINT))
+        return "\n".join(out)
+    left_w = 34
+    right_w = w - left_w - 7
+    boat = ["          |", "        __|__", "       \\_o_o_/"]
+    left = [("Welcome to Styx", (AMBER, BOLD)), ("", ()),
+            (boat[0], (AMBER,)), (boat[1], (AMBER,)), (boat[2], (AMBER,)),
+            ("     ~~~~~~~~~~~", (FAINT,)),
+            ("%s%s%s" % (model or "not set", sep, provider), (TEXT,)),
+            ("%s mode%s%s" % (mode, sep, profile), (MUTED,)),
+            (str(workspace), (FAINT,))]
+    right = [("Tips for getting started", (AMBER, BOLD)),
+             ("Type a task, or / for commands", (MUTED,)),
+             ("@file adds context, !cmd runs shell", (MUTED,)),
+             ("", ()),
+             ("Session", (AMBER, BOLD)),
+             ("/status  model, mode, context", (MUTED,)),
+             ("/plan    read-only planning", (MUTED,)),
+             ("/exit    quit (ctrl+d)", (MUTED,)),
+             ("? for shortcuts", (FAINT,))]
+    for (ltext, lstyle), (rtext, rstyle) in zip(left, right):
+        lcell = theme.paint(_fit(ltext, left_w), *lstyle) if lstyle else _fit(ltext, left_w)
+        rcell = theme.paint(_fit(rtext, right_w), *rstyle) if rstyle else _fit(rtext, right_w)
+        out.append(theme.paint(vt, FAINT) + " " + lcell + " " +
+                   theme.paint(vt, FAINT) + " " + rcell + " " +
+                   theme.paint(vt, FAINT))
     out.append(theme.paint(bl + hz * (w - 2) + br, FAINT))
     return "\n".join(out)
 
 
+def render_composer_top(theme):
+    w = theme.width()
+    if theme.ascii:
+        return theme.paint("+" + "-" * (w - 2) + "+", FAINT)
+    return theme.paint("\u256d" + "\u2500" * (w - 2) + "\u256e", FAINT)
+
+
+def render_composer_bottom(theme, left="? for shortcuts", right=""):
+    w = theme.width()
+    if theme.ascii:
+        rule = theme.paint("+" + "-" * (w - 2) + "+", FAINT)
+    else:
+        rule = theme.paint("\u2570" + "\u2500" * (w - 2) + "\u256f", FAINT)
+    hint = "  " + left
+    if right:
+        hint += right.rjust(max(0, w - len(hint)))
+    return rule + "\n" + theme.paint(hint[:w], FAINT)
+
+
 def render_prompt(theme):
     # \001/\002 keep readline width math correct around ANSI.
-    mark = ">" if theme.ascii else "❯"
+    mark = "> " if theme.ascii else "\u2502 \u276f "
     if theme.enabled:
-        return "\001" + AMBER + BOLD + "\002" + mark + "\001" + RESET + "\002 "
-    return mark + " "
+        return "\001" + FAINT + "\002" + mark[:2] + "\001" + RESET + "\002" + "\001" + AMBER + BOLD + "\002" + mark[2:] + "\001" + RESET + "\002"
+    return mark
 
 
 def render_user(theme, text):
@@ -136,7 +180,7 @@ def render_inline(theme, text):
         out.append(str(text)[pos:match.start()])
         code, bold, italic, label, url = match.groups()
         if code is not None:
-            out.append(theme.paint(code, AMBER, CODE_BG)
+            out.append(theme.paint(code, AMBER)
                        if theme.enabled else code)
         elif bold is not None:
             out.append(theme.paint(bold, TEXT, BOLD)
@@ -188,13 +232,13 @@ class MarkdownRenderer:
             return theme.paint((" -" if theme.ascii else " \u2500") * 24, FAINT)
         bullet = re.match(r"^(\s*)[-*+]\s+(.*)$", raw)
         if bullet:
-            mark = "-" if theme.ascii else "\u2022"
-            return "%s%s %s" % (bullet.group(1), theme.paint(mark, AMBER),
+            mark = "-"
+            return "%s%s %s" % (bullet.group(1), theme.paint(mark, MUTED),
                                 render_inline(theme, bullet.group(2)))
         numbered = re.match(r"^(\s*)(\d+)[.)]\s+(.*)$", raw)
         if numbered:
             return "%s%s %s" % (numbered.group(1),
-                                theme.paint(numbered.group(2) + ".", AMBER),
+                                theme.paint(numbered.group(2) + ".", MUTED),
                                 render_inline(theme, numbered.group(3)))
         if stripped.startswith(">"):
             bar = "|" if theme.ascii else "\u2502"
@@ -244,9 +288,8 @@ def render_tool_card(theme, name, args=None, ok=None, summary="",
         if subject:
             label += theme.paint("(%s)" % subject, MUTED)
         return label
-    mark = theme.paint("ok" if theme.ascii else "\u2713", GREEN) if ok \
-        else theme.paint("x" if theme.ascii else "\u2717", RED)
-    tail = (" " + str(summary)[:110]) if summary else ""
+    mark = "" if ok else theme.paint("x " if theme.ascii else "\u2717 ", RED)
+    tail = str(summary)[:110] if summary else ""
     if not ok and tail:
         tail = theme.paint(tail, RED)
     if elapsed is not None and elapsed >= 0.05:
@@ -292,11 +335,7 @@ def render_diff(theme, diff, limit=60):
     width = min(theme.width(), 100)
     out = []
     for kind, number, text in parsed[:limit]:
-        if kind == "file":
-            out.append(theme.paint("  " + text, MUTED, BOLD))
-            continue
-        if kind == "hunk":
-            out.append(theme.paint("  " + text, FAINT))
+        if kind in ("file", "hunk"):
             continue
         sign = {"add": "+", "del": "-", "ctx": " "}[kind]
         num = ("%*s" % (gutter, number)) if number is not None \
@@ -317,7 +356,7 @@ def render_diff(theme, diff, limit=60):
             "\u2026 diff truncated for display; approval binds full content",
             DIM))
     if adds or dels:
-        out.append(theme.paint("  +%d -%d" % (adds, dels), FAINT))
+        out.append(theme.paint("    +%d -%d" % (adds, dels), FAINT))
     return "\n".join(out)
 
 
@@ -350,6 +389,17 @@ def render_approval(theme, command_or_key, cwd, risk, reasons,
 
 
 def render_status(theme, text):
+    text = str(text)
+    match = re.search(r"context\s+([0-9]+(?:\.[0-9]+)?)%", text)
+    if match and not theme.ascii:
+        pct = float(match.group(1))
+        filled = max(0, min(10, round(pct / 10)))
+        bar = "\u2588" * filled + "\u2591" * (10 - filled)
+        color = GREEN if pct < 50 else AMBER if pct < 80 else RED
+        text = text[:match.start()] + "context [" + bar + "] " + \
+            match.group(1) + "%" + text[match.end():]
+        return theme.paint("  " + text, FAINT) if not theme.enabled else \
+            "  " + theme.paint(text, MUTED)
     return theme.paint("  " + text, FAINT)
 
 
@@ -376,7 +426,7 @@ class Spinner:
 
     FRAMES = "\u2736\u2738\u2739\u273a\u2739\u2738"
 
-    def __init__(self, theme, stream=None, label="Working"):
+    def __init__(self, theme, stream=None, label="Thinking"):
         self.theme = theme
         self.stream = stream or sys.stdout
         self.label = label
@@ -399,7 +449,7 @@ class Spinner:
             frame = self.FRAMES[tick % len(self.FRAMES)]
             tick += 1
             elapsed = int(time.monotonic() - self._started)
-            text = "\r%s %s\u2026 %ds  (ctrl+c to interrupt)" % (
+            text = "\r%s %s\u2026 (%ds \u00b7 ctrl+c to interrupt)" % (
                 frame, self.label, elapsed)
             try:
                 self.stream.write(self.theme.paint(text, AMBER))

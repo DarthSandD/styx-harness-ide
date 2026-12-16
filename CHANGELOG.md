@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.19.0
+
+Stage 24 CLI layout iteration toward Claude Code / Hermes class,
+plus Styx ecosystem interconnect:
+
+- Welcome panel is now two-column with the title in the top rule:
+  identity, ferryman mark, model/mode/cwd left; tips and session
+  commands right, divided by a rule (single column under 76 cols).
+- Composer is a bordered box: prompt inside the rule, shortcuts
+  hint left and live status (model, mode, context bar) right
+  under it, instead of a bare prompt line.
+- Tool results drop the check mark (summary only, red x on
+  failure), diffs drop the duplicate file/hunk header lines,
+  bullets and inline code lose their amber fills, spinner reads
+  Thinking with elapsed and interrupt hint, status context gets
+  a fill bar.
+- `styx connect router [url]` one-shot: discovers a local Styx
+  Router (20128, legacy 20127, or STYX_ROUTER_URL), checks
+  health and models via /v1/models, reads /api/version, picks
+  the served model, and merges provider/base_url/model into the
+  shared ~/.styx/settings.json (backup kept, no secret written).
+  `styx connect status|models` probe without writing.
+
 ## 0.18.0
 
 Stage 23 CLI refinement beyond the 0.17 redesign:
