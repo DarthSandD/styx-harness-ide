@@ -27,12 +27,18 @@ import threading
 import unicodedata
 from dataclasses import dataclass, field
 
-AMBER = "\033[38;5;214m"
-DIM = "\033[2m"
+AMBER = "\033[38;2;255;178;36m"
+TEXT = "\033[38;2;242;239;233m"
+MUTED = "\033[38;2;168;165;156m"
+FAINT = "\033[38;2;110;108;100m"
+DIM = MUTED
 BOLD = "\033[1m"
-GREEN = "\033[32m"
-RED = "\033[31m"
-CYAN = "\033[36m"
+GREEN = "\033[38;2;126;201;143m"
+RED = "\033[38;2;224;122;95m"
+CYAN = AMBER
+USER_BG = "\033[48;2;38;38;36m"
+ADD_BG = "\033[48;2;24;42;28m"
+DEL_BG = "\033[48;2;46;28;24m"
 RESET = "\033[0m"
 
 
@@ -66,30 +72,33 @@ class Theme:
 
 def render_banner(theme, version, workspace, provider, model, mode,
                   profile="default"):
-    w = theme.width()
-    title = ("%s Styx %s" % ("*" if theme.ascii else "✳", version))
-    lines = [
-        title,
-        "",
-        "  %s - %s" % (provider, model or "not set") if theme.ascii else "  %s · %s" % (provider, model or "not set"),
-        "  %s" % workspace,
-        "  mode %s - profile %s" % (mode, profile) if theme.ascii else "  mode %s · profile %s" % (mode, profile),
-        "",
-        "  /help commands - Tab completes slash - \\ continues" if theme.ascii else "  /help commands · Tab completes slash · \\ continues a line",
-        "  Ctrl-C interrupt - Ctrl-D exit - approvals exact" if theme.ascii else "  Ctrl-C interrupt · Ctrl-D exit · approvals are exact",
-    ]
+    w = min(theme.width(), 76)
+    sep = " - " if theme.ascii else " \u00b7 "
+    title = "Welcome to Styx"
+    rows = [("title", title, "v%s" % version), ("", "", ""),
+            ("dim", "  /help for commands, /status for session", ""),
+            ("", "", ""),
+            ("dim", "  %s%s%s%s%s" % (provider, sep, model or "not set", sep, mode), ""),
+            ("faint", "  %s" % workspace, "")]
+    if profile and profile != "default":
+        rows.append(("faint", "  profile %s" % profile, ""))
+    tl, tr, bl, br, hz, vt = ("+", "+", "+", "+", "-", "|") if theme.ascii else ("\u256d", "\u256e", "\u2570", "\u256f", "\u2500", "\u2502")
     inner = w - 4
-    tl, tr, bl, br, hz, vt = ("+", "+", "+", "+", "-", "|") \
-        if theme.ascii else ("╭", "╮", "╰", "╯", "─", "│")
-    out = [tl + hz * (w - 2) + tr]
-    for i, line in enumerate(lines):
-        text = ("  " + line) if i == 0 else line
-        out.append(vt + " " + text[:inner].ljust(inner) + " " + vt)
-    out.append(bl + hz * (w - 2) + br)
-    rendered = "\n".join(out)
-    if theme.enabled:
-        rendered = rendered.replace(title, theme.paint(title, AMBER, BOLD), 1)
-    return rendered
+    out = [theme.paint(tl + hz * (w - 2) + tr, FAINT)]
+    for style, line, right in rows:
+        text = line[:inner]
+        if right:
+            text = text + right.rjust(max(0, inner - len(text)))
+        text = text.ljust(inner)
+        if style == "title":
+            text = theme.paint(text[:len(title)], AMBER, BOLD) + theme.paint(text[len(title):], FAINT)
+        elif style == "dim":
+            text = theme.paint(text, MUTED)
+        elif style == "faint":
+            text = theme.paint(text, FAINT)
+        out.append(theme.paint(vt, FAINT) + " " + text + " " + theme.paint(vt, FAINT))
+    out.append(theme.paint(bl + hz * (w - 2) + br, FAINT))
+    return "\n".join(out)
 
 
 def render_prompt(theme):
@@ -101,12 +110,15 @@ def render_prompt(theme):
 
 
 def render_user(theme, text):
-    return theme.paint(("> " if theme.ascii else "❯ "), AMBER, BOLD) + text
+    mark = "> " if theme.ascii else "\u276f "
+    if not theme.enabled:
+        return mark + text
+    return USER_BG + TEXT + (" " + mark + text).ljust(theme.width()) + RESET
 
 
 def render_assistant(theme, text):
     lines = str(text).splitlines() or [""]
-    head = theme.paint(("* " if theme.ascii else "⏺ "), AMBER) + lines[0]
+    head = theme.paint(("* " if theme.ascii else "\u25cf "), TEXT) + lines[0]
     rest = ["  " + line for line in lines[1:]]
     return "\n".join([head] + rest)
 
@@ -121,25 +133,25 @@ def _tool_subject(name, args):
 
 def render_tool_card(theme, name, args=None, ok=None, summary=""):
     subject = _tool_subject(name, args)
-    label = theme.paint(("* %s" if theme.ascii else "⏺ %s") % name, CYAN, BOLD)
+    label = theme.paint(("* " if theme.ascii else "\u25cf "), TEXT) + theme.paint(name, TEXT, BOLD)
     if subject:
-        label += theme.paint("(%s)" % subject, DIM)
+        label += theme.paint("(%s)" % subject, MUTED)
     if ok is None:
         return label
     mark = theme.paint("ok" if theme.ascii else "✓", GREEN) if ok else theme.paint("x" if theme.ascii else "✗", RED)
     tail = (" " + summary[:110]) if summary else ""
-    return ("  -> %s%s" if theme.ascii else "  ⎿ %s%s") % (mark, tail)
+    return ("  -> %s%s" if theme.ascii else "  \u2514 %s%s") % (mark, tail)
 
 
 def render_diff(theme, diff, limit=60):
     out = []
     for line in str(diff).splitlines()[:limit]:
         if line.startswith("+") and not line.startswith("+++"):
-            out.append(theme.paint(line, GREEN))
+            out.append(theme.paint(line.ljust(min(theme.width(), 100)), GREEN, ADD_BG) if theme.enabled else line)
         elif line.startswith("-") and not line.startswith("---"):
-            out.append(theme.paint(line, RED))
+            out.append(theme.paint(line.ljust(min(theme.width(), 100)), RED, DEL_BG) if theme.enabled else line)
         elif line.startswith("@@"):
-            out.append(theme.paint(line, CYAN))
+            out.append(theme.paint(line, FAINT))
         else:
             out.append(line)
     if len(str(diff).splitlines()) > limit:
@@ -175,17 +187,17 @@ def render_approval(theme, command_or_key, cwd, risk, reasons,
 
 
 def render_status(theme, text):
-    return theme.paint("  " + text, DIM)
+    return theme.paint("  " + text, FAINT)
 
 
 def render_slash(theme, rows):
     return "\n".join(
-        "  %s %s" % (theme.paint("%-14s" % name, CYAN), desc)
+        "  %s %s" % (theme.paint("%-14s" % name, AMBER), desc)
         for name, desc in rows)
 
 
 class StreamPrinter:
-    """Streaming assistant deltas with a ⏺ head, Claude Code style."""
+    """Streaming assistant deltas with a \u25cf head, Claude Code style."""
 
     def __init__(self, theme, stream=None):
         self.theme = theme
@@ -197,7 +209,7 @@ class StreamPrinter:
         if not text:
             return
         if not self.started:
-            self.stream.write("\n" + self.theme.paint("* " if self.theme.ascii else "⏺ ", AMBER))
+            self.stream.write("\n" + self.theme.paint("* " if self.theme.ascii else "\u25cf ", TEXT))
             self.started = True
         self.any = True
         self.stream.write(text)
@@ -1316,7 +1328,7 @@ class FullscreenSession:
                     pairs = [
                         (1, curses.COLOR_YELLOW, -1),
                         (2, curses.COLOR_YELLOW, -1),
-                        (3, curses.COLOR_CYAN, -1),
+                        (3, curses.COLOR_WHITE, -1),
                         (4, curses.COLOR_WHITE, -1),
                         (5, curses.COLOR_RED, -1),
                         (6, curses.COLOR_BLACK, curses.COLOR_YELLOW),

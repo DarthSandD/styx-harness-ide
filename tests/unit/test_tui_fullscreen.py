@@ -216,7 +216,7 @@ class AppTests(unittest.TestCase):
         text = frame.text()
         self.assertIn("Alt+Enter newline", text)
         self.assertIn("working", text)
-        self.assertIn("[styx] mock/demo", text)
+        self.assertIn("mock ·demo", text)
         self.assertIn("❯", text)
         self.assertIsNotNone(frame.cursor)
         small = app.render_frame(30, 6)
@@ -460,7 +460,7 @@ class CliWiringTests(unittest.TestCase):
                 timeout=60, cwd=REPO, env=env)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("using line REPL", result.stderr)
-            self.assertIn("[styx] mock/", result.stdout)
+            self.assertIn("mock ·", result.stdout)
 
 
 if __name__ == "__main__":

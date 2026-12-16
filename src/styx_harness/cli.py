@@ -236,26 +236,30 @@ def format_status_line(config, runtime, messages=None) -> str:
                                         plan_mode=config.permission_mode == "plan")
             report = engine.report(current, runtime._tool_schemas())
             if report["window_tokens"]:
-                context = "context ~%d/%d (%.1f%%)" % (
-                    report["total_tokens"], report["window_tokens"],
-                    report["fraction"] * 100)
+                context = "context %.1f%%" % (report["fraction"] * 100)
             else:
                 context = "context ~%d" % report["total_tokens"]
         except Exception:
             context = "context ?"
     state = getattr(runtime, "state", None)
     if state is not None and getattr(state, "cost_known", False):
-        cost = "cost USD %.6f" % state.cost_usd
+        cost = "$%.4f" % state.cost_usd
     else:
-        cost = "cost unknown"
+        cost = ""
     tokens = ""
     if state is not None and getattr(state, "usage", None):
         total = int(state.usage.get("total_tokens", 0) or 0)
         if total:
             tokens = " tokens %d" % total
-    return "[styx] %s/%s mode=%s %s %s%s profile=%s" % (
-        config.provider, model, config.permission_mode, context,
-        cost, tokens, getattr(config, "profile", "default"))
+    parts = [model, config.permission_mode, context]
+    if cost:
+        parts.append(cost)
+    if tokens.strip():
+        parts.append(tokens.strip())
+    profile = getattr(config, "profile", "default")
+    if profile and profile != "default":
+        parts.append(profile)
+    return " \u00b7 ".join(parts)
 
 
 def cli_approval_callback(command_or_key: str, cwd: str, risk: str,

@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.17.0
+
+CLI redesign, Claude Code class terminal UX:
+
+- Compact welcome banner (76 cols, faint border, amber title,
+  version right, model/mode/cwd dim) replacing the oversized box.
+- User turns render as a full-width grey bar, white text;
+  assistant and tool marks are white dots (no tofu glyphs),
+  tool names bold with dim subjects, results on a corner branch.
+- Diffs get tinted red/green backgrounds; status line is human
+  (model, mode, context %, cost when known), no raw key=value.
+- Truecolor Darren Labs palette: amber accent, warm text,
+  muted/faint greys. NO_COLOR and pipes unchanged.
+
 ## 0.16.0
 
 Stage 21 surface parity (Claude Code + Hermes audit):

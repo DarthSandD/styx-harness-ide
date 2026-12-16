@@ -19,10 +19,11 @@ class TuiTests(unittest.TestCase):
     def test_banner_box_and_facts(self):
         text = render_banner(self.plain, "0.14.0", "/ws", "mock",
                              "demo", "ask", "default")
-        self.assertIn("✳ Styx 0.14.0", text)
-        self.assertIn("mock · demo", text)
+        self.assertIn("Welcome to Styx", text)
+        self.assertIn("v0.14.0", text)
+        self.assertIn("mock", text)
         self.assertIn("/ws", text)
-        self.assertIn("Ctrl-C interrupt", text)
+        self.assertIn("/help for commands", text)
         self.assertTrue(text.startswith("╭"))
         self.assertNotIn("\033[", text)
         self.assertIn("\033[", render_banner(
@@ -32,18 +33,19 @@ class TuiTests(unittest.TestCase):
         self.assertEqual(render_prompt(self.plain), "❯ ")
         self.assertIn("\001", render_prompt(self.color))
         self.assertEqual(render_assistant(self.plain, "hi\nthere"),
-                         "⏺ hi\n  there")
+                         "\u25cf hi\n  there")
 
     def test_tool_card_and_diff_and_approval(self):
         card = render_tool_card(self.plain, "edit", {"path": "a.py"})
-        self.assertEqual(card, "⏺ edit(a.py)")
+        self.assertEqual(card, "\u25cf edit(a.py)")
         self.assertIn("✓", render_tool_card(
             self.plain, "edit", ok=True))
         self.assertIn("✗ boom", render_tool_card(
             self.plain, "bash", ok=False, summary="boom"))
         diff = render_diff(self.color, "-old\n+new\n@@ -1 +1 @@")
-        self.assertIn("\033[31m-old", diff)
-        self.assertIn("\033[32m+new", diff)
+        self.assertIn("-old", diff)
+        self.assertIn("+new", diff)
+        self.assertIn("48;2;", diff)
         approval = render_approval(
             self.plain, "edit a.py", "/ws", "medium", ["file edit"],
             {"tool": "edit", "path": "a.py", "diff": "-old\n+new"})
@@ -58,14 +60,14 @@ class TuiTests(unittest.TestCase):
         printer.delta("Hel")
         printer.delta("lo")
         printer.finish()
-        self.assertEqual(stream.getvalue(), "\n⏺ Hello\n")
+        self.assertEqual(stream.getvalue(), "\n\u25cf Hello\n")
         events = io.StringIO()
         on_event = make_event_printer(self.plain, events)
         on_event({"type": "tool_call", "name": "grep",
                   "args": {"pattern": "TODO"}})
         on_event({"type": "tool_result", "name": "grep", "ok": True})
-        self.assertIn("⏺ grep(TODO)", events.getvalue())
-        self.assertIn("⎿ ✓", events.getvalue())
+        self.assertIn("\u25cf grep(TODO)", events.getvalue())
+        self.assertIn("\u2514 \u2713", events.getvalue())
 
     def test_multiline_and_env_gates(self):
         answers = iter(["first \\", "second"])

@@ -289,7 +289,7 @@ class ReplSurfaceTests(unittest.TestCase):
             "/status\n/commands\n/mem\n/model\n/model demo-2\n"
             "/status\n/exit\n")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("[styx] mock/", result.stdout)
+        self.assertIn("mock ·", result.stdout)
         self.assertIn("cost unknown", result.stdout)
         self.assertIn("/inbox", result.stdout)
         self.assertIn("Slash commands matching /mem", result.stdout)
