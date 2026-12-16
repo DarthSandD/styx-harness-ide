@@ -259,3 +259,27 @@ baseline moved to 2.1.348 and Hermes v1.0.4 plus
 canary.20261215T065603Z-v1.0.4 re-checked via the GitHub
 releases API on 16 Dec 2026, competitors not rerun (route
 down).
+
+## Stage 17 rerun (2026-12-16 Asia/Jakarta, Styx 0.12.0, local cells only)
+
+Route probes against local 9Router http://127.0.0.1:20128:
+the router was down on arrival (connection refused) and was
+restarted from ~/workspace/9router-local/start-local.sh.
+Probes then: GET /v1/models 200 (0.03s); chat cx/gpt-6-luna
+503 (8.2s, Codex OAuth route still dead, upstream 401);
+chat darren1 503 (0.04s); chat Claude111 503 (9.04s); chat
+Hermes111 timeout (75.08s); chat cbai/deepseek-v4.1-flash
+timeout (75.07s); anthropic-messages
+cbai/deepseek-v4.1-flash timeout (75.08s). Model cells were
+therefore unrunnable; no model movement is claimed. The ACP
+change does not touch the model loop.
+
+Affected local cells rerun after the ACP server landed:
+`startup` pass, --version median 0.258s (n=5, min 0.202 max
+0.268), --help median 0.253s (n=3), in line with earlier
+figures. `capability_probes` pass, now also reporting
+acp: true alongside all previous probes. Versions: Styx
+0.12.0; Claude Code 2.1.348 and Hermes v1.0.4 plus
+canary.20261215T065603Z-v1.0.4 re-checked via the GitHub
+releases API on 16 Dec 2026, no movement, competitors not
+rerun (fallback route timing out).

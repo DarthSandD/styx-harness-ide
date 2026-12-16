@@ -1,7 +1,7 @@
 # Styx parity audit: latest competitor baseline
 
 Date: 16 December 2026 (Asia/Jakarta)
-Styx: v0.11.0 (Stage 16, this run; audit rows below were tagged
+Styx: v0.12.0 (Stage 17, this run; audit rows below were tagged
 against v0.3.0 and re-tagged only where a later addendum says so)
 Claude Code baseline: 2.1.348, released 15 December 2026
 (moved from 2.1.347; re-checked 16 Dec 2026 via the GitHub
@@ -553,3 +553,40 @@ tunnel was down (connection refused on 127.0.0.1:20128, all
 route probes instant None including cx/gpt-6-luna), so model
 cells were unrunnable and no model movement is claimed; the
 WhatsApp change does not touch the model loop.
+
+## Addendum 2026-12-16: Stage 17 ACP server
+
+Landed in the 16 Dec 2026 parity run (0.12.0): ACP (Agent
+Client Protocol) server (ranked gap 6, IDE integration).
+`styx acp` speaks newline-delimited JSON-RPC 2.0 over stdio
+for ACP clients (Zed, VS Code, JetBrains): initialize,
+session/new with cwd validation, session/prompt on a worker
+thread with agent_message_chunk streaming updates,
+session/cancel, and exact approvals bridged to the client
+via session/request_permission (allow_once/reject_once,
+fail-closed on timeout/error/malformed). Honest limits: no
+loadSession, text prompts only (no image/audio/embedded
+context), client-supplied mcpServers accepted but not wired,
+each prompt is a fresh task (no conversation carry-over
+between prompts yet), protocol-shape verified only — no
+live-editor claim. IDE-extensions row moves from missing to
+partial; scorecard counts unchanged until the next audit
+re-tags rows. Verified by 17 new tests (full suite 504
+green locally), including allow/reject/cancelled permission
+outcomes against a real write in ask mode and a subprocess
+smoke asserting stdout is pure JSON-RPC.
+
+Version watch this run: Claude Code still 2.1.348 latest
+stable and Hermes still v1.0.4 plus
+canary.20261215T065603Z-v1.0.4 (GitHub releases API, 16 Dec
+2026); no baseline movement.
+
+Benchmark this run (bench/RESULTS.md Stage 17 rerun): local
+cells only. 9Router was down on arrival and restarted from
+~/workspace/9router-local/start-local.sh; route probes then
+showed GET /v1/models 200, Codex OAuth model cx/gpt-6-luna
+still 503 (upstream 401, dead), combos 503/timeout, and
+fallback cbai/deepseek-v4.1-flash timed out at 75s on both
+shapes, so model cells were unrunnable and no model
+movement is claimed; the ACP change does not touch the
+model loop.

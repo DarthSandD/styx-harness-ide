@@ -58,6 +58,7 @@ Usage:
   styx worktree list | merge <id> [--force] | discard <id>
   styx run --task "..." --output-format json
   styx run --task "..." --output-schema schema.json
+  styx acp   (Agent Client Protocol server for editors, stdio)
   styx version
 
 Delegation: the delegate tool runs subagent profiles (explore,
@@ -1453,6 +1454,47 @@ def cmd_doctor(args) -> int:
     else:
         print(format_human(report))
     return 1 if report["summary"]["fail"] else 0
+
+
+def cmd_acp(args) -> int:
+    """ACP server for editors: JSON-RPC 2.0 over stdio.
+
+    Stdout carries only JSON-RPC messages; diagnostics go to
+    stderr. Each session's cwd becomes the workspace through the
+    normal load_config path, so provider, permission mode, and
+    every other global flag behave exactly as in `styx run`.
+    Exact approvals are asked through the client
+    (session/request_permission) and fail closed.
+    """
+    import copy as _copy
+
+    from styx_harness.acp import AcpServer
+
+    mock_script = None
+    if getattr(args, "mock_script", ""):
+        try:
+            mock_script = _load_mock_script(args.mock_script)
+        except (OSError, ValueError) as exc:
+            print("Styx: cannot load mock script: %s" % exc,
+                  file=sys.stderr)
+            return 2
+
+    def config_factory(cwd: str):
+        clone = _copy.copy(args)
+        clone.workspace = cwd
+        # ACP sessions own their identity; a pinned --session-id
+        # would collide across prompts and sessions.
+        clone.session_id = ""
+        return load_config(clone)
+
+    server = AcpServer(stdin=sys.stdin, stdout=sys.stdout,
+                       stderr=sys.stderr,
+                       config_factory=config_factory,
+                       mock_script=mock_script)
+    try:
+        return server.serve()
+    except KeyboardInterrupt:
+        return 130
 
 
 def cmd_trust(args) -> int:
@@ -2975,6 +3017,17 @@ def build_parser() -> argparse.ArgumentParser:
                                "as JSON")
     doctor_p.set_defaults(func=cmd_doctor)
 
+    acp_p = sub.add_parser(
+        "acp",
+        help="Agent Client Protocol (ACP) server for editors: "
+             "newline-delimited JSON-RPC 2.0 over stdio "
+             "(stdout is protocol-only)")
+    _add_global_args(acp_p, suppress=True)
+    acp_p.add_argument("--mock-script", default="",
+                       help="deterministic mock script, as in run "
+                            "(needs --provider mock)")
+    acp_p.set_defaults(func=cmd_acp)
+
     from styx_harness.persistence_cli import (
         cmd_cron, cmd_gateway, cmd_mcp, cmd_plugins, cmd_profile,
         cmd_recipe)
@@ -3176,7 +3229,7 @@ def _dispatch(args) -> int:
         args.output_format = "text"
         args.output_schema = ""
         args.schema_repair_retries = 2
-    if args.command in ("config", "checkpoints", "trust", "doctor", "repomap",
+    if args.command in ("config", "checkpoints", "trust", "doctor", "acp", "repomap",
                         "skills", "context", "memory", "agents",
                         "worktree", "background-worker", "inbox",
                         "search", "journey", "learn", "reflect",

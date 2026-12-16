@@ -511,3 +511,19 @@ status and errors. Competitor baseline moved: Claude Code
 fullscreen selection keys, config-restore and auto-mode
 fixes, no row status change), Hermes still v1.0.4 plus
 canary canary.20261215T065603Z-v1.0.4; see PARITY-LATEST.md.
+
+Stage 17 ACP server (16 Dec 2026, 0.12.0): ranked gap 6
+(IDE integration) partially closed. `styx acp` is an Agent
+Client Protocol server over stdio JSON-RPC 2.0:
+initialize, session/new (cwd validated), session/prompt on
+a worker thread with agent_message_chunk streaming,
+session/cancel, exact approvals bridged to the editor via
+session/request_permission (allow_once/reject_once,
+fail-closed). Honest limits: no loadSession, text prompts
+only, client-supplied mcpServers not wired, each prompt a
+fresh task (no conversation carry-over), protocol-shape
+verified only, no live-editor claim. Evidence:
+unit/test_acp.py (17 tests, full suite 504 green).
+Competitor baseline unchanged: Claude Code 2.1.348, Hermes
+v1.0.4 plus canary canary.20261215T065603Z-v1.0.4 (GitHub
+releases API, 16 Dec 2026); see PARITY-LATEST.md.

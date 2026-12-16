@@ -2,10 +2,11 @@
 
 ## Surfaces
 
-Styx has one runtime and three surfaces: the CLI (`styx run` and
-friends), the interactive REPL (`styx repl`), and the Electron
-desktop IDE. All three use the same session service, policy
-engine, exact approvals, and event log.
+Styx has one runtime and four surfaces: the CLI (`styx run` and
+friends), the interactive REPL (`styx repl`), the Electron
+desktop IDE, and an Agent Client Protocol (ACP) server
+(`styx acp`) that editors can drive. All of them use the same
+session service, policy engine, exact approvals, and event log.
 
 ## Install and first run
 
@@ -48,6 +49,7 @@ table is checked against that help.
 | `styx repomap --budget N` | Ranked repository map within a token budget. |
 | `styx config explain` | Settings scopes and where each value came from. |
 | `styx doctor [--json]` | Read-only setup diagnostics: Python, workspace, settings, trust, provider route and key presence, event-log integrity and hash chain, sandbox backend, browser, git, gateway, voice, memory caps, and MCP config. Exit 1 only when a check fails. |
+| `styx acp` | Agent Client Protocol server for editors: newline-delimited JSON-RPC 2.0 over stdio, stdout protocol-only. See the ACP section below. |
 | `styx trust` | Trust this workspace for project hooks, allow rules, skills, MCP, and plugins. |
 | `styx checkpoints list\|restore <id>` | Shadow-git checkpoints, files-only restore. |
 | `styx agents list\|show <name>` | Subagent profiles. |
@@ -355,6 +357,51 @@ are skipped), with an append-only ledger and rollback by hash.
 `/journey` audits all of it. Learning never grants authority: a
 learned skill or memory entry cannot widen permissions.
 
+## ACP: drive Styx from an editor
+
+`styx acp` is an Agent Client Protocol (ACP) agent server. ACP
+clients (Zed natively, and ACP clients for VS Code and JetBrains)
+spawn it as a subprocess and talk newline-delimited JSON-RPC 2.0
+over its stdin and stdout. Stdout carries only protocol
+messages; diagnostics go to stderr.
+
+Configure your ACP client with the command `styx acp`, plus any
+global flags you want applied to every prompt, for example:
+
+```
+styx acp --permission-mode ask
+```
+
+The session `cwd` the client sends with `session/new` becomes
+the Styx workspace for that session, through the normal config
+path, so provider, model, permission mode, sandbox, profile, and
+budget flags behave exactly as in `styx run`. Assistant text
+streams back as `session/update` agent message chunks, and
+`session/cancel` cancels the running prompt.
+
+Exact approvals go through the client: Styx sends
+`session/request_permission` with the exact command or key, the
+working directory, the risk, and the reasons (long values are
+truncated and secret-shaped text is redacted), offering
+`allow_once` and `reject_once`. Approving covers that exact
+action only. If the client does not answer within 300 seconds,
+answers with an error, or answers malformed, the action is
+denied. Permission modes still apply first: in `trusted` mode
+medium-risk actions auto-approve as usual, and in `observe` or
+`plan` mode mutations stay blocked.
+
+Honest limits: text prompt blocks only (image, audio, and
+embedded context are reported as unsupported capabilities, and
+non-text blocks in a prompt are ignored); no `session/load`, so
+sessions live only while the server process runs; each prompt
+runs as a fresh Styx task in the session workspace, so
+conversation history is not carried between prompts yet; and
+`mcpServers` sent with `session/new` are accepted but not wired,
+because Styx uses its own MCP configuration. One prompt runs at
+a time per session. A prompt that stops for a reason other than
+finishing or cancellation returns a JSON-RPC error with the
+reason instead of a fake success.
+
 ## Desktop
 
 ```
@@ -379,6 +426,9 @@ switching, and gateway and cron status.
 
 ## Known limits
 
+- ACP (`styx acp`) is text prompts only, with no session/load,
+  no conversation history carried between prompts, and client
+  `mcpServers` accepted but not wired.
 - The REPL is line-based, not a full-screen TUI.
 - WhatsApp template messages (outside Meta's 24-hour window)
   are not implemented; free-form text inside the window is.

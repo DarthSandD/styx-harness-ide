@@ -83,6 +83,7 @@ open equivalent.
 | Gateway (Email) | done, IMAP UID polling of one mailbox + SMTP replies (no IDLE; sender-address identity, DMARC-fail and auto-submitted mail dropped) |
 | Gateway (Signal) | done, polls a local signal-cli-rest-api instance (operator runs/registers signal-cli; no websocket, text only) |
 | Gateway (WhatsApp) | done, official Cloud API: Graph send, signed webhook receive behind operator's public HTTPS URL; free-form text only inside Meta's 24-hour window, templates not implemented, personal numbers cannot be driven |
+| ACP server (`styx acp`, editor integration for Zed/VS Code/JetBrains ACP clients) | partial, initialize/session/prompt/cancel + client-bridged exact approvals over stdio JSON-RPC; no loadSession, text prompts only, client mcpServers not wired, no conversation carry-over between prompts, no live-editor claim |
 
 ## Next stack work, in order
 

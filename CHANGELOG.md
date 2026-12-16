@@ -1,5 +1,49 @@
 # Changelog
 
+## 0.12.0
+
+Stage 17 parity push: ACP server for editors (ranked gap 6,
+IDE integration, partially closed).
+
+- New `styx acp` command (`src/styx_harness/acp.py`): an Agent
+  Client Protocol agent speaking newline-delimited JSON-RPC 2.0
+  over stdio, so ACP clients (Zed, and ACP clients for VS Code
+  or JetBrains) can drive Styx. Stdout carries only protocol
+  messages; diagnostics go to stderr. Implements `initialize`
+  (protocol version 1, honest capabilities), `session/new`
+  (cwd validated as an existing directory and used as the
+  workspace through the normal `load_config` path),
+  `session/prompt` (text blocks, streamed
+  `agent_message_chunk` updates, `end_turn` / `cancelled`
+  stop reasons, runtime failure as a JSON-RPC error), and
+  `session/cancel`. Prompts run on a worker thread so cancel
+  and permission responses are processed while a prompt is in
+  flight; one prompt at a time per session.
+- Exact approvals bridge to the client as
+  `session/request_permission` with the exact command or key,
+  cwd, risk, and reasons (long values truncated, secret-shaped
+  text redacted) and `allow_once` / `reject_once` options.
+  Timeout (300 seconds), error, or malformed replies deny:
+  approvals fail closed. A cancelled permission outcome
+  cancels the prompt.
+- Honest limits: text prompt blocks only (no image, audio, or
+  embedded context), no `session/load`, each prompt is a fresh
+  Styx task so conversation history is not carried between
+  prompts yet, and `mcpServers` from `session/new` are accepted
+  but not wired (Styx uses its own MCP configuration). Editor
+  compatibility is proven at the protocol-shape level by tests,
+  not against a live editor yet.
+- Benchmark capability probes now report `acp: true`.
+- Verified with 17 new tests (full suite 504 green locally):
+  initialize shape, cwd validation, prompt streaming and
+  no-stream summary fallback, unknown session / no-text
+  params, allow / reject / cancelled / malformed / timeout
+  permission outcomes against a real write in ask mode, cancel
+  and concurrent-prompt rejection against a blocking provider,
+  unknown method, malformed line, runtime-failure error
+  mapping, and a subprocess smoke test proving stdout is
+  protocol-only.
+
 ## 0.11.0
 
 Stage 16 parity push: WhatsApp gateway (ranked gap 3, last
