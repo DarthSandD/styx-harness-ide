@@ -597,7 +597,7 @@ class ResumeTests(unittest.TestCase):
             self.assertEqual(delegate_state["status"], "finished")
             self.assertEqual(delegate_state["resume_count"], 1)
             self.assertEqual(delegate_state["tools"],
-                             ["glob", "grep", "read"])
+                             ["glob", "grep", "lsp", "read"])
             contents = json.dumps(state["child_messages"])
             self.assertIn("inspect the workspace", contents)
             self.assertIn("continue please", contents)

@@ -50,7 +50,8 @@ def discover(path: str):
     language_id, env_var, candidates = entry
     override = os.environ.get(env_var, "").strip()
     if override:
-        return language_id, shlex.split(override)
+        parts = shlex.split(override, posix=(os.name != "nt"))
+        return language_id, [p.strip('"') for p in parts]
     for argv in candidates:
         if shutil.which(argv[0]):
             return language_id, argv
