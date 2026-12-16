@@ -260,6 +260,10 @@ class CheckpointManager:
                 ["git", *args],
                 cwd=cwd,
                 env=env,
+                # Never inherit caller stdin: under ACP/gateway it
+                # is a protocol pipe git must not read or block on
+                # (git init hung on Windows with a held-open pipe).
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 errors="surrogateescape",

@@ -159,6 +159,9 @@ class TerminalTool:
             proc = subprocess.run(
                 argv,
                 cwd=self.current_dir,
+                # Non-interactive capture: never inherit caller
+                # stdin (an ACP/gateway protocol pipe).
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 timeout=timeout,
