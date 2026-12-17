@@ -16,6 +16,7 @@ EVENT_TYPES = {
     "runtime.ready", "runtime.unavailable", "runtime.error",
     "workspace.opened", "workspace.closed", "workspace.changed",
     "session.started", "session.updated", "session.completed", "session.failed", "session.cancelled",
+    "session.new",
     "agent.action_summary", "agent.message", "agent.waiting", "agent.error",
     "tool.proposed", "tool.started", "tool.output", "tool.completed", "tool.failed",
     "approval.requested", "approval.resolved",

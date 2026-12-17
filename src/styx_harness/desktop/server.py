@@ -32,7 +32,9 @@ Endpoints, all JSON unless noted:
        /api/terminal/<id>
   POST /api/workspace/open, /api/workspace/create, /api/file,
        /api/file/delete, /api/file/rename, /api/file/revert,
-       /api/task/start, /api/task/cancel, /api/approvals/<id>,
+       /api/task/start, /api/task/cancel, /api/session/new,
+       /api/session/open,
+       /api/approvals/<id>,
        /api/memory, /api/settings, /api/checkpoints/restore,
        /api/inbox/<id>, /api/profiles/use, /api/terminal/create,
        /api/terminal/input, /api/terminal/stop, /api/providers/test
@@ -177,7 +179,8 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
         return True
 
-    def _task_runner(self, task: str, provider_name: str, permission_mode: str, mock_script=None):
+    def _task_runner(self, task: str, provider_name: str, permission_mode: str, mock_script=None,
+                     continue_session_id: str = ""):
         state = self._state()
         # Same session service as the CLI: config resolution and
         # make_runtime are shared, so settings scopes, trust,
@@ -209,6 +212,21 @@ class Handler(BaseHTTPRequestHandler):
         config.permission_mode = permission_mode
         config.profile = profile.name
         config.styx_home = profile.home
+        # Continuation mirrors CLI `sessions resume`: load the
+        # stored session first, repair any interrupted tool batch,
+        # and hand the prior messages to run() as the conversation
+        # this task continues. Loaded before make_runtime so a
+        # construction failure can restore the record it blanks.
+        previous = None
+        prior_messages = None
+        if continue_session_id:
+            from styx_harness.sessions.manager import repair_messages
+
+            previous = SessionManager(_data_dir(state)).load(
+                continue_session_id)
+            prior_messages, _repairs = repair_messages(
+                previous.get("messages"))
+            config.session_id = continue_session_id
         if provider_name == "mock" and not mock_script:
             if task.strip().lower().startswith("create hello"):
                 mock_script = list(DEMO_SCRIPT)
@@ -220,12 +238,27 @@ class Handler(BaseHTTPRequestHandler):
             runtime, _sessions, _memory = make_runtime(
                 config, task, mock_script, interactive=False)
         except Exception as exc:
+            if previous is not None:
+                # make_runtime blanks the session record under the
+                # resumed id before it can fail; put the real
+                # conversation back rather than losing it.
+                try:
+                    SessionManager(_data_dir(state)).save(previous)
+                except Exception:
+                    pass
             state.current_task = {"status": "failed", "session_id": "",
                                   "task": task,
                                   "summary": redact_text(str(exc))}
             state.bus.emit("task.failed",
                            payload={"error": redact_text(str(exc))})
             return
+        if previous is not None:
+            previous["status"] = "running"
+            previous["last_task"] = task
+            previous["turns"] = int(previous.get("turns", 1) or 1) + 1
+            runtime.session = previous
+            runtime._started = True
+            SessionManager(_data_dir(state)).save(previous)
         # Computer-use sessions stay warm across desktop tasks: a
         # dev server started in one task and the browser opened on
         # it are still there for the next task, like a person
@@ -241,7 +274,9 @@ class Handler(BaseHTTPRequestHandler):
                     pass
         session = runtime.session
         state.task_runtime = runtime
-        state.current_task = {"status": "running", "session_id": session["id"], "task": task}
+        state.active_session_id = session["id"]
+        state.current_task = {"status": "running", "session_id": session["id"], "task": task,
+                              "continued": previous is not None}
         state.bus.emit("task.started", session_id=session["id"], payload={"task": task})
         state.bus.emit("session.started", session_id=session["id"], payload={"task": task})
 
@@ -311,11 +346,15 @@ class Handler(BaseHTTPRequestHandler):
         runtime.event_callback = on_event
         runtime.approval_callback = on_approval
         try:
-            result = runtime.run()
+            if prior_messages:
+                result = runtime.run(task=task, messages=prior_messages)
+            else:
+                result = runtime.run()
         except Exception as exc:
             result = {"status": "failed", "summary": str(exc), "session_id": session["id"]}
             state.bus.emit("task.failed", session_id=session["id"], payload={"error": redact_text(str(exc))})
         state.current_task = {"status": result.get("status", "finished"), "session_id": session["id"], "task": task,
+                              "continued": previous is not None,
                               "report": result.get("report", ""), "summary": result.get("summary", ""),
                               "usage": result.get("usage", {}), "cost_usd": result.get("cost_usd", 0.0),
                               "cost_known": result.get("cost_known", False),
@@ -361,6 +400,7 @@ class Handler(BaseHTTPRequestHandler):
             "model": state.settings.get("model", ""),
             "permission_mode": state.settings.get("permission_mode", "ask"),
             "profile": state.profile_name,
+            "active_session_id": state.active_session_id,
             "task": state.current_task,
             "context": context, "cost": cost,
             "inbox_pending": len(store.pending()),
@@ -438,6 +478,7 @@ class Handler(BaseHTTPRequestHandler):
                 return _send(self, {"app": "Styx", "version": __version__, "runtime": "ready",
                                     "workspace": state.workspace.root, "provider": state.settings.get("provider"),
                                     "permission_mode": state.settings.get("permission_mode"),
+                                    "active_session_id": state.active_session_id,
                                     "task": state.current_task})
             if path == "/api/overview":
                 return _send(self, self._overview(state))
@@ -659,6 +700,7 @@ class Handler(BaseHTTPRequestHandler):
                                         "exist; create it with "
                                         "styx profile create" % name}, 404)
                 state.profile_name = profile.name
+                state.active_session_id = ""
                 state.bus.emit("profile.switched",
                                payload={"profile": profile.name})
                 return _send(self, {"profile": profile.to_dict()})
@@ -667,6 +709,7 @@ class Handler(BaseHTTPRequestHandler):
                 if not new_root or not os.path.isdir(new_root):
                     return _send(self, {"error": "folder does not exist"}, 400)
                 state.workspace = WorkspaceManager(new_root)
+                state.active_session_id = ""
                 state.take_baseline()
                 state.bus.emit("workspace.opened", payload={"root": new_root})
                 return _send(self, {"root": new_root, "files": state.list_tree()})
@@ -674,6 +717,7 @@ class Handler(BaseHTTPRequestHandler):
                 new_root = data.get("path", "")
                 os.makedirs(new_root, exist_ok=True)
                 state.workspace = WorkspaceManager(new_root)
+                state.active_session_id = ""
                 state.take_baseline()
                 return _send(self, {"root": new_root})
             if path == "/api/file":
@@ -712,18 +756,58 @@ class Handler(BaseHTTPRequestHandler):
                     if os.path.exists(target):
                         os.unlink(target)
                 return _send(self, {"reverted": name})
+            if path == "/api/session/open":
+                if state.current_task.get("status") == "running":
+                    return _send(self, {"error": "cannot open a session "
+                                        "while a task runs"}, 409)
+                target = str(data.get("session_id", "") or "").strip()
+                try:
+                    SessionManager(_data_dir(state)).load(target)
+                except Exception:
+                    return _send(self, {"error": "session not found: "
+                                        + target}, 404)
+                state.active_session_id = target
+                return _send(self, {"active_session_id": target})
+            if path == "/api/session/new":
+                if state.current_task.get("status") == "running":
+                    return _send(self, {"error": "cannot start a new "
+                                        "session while a task runs"}, 409)
+                state.active_session_id = ""
+                state.bus.emit("session.new", payload={})
+                return _send(self, {"active_session_id": ""})
             if path == "/api/task/start":
                 if state.current_task.get("status") == "running":
                     return _send(self, {"error": "a task is already running"}, 409)
                 task = data.get("task", "").strip()
                 if not task:
                     return _send(self, {"error": "task is required"}, 400)
+                # Continue an explicit session, or the active one
+                # when the composer sends continue. A named session
+                # that does not exist is an error, never a silent
+                # fresh start that drops the conversation.
+                continue_id = str(data.get("session_id", "") or "").strip()
+                if not continue_id and data.get("continue") is True:
+                    continue_id = state.active_session_id
+                    if not continue_id:
+                        return _send(self, {"error": "no active session "
+                                            "to continue"}, 400)
+                if continue_id:
+                    try:
+                        SessionManager(_data_dir(state)).load(continue_id)
+                    except Exception:
+                        return _send(self, {"error": "session not found: "
+                                            + continue_id}, 404)
                 provider = data.get("provider") or state.settings.get("provider", "mock")
                 mode = data.get("permission_mode") or state.settings.get("permission_mode", "ask")
-                thread = threading.Thread(target=self._task_runner, args=(task, provider, mode, data.get("mock_script")), daemon=True)
+                thread = threading.Thread(
+                    target=self._task_runner,
+                    args=(task, provider, mode, data.get("mock_script"),
+                          continue_id), daemon=True)
                 state.task_thread = thread
                 thread.start()
-                return _send(self, {"started": True, "task": task})
+                return _send(self, {"started": True, "task": task,
+                                    "continued": bool(continue_id),
+                                    "session_id": continue_id})
             if path == "/api/task/cancel":
                 if state.task_runtime is not None:
                     state.task_runtime.cancelled = True

@@ -79,6 +79,10 @@ class AppState:
         self.terminals: dict[str, UserTerminal] = {}
         self._term_counter = 0
         self.current_task: dict = {"status": "idle", "session_id": "", "task": ""}
+        # The conversation the composer continues. Set when a task
+        # starts or a sidebar session is opened; cleared by New
+        # session, workspace, or profile switches.
+        self.active_session_id = ""
         self.task_thread: threading.Thread | None = None
         self.task_runtime = None
         self.pending_approvals: dict[str, dict] = {}

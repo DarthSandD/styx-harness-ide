@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.24.0
+
+Desktop conversation continuation:
+
+- The desktop composer now continues the active session instead
+  of starting a fresh one per task. The server tracks the active
+  session, `POST /api/task/start` accepts `continue` or an explicit
+  `session_id` (unknown ids are a 404, never a silent fresh start),
+  and continuation mirrors CLI `sessions resume`: stored messages
+  are repaired and handed to the runtime as the conversation the
+  new task extends, in the same session record.
+- New session clears the active conversation
+  (`POST /api/session/new`); opening a sidebar session makes it
+  active and renders its user/assistant transcript, so the next
+  composer task continues that conversation. Workspace and
+  profile switches clear the active session.
+- The status bar shows the live runtime version instead of a
+  stale hard-coded one.
+
 ## 0.23.0
 
 Ghost-text autocomplete in the full-screen composer:

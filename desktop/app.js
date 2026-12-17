@@ -6,6 +6,7 @@ let lastEventId = 0;
 let currentFile = "";
 let currentTerminal = "";
 let currentApproval = "";
+let activeSessionId = "";
 
 async function api(path, options) {
   const opts = Object.assign({}, options || {});
@@ -106,7 +107,9 @@ document.querySelectorAll("[data-bot]").forEach((b) => b.addEventListener("click
 // Isolated profiles load from /api/profiles in loadProfiles().
 document.querySelectorAll(".tabstrip button[data-right]").forEach((b) => b.addEventListener("click", () => showRightPane(b.dataset.right)));
 
-on("new-chat", "click", () => {
+on("new-chat", "click", async () => {
+  activeSessionId = "";
+  try { await api("/session/new", {method: "POST"}); } catch (e) { /* task running: server keeps active */ }
   document.getElementById("events").innerHTML = "";
   document.getElementById("final-report").textContent = "";
   document.getElementById("task-input").value = "";
@@ -131,6 +134,8 @@ async function loadStatus() {
     document.getElementById("status-cost").textContent =
       s.cost && s.cost.known ? "cost USD " + s.cost.usd.toFixed(6) : "cost unknown";
     document.getElementById("status-inbox").textContent = "inbox " + s.inbox_pending;
+    if (s.version) document.getElementById("status-version").textContent = "Styx " + s.version;
+    if (typeof s.active_session_id === "string") activeSessionId = s.active_session_id;
   } catch (e) {
     document.getElementById("status-left").textContent = "Runtime: unavailable";
   }
@@ -230,6 +235,8 @@ async function loadSessions() {
     b.title = s.task + " (" + s.status + ")";
     b.addEventListener("click", async () => {
       const detail = await api("/sessions/" + s.id);
+      activeSessionId = detail.id;
+      try { await api("/session/open", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({session_id: detail.id})}); } catch (e) { /* task running */ }
       document.getElementById("events").innerHTML = "";
       document.getElementById("welcome-intro").style.display = "none";
       const box = document.getElementById("events");
@@ -239,6 +246,18 @@ async function loadSessions() {
       strong.textContent = "Session " + detail.id.slice(0, 8) + " - " + detail.status;
       div.appendChild(strong);
       box.appendChild(div);
+      (detail.messages || []).forEach((m) => {
+        if (!m || (m.role !== "user" && m.role !== "assistant")) return;
+        const text = typeof m.content === "string" ? m.content : "";
+        if (!text.trim()) return;
+        const row = document.createElement("div");
+        row.className = "event";
+        const who = document.createElement("strong");
+        who.textContent = m.role === "user" ? "You" : "Styx";
+        row.appendChild(who);
+        row.appendChild(document.createTextNode(" " + text));
+        box.appendChild(row);
+      });
       document.getElementById("final-report").textContent = detail.summary || "";
       document.getElementById("detail-box").textContent = "Session: " + detail.id + "\nStatus: " + detail.status + "\nTask: " + detail.task + "\nSummary: " + (detail.summary || "") + "\nCommands: " + (detail.commands_run || []).join(", ") + "\nHistory entries: " + (detail.history || []).length;
       showPage("page-chat");
@@ -301,7 +320,8 @@ on("create-workspace", "click", async () => {
 });
 async function startTask(task) {
   document.getElementById("welcome-intro").style.display = "none";
-  await api("/task/start", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({task, provider: document.getElementById("provider-select").value, permission_mode: document.getElementById("mode-select").value})});
+  const started = await api("/task/start", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({task, provider: document.getElementById("provider-select").value, permission_mode: document.getElementById("mode-select").value, continue: !!activeSessionId, session_id: activeSessionId || undefined})});
+  if (started.session_id) activeSessionId = started.session_id;
   showPage("page-chat");
 }
 on("start-task", "click", () => startTask(document.getElementById("task-input").value));
@@ -313,7 +333,8 @@ async function pollEvents() {
     const data = await api("/events?since=" + lastEventId);
     data.events.forEach((ev) => {
       lastEventId = Math.max(lastEventId, ev.id);
-      if (ev.type === "runtime.ready") return;
+      if (ev.type === "runtime.ready" || ev.type === "session.new") return;
+      if (ev.type === "task.started" && ev.session_id) activeSessionId = ev.session_id;
       document.getElementById("welcome-intro").style.display = "none";
       if (ev.type === "approval.requested") {
         currentApproval = ev.payload.approval_id;

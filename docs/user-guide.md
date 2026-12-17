@@ -476,6 +476,14 @@ service also serves the UI over HTTP for local development: run
 `python3 -m styx_harness.desktop.server` from `src/` and open the
 printed URL (it carries the token).
 
+The composer continues the active session: follow-up tasks extend
+the same conversation (same session record, prior messages carried
+over, interrupted tool batches repaired), like CLI
+`sessions resume`. New session starts a fresh conversation;
+opening a session in the sidebar makes it active and shows its
+transcript, and the next task continues it. Switching workspace
+or profile clears the active session.
+
 What you see: sessions sidebar, terminal-first chat with a status
 line, exact-approval cards with inline diffs, slash palette, plan
 banner, files, preview with Monaco, git review with a checkpoint
