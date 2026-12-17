@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.23.0
+
+Ghost-text autocomplete in the full-screen composer:
+
+- While typing, a dim suggestion completes the line from your
+  prompt history (most recent match), or mirrors the highlighted
+  slash-palette row while the palette is open. Right-arrow at the
+  end of the line or Tab accepts it; Esc dismisses it; typing or
+  Backspace recomputes it. The suggestion is display-only until
+  accepted and is never submitted as typed text.
+- No suggestion while a turn is running (steering text queues
+  verbatim), while an approval/question modal is open, while
+  browsing history with Up/Down, or in a multiline buffer. Long
+  suggestions are cut at the composer box edge.
+- Full-screen only; the line REPL keeps readline completion.
+
 ## 0.22.0
 
 Mid-turn steering queue:

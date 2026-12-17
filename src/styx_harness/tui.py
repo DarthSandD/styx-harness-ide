@@ -740,6 +740,20 @@ def truncate_display(text, width):
     return "".join(out) + "…"
 
 
+def cut_display(text, width):
+    """Clip text to a display width with no marker (ghost text)."""
+    if width <= 0:
+        return ""
+    out, used = [], 0
+    for char in str(text):
+        step = char_width(char)
+        if used + step > width:
+            break
+        out.append(char)
+        used += step
+    return "".join(out)
+
+
 def wrap_display(text, width):
     """Word-wrap one logical line to display width; never drops text.
 
@@ -946,6 +960,38 @@ class PromptEditor:
             del self.history[:-500]
 
 
+def ghost_suggestion(text, cursor, history, slash_names=()):
+    """Ghost-text suffix for the composer, or "" for none.
+
+    Pure computation; the app decides when a suggestion may show
+    at all (busy/modal/dismissed suppression lives there). Only a
+    single-line buffer with the cursor at the very end completes:
+    mid-text or multiline ghost text would fight the cursor and
+    the wrap math. Slash-command position ("/me", no space yet)
+    completes from ``slash_names`` in the order given and never
+    falls back to history, so the ghost cannot promise a command
+    the palette does not have; anything else completes from the
+    most recent single-line history entry with this exact prefix.
+    The returned suffix is display-only until accepted; it is
+    never part of the buffer.
+    """
+    text = str(text)
+    if not text or cursor != len(text) or "\n" in text:
+        return ""
+    if text.startswith("/") and not any(
+            char.isspace() for char in text):
+        for name in slash_names:
+            if name.startswith(text) and len(name) > len(text):
+                return name[len(text):]
+        return ""
+    for entry in reversed(list(history or [])):
+        entry = str(entry)
+        if "\n" not in entry and len(entry) > len(text) and \
+                entry.startswith(text):
+            return entry[len(text):]
+    return ""
+
+
 def load_history(path):
     """History entries; multiline entries are stored with \\n escapes."""
     try:
@@ -1043,6 +1089,10 @@ class FullscreenApp:
         self.palette_selected = 0
         self._palette_query = None
         self._palette_dismissed = None
+        # Ghost text: Esc dismisses the suggestion for the exact
+        # buffer text it was shown on; any edit changes the text
+        # and the suggestion recomputes from the new prefix.
+        self._ghost_dismissed = None
         self.scroll_offset = 0     # wrapped rows above the bottom
         self.busy = False
         self.busy_since = None     # time.monotonic() at turn start
@@ -1205,6 +1255,46 @@ class FullscreenApp:
         self._palette_dismissed = None
         return True
 
+    # -- ghost-text autocomplete -----------------------------------------
+    def ghost_text(self):
+        """Dim completion suffix to render after the real text.
+
+        Composition with the palette: while the palette is the
+        active surface the ghost mirrors its highlighted row, so
+        the inline preview and the menu can never disagree (a
+        substring-only highlight shows no ghost); once the palette
+        is dismissed the ghost goes with it. Outside slash-command
+        position the ghost completes from prompt history (the
+        persisted entries the editor was seeded with, plus this
+        session's). Suppressed while busy (steering text is queued
+        verbatim; no completion promises mid-turn), while a modal
+        owns the keys, and while browsing history with Up/Down.
+        """
+        if self.modal is not None or self.busy:
+            return ""
+        editor = self.editor
+        if editor._history_index is not None:
+            return ""
+        if editor.text == self._ghost_dismissed:
+            return ""
+        if self.palette_visible():
+            matches = self.palette_matches()
+            selected = matches[self.palette_selected][0]
+            return ghost_suggestion(
+                editor.text, editor.cursor, [], [selected])
+        if self.palette_query() is not None:
+            return ""
+        return ghost_suggestion(
+            editor.text, editor.cursor, editor.history)
+
+    def _accept_ghost(self):
+        ghost = self.ghost_text()
+        if not ghost:
+            return False
+        self.editor.insert(ghost)
+        self._sync_palette()
+        return True
+
     # -- modal ------------------------------------------------------------
     def open_modal(self, modal):
         self.modal = modal
@@ -1271,7 +1361,11 @@ class FullscreenApp:
             self.clear_scrollback()
         elif key == "esc":
             if palette:
+                # The ghost mirrors the palette, so dismissing
+                # the palette dismisses the ghost with it.
                 self._palette_dismissed = self.palette_query()
+            elif self.ghost_text():
+                self._ghost_dismissed = editor.text
             else:
                 editor.clear()
         elif key in ("enter",):
@@ -1287,7 +1381,7 @@ class FullscreenApp:
         elif key == "tab":
             if palette:
                 self._complete_palette()
-            else:
+            elif not self._accept_ghost():
                 editor.insert("    ")
         elif key == "shift-tab":
             if palette:
@@ -1300,7 +1394,12 @@ class FullscreenApp:
         elif key == "left":
             editor.move_left()
         elif key == "right":
-            editor.move_right()
+            # At end-of-input Right accepts the ghost instead of
+            # moving (there is nowhere to move to); anywhere else
+            # it is the plain cursor key.
+            if editor.cursor != len(editor.text) or \
+                    not self._accept_ghost():
+                editor.move_right()
         elif key == "ctrl-left":
             editor.move_word_left()
         elif key == "ctrl-right":
@@ -1634,6 +1733,7 @@ class FullscreenApp:
                     cursor_row - self.MAX_EDITOR_ROWS + 1,
                     len(visual) - self.MAX_EDITOR_ROWS))
             shown = visual[view_start:view_start + self.MAX_EDITOR_ROWS]
+            ghost = self.ghost_text()
             mark = "> " if self.ascii else "❯ "
             for offset, (start, chunk) in enumerate(shown):
                 gutter = mark if view_start + offset == 0 else "  "
@@ -1650,6 +1750,19 @@ class FullscreenApp:
                                 "placeholder")]
                 else:
                     content = [(gutter, "prompt"), (chunk, "editor")]
+                    if ghost and \
+                            start + len(chunk) == len(self.editor.text):
+                        # Ghost rides on the last visual row only,
+                        # cut at the box edge: it never wraps, never
+                        # shifts the real text, and the cursor stays
+                        # after the real text (editor_cursor above
+                        # is computed from the buffer alone).
+                        room = width - self.EDITOR_GUTTER \
+                            - self.EDITOR_RIGHT \
+                            - display_width(chunk)
+                        shown_ghost = cut_display(ghost, room)
+                        if shown_ghost:
+                            content.append((shown_ghost, "ghost"))
                 editor_rows.append((start, chunk,
                                     self._boxed(content, width)))
             editor_cursor = (cursor_row - view_start, cursor_col)
@@ -1877,7 +1990,7 @@ class FullscreenSession:
         "plain": 0, "modal": 0, "modal_title": 2,
         "modal_choice": 3, "border": 4, "placeholder": 4,
         "mode": 4, "mode_alert": 1, "hint": 4, "spinner": 1,
-        "queued": 4,
+        "queued": 4, "ghost": 4,
         "banner_border": 4, "banner_title": 1, "banner_heading": 1,
         "banner_accent": 1, "banner_text": 3, "banner_muted": 4,
         "banner_faint": 4,
@@ -2048,6 +2161,7 @@ class FullscreenSession:
             attr |= curses.A_BOLD
         if style in ("status", "statusbar", "separator", "palette",
                      "border", "placeholder", "mode", "hint", "queued",
+                     "ghost",
                      "banner_border", "banner_muted", "banner_faint"):
             attr |= curses.A_DIM
         if style == "placeholder":

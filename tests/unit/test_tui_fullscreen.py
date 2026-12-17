@@ -229,7 +229,7 @@ class AppTests(unittest.TestCase):
     def test_composer_box_placeholder_mode_chip_and_single_hint(self):
         app = make_app(mode="ask")
         app.append_styled(render_banner_segments(
-            "0.22.0", "/ws", "mock", "demo", "ask"))
+            "0.23.0", "/ws", "mock", "demo", "ask"))
         frame = app.render_frame(100, 26)
         text = frame.text()
         lines = text.split("\n")

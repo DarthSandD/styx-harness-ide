@@ -125,6 +125,18 @@ composer so you can send or edit them.
 The line REPL has no mid-turn input: typing waits until the turn
 finishes. Steering needs the full-screen surface.
 
+## Ghost-text autocomplete (full-screen only)
+
+As you type in the full-screen composer, a dim suggestion may
+complete the line from your prompt history (the most recent entry
+with that prefix). While the slash palette is open the suggestion
+mirrors its highlighted command instead. Press Right-arrow at the
+end of the line, or Tab, to accept the suggestion; Esc dismisses
+it without clearing your text; typing or Backspace updates it.
+The suggestion is never sent unless you accept it. It stays off
+while a turn is running, while a prompt modal is open, while you
+browse history with Up/Down, and in multiline input.
+
 ## Configuration
 
 Layers, lowest precedence first: user settings
