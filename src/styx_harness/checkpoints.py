@@ -52,8 +52,13 @@ class CheckpointManager:
     """Snapshot, list, and restore workspace checkpoints via shadow git."""
 
     def __init__(self, workspace, data_dir):
-        self.workspace = Path(os.path.abspath(os.fspath(workspace)))
-        self.data_dir = Path(os.path.abspath(os.fspath(data_dir)))
+        # Canonicalize: callers pass the same workspace as raw,
+        # symlinked (/var vs /private/var on macOS), or 8.3-short
+        # (Windows temp) paths, and the shadow repo is keyed by
+        # this string. Without realpath, desktop list/rewind
+        # cannot see checkpoints the runtime took.
+        self.workspace = Path(os.path.realpath(os.fspath(workspace)))
+        self.data_dir = Path(os.path.realpath(os.fspath(data_dir)))
         key = hashlib.sha256(str(self.workspace).encode("utf-8")).hexdigest()[:16]
         self.git_dir = self.data_dir / "checkpoints" / key / "git"
         self.last_error = ""

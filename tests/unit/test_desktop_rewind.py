@@ -36,7 +36,12 @@ class TestDesktopRewind(unittest.TestCase):
         self.note = os.path.join(self.ws, "note.txt")
         with open(self.note, "w", encoding="utf-8") as handle:
             handle.write("v1\n")
-        manager = CheckpointManager(self.ws, self.data)
+        # Snapshot via a non-canonical alias where the platform
+        # has one (macOS /var, Windows 8.3 temp): the desktop
+        # server lists via WorkspaceManager's realpath root, and
+        # both must key the same shadow repo.
+        manager = CheckpointManager(
+            os.path.join(self.ws, "..", "ws"), self.data)
         self.checkpoint = manager.snapshot("before second turn")
         self.assertIsNotNone(self.checkpoint, manager.last_error)
         with open(self.note, "w", encoding="utf-8") as handle:
