@@ -28,15 +28,15 @@ Endpoints, all JSON unless noted:
        /api/memory/bounded, /api/audit, /api/settings,
        /api/checkpoints, /api/inbox, /api/journey, /api/context,
        /api/skills, /api/profiles, /api/cron, /api/gateway,
-       /api/stack,
+       /api/models, /api/stack,
        /api/terminal/<id>
   POST /api/workspace/open, /api/workspace/create, /api/file,
        /api/file/delete, /api/file/rename, /api/file/revert,
        /api/task/start, /api/task/cancel, /api/session/new,
        /api/session/open,
        /api/approvals/<id>,
-       /api/memory, /api/settings, /api/checkpoints/restore,
-       /api/session/rewind,
+       /api/memory, /api/settings, /api/model,
+       /api/checkpoints/restore, /api/session/rewind,
        /api/inbox/<id>, /api/profiles/use, /api/terminal/create,
        /api/terminal/input, /api/terminal/stop, /api/providers/test
   DELETE /api/memory/<id>
@@ -56,7 +56,8 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 from styx_harness import __version__
 from styx_harness.agent.runtime import AgentRuntime
-from styx_harness.config import DEFAULT_BASE_URL, StyxConfig
+from styx_harness.config import (
+    DEFAULT_BASE_URL, DEFAULT_ROUTER_MODEL, StyxConfig)
 from styx_harness.desktop.state import AppState
 from styx_harness.logging.audit import AuditLogger, redact_text
 from styx_harness.memory.json_store import JsonMemoryStore
@@ -128,6 +129,135 @@ _STATIC_TYPES = {".html": "text/html; charset=utf-8",
                  ".mjs": "text/javascript; charset=utf-8",
                  ".json": "application/json"}
 
+DESKTOP_PROVIDERS = ("mock", "styx_router", "openai_compatible",
+                     "anthropic")
+# Routes with no default model: starting one without a chosen
+# model is refused up front instead of failing inside the run.
+_MODEL_REQUIRED = ("anthropic", "openai_compatible")
+
+
+def _clean_model(value) -> str:
+    model = str(value or "").strip()
+    if len(model) > 200 or any(ch.isspace() or ord(ch) < 32
+                               for ch in model):
+        raise ValueError("model id must be one token of at most "
+                         "200 characters")
+    return model
+
+
+def _default_model(provider: str) -> str:
+    if provider == "styx_router":
+        return DEFAULT_ROUTER_MODEL
+    if provider == "mock":
+        return "mock"
+    return ""
+
+
+def _current_model(state, provider: str, env_config=None) -> str:
+    """Effective model for a provider: the saved picker choice for
+    that provider, else STYX_MODEL, else the route default. A model
+    saved under another provider never leaks into this route."""
+    if state.settings.get("provider") == provider:
+        saved = str(state.settings.get("model", "") or "").strip()
+        if saved:
+            return saved
+    env = env_config or StyxConfig.from_env()
+    return (env.model or "").strip() or _default_model(provider)
+
+
+def _validate_model_choice(provider: str, model: str) -> str:
+    """Return the effective model, or raise with a picker hint."""
+    model = _clean_model(model)
+    effective = model or _default_model(provider)
+    if provider in _MODEL_REQUIRED and not effective:
+        raise ValueError(
+            "choose a model for %s first (Model button or /model); "
+            "this route has no default model" % provider)
+    return effective
+
+
+def _fetch_model_list(url: str, headers: dict) -> list[dict]:
+    request = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(request, timeout=3) as resp:
+        body = json.loads(resp.read().decode("utf-8"))
+    models = []
+    seen = set()
+    for item in body.get("data", []) if isinstance(body, dict) else []:
+        if not isinstance(item, dict):
+            continue
+        model_id = str(item.get("id", "") or "").strip()
+        if not model_id or model_id in seen:
+            continue
+        seen.add(model_id)
+        models.append({"id": model_id, "listed": True,
+                       "label": str(item.get("display_name", "")
+                                    or model_id)})
+        if len(models) >= 200:
+            break
+    return models
+
+
+def _model_catalog(state, provider: str) -> dict:
+    """Real model list for the picker. Router/OpenAI-compatible and
+    Anthropic lists come from the route's own /models endpoint with
+    the environment key; nothing is hard-coded. When the route
+    cannot be read, the error says so and the current model stays
+    listed, so the picker never invents availability."""
+    env = StyxConfig.from_env()
+    current = _current_model(state, provider, env)
+    models: list[dict] = []
+    source = ""
+    error = ""
+    if provider == "mock":
+        models = [{"id": "mock", "label": "Mock (offline)",
+                   "listed": True}]
+        source = "built-in"
+    elif provider in ("styx_router", "openai_compatible"):
+        base = (state.settings.get("base_url", "") or env.base_url
+                or DEFAULT_BASE_URL).rstrip("/")
+        if base.endswith("/chat/completions"):
+            base = base[: -len("/chat/completions")]
+        headers = {}
+        if env.api_key():
+            headers["Authorization"] = "Bearer " + env.api_key()
+        source = base + "/models"
+        try:
+            models = _fetch_model_list(source, headers)
+        except Exception as exc:
+            error = ("model list unavailable from %s: %s. Enter a "
+                     "model id manually; it is saved unverified."
+                     % (base, redact_text(str(exc)).replace(
+                         env.api_key(), "***") if env.api_key()
+                        else redact_text(str(exc))))
+    elif provider == "anthropic":
+        base = (env.anthropic_base_url or "").rstrip("/")
+        url = base + ("/models" if base.endswith("/v1")
+                      else "/v1/models")
+        source = url
+        if not env.anthropic_api_key():
+            error = ("%s is not set in the environment, so the "
+                     "Anthropic model list cannot be read. Enter a "
+                     "model id manually; it is saved unverified."
+                     % env.anthropic_api_key_env)
+        else:
+            try:
+                models = _fetch_model_list(url, {
+                    "x-api-key": env.anthropic_api_key(),
+                    "anthropic-version": "2023-06-01"})
+            except Exception as exc:
+                error = ("model list unavailable from %s: %s. Enter "
+                         "a model id manually; it is saved "
+                         "unverified."
+                         % (base, redact_text(str(exc)).replace(
+                             env.anthropic_api_key(), "***")))
+    if current and current not in [m["id"] for m in models]:
+        models.insert(0, {"id": current, "label": current,
+                          "listed": False})
+    for item in models:
+        item["current"] = item["id"] == current
+    return {"provider": provider, "current": current,
+            "models": models, "source": source, "error": error}
+
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
@@ -181,7 +311,7 @@ class Handler(BaseHTTPRequestHandler):
         return True
 
     def _task_runner(self, task: str, provider_name: str, permission_mode: str, mock_script=None,
-                     continue_session_id: str = ""):
+                     continue_session_id: str = "", model_name: str = ""):
         state = self._state()
         # Same session service as the CLI: config resolution and
         # make_runtime are shared, so settings scopes, trust,
@@ -197,7 +327,8 @@ class Handler(BaseHTTPRequestHandler):
         config.workspace = state.workspace.root
         config.data_dir = _data_dir(state)
         config.provider = provider_name
-        config.model = state.settings.get("model", "") or env_config.model
+        config.model = model_name or _current_model(
+            state, provider_name, env_config)
         config.base_url = (state.settings.get("base_url", "")
                            or env_config.base_url or DEFAULT_BASE_URL)
         config.max_iterations = int(state.settings.get("max_iterations", 20))
@@ -398,7 +529,9 @@ class Handler(BaseHTTPRequestHandler):
             "app": "Styx", "version": __version__, "runtime": "ready",
             "workspace": state.workspace.root,
             "provider": state.settings.get("provider", "mock"),
-            "model": state.settings.get("model", ""),
+            "model": _current_model(
+                state, state.settings.get("provider", "mock")),
+            "configured_model": state.settings.get("model", ""),
             "permission_mode": state.settings.get("permission_mode", "ask"),
             "profile": state.profile_name,
             "active_session_id": state.active_session_id,
@@ -478,6 +611,9 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/status":
                 return _send(self, {"app": "Styx", "version": __version__, "runtime": "ready",
                                     "workspace": state.workspace.root, "provider": state.settings.get("provider"),
+                                    "model": _current_model(
+                                        state, state.settings.get(
+                                            "provider", "mock")),
                                     "permission_mode": state.settings.get("permission_mode"),
                                     "active_session_id": state.active_session_id,
                                     "task": state.current_task})
@@ -620,6 +756,15 @@ class Handler(BaseHTTPRequestHandler):
                 audit = AuditLogger(os.path.join(_data_dir(state), "audit.jsonl"))
                 events = audit.read_all()[-200:]
                 return _send(self, {"events": events})
+            if path == "/api/models":
+                provider = (query.get("provider", [""])[0]
+                            or state.settings.get("provider", "mock"))
+                provider = provider.strip().lower()
+                if provider not in DESKTOP_PROVIDERS:
+                    return _send(self, {"error": "unknown provider: %s "
+                                        "(use %s)" % (provider, ", ".join(
+                                            DESKTOP_PROVIDERS))}, 400)
+                return _send(self, _model_catalog(state, provider))
             if path == "/api/settings":
                 return _send(self, state.settings)
             if path == "/api/git":
@@ -891,15 +1036,34 @@ class Handler(BaseHTTPRequestHandler):
                     except Exception:
                         return _send(self, {"error": "session not found: "
                                             + continue_id}, 404)
-                provider = data.get("provider") or state.settings.get("provider", "mock")
+                provider = str(data.get("provider")
+                               or state.settings.get(
+                                   "provider", "mock")).strip().lower()
+                if provider not in DESKTOP_PROVIDERS:
+                    return _send(self, {"error": "unknown provider: %s "
+                                        "(use %s)" % (provider, ", ".join(
+                                            DESKTOP_PROVIDERS))}, 400)
+                try:
+                    model = _validate_model_choice(
+                        provider,
+                        data["model"] if "model" in data
+                        else _current_model(state, provider))
+                except ValueError as exc:
+                    return _send(self, {"error": str(exc)}, 400)
+                # The picker choice is the session setting: persist
+                # what is about to run so a reload shows the same
+                # provider and model.
+                state.save_settings({"provider": provider,
+                                     "model": model})
                 mode = data.get("permission_mode") or state.settings.get("permission_mode", "ask")
                 thread = threading.Thread(
                     target=self._task_runner,
                     args=(task, provider, mode, data.get("mock_script"),
-                          continue_id), daemon=True)
+                          continue_id, model), daemon=True)
                 state.task_thread = thread
                 thread.start()
                 return _send(self, {"started": True, "task": task,
+                                    "provider": provider, "model": model,
                                     "continued": bool(continue_id),
                                     "session_id": continue_id})
             if path == "/api/task/cancel":
@@ -926,6 +1090,45 @@ class Handler(BaseHTTPRequestHandler):
                 entry = store.add(data.get("kind", "note"), data.get("text", ""), source="desktop")
                 state.bus.emit("memory.created", payload={"id": entry.id})
                 return _send(self, entry.__dict__)
+            if path == "/api/model":
+                provider = str(data.get("provider", "")
+                               or state.settings.get(
+                                   "provider", "mock")).strip().lower()
+                if provider not in DESKTOP_PROVIDERS:
+                    return _send(self, {"error": "unknown provider: %s "
+                                        "(use %s)" % (provider, ", ".join(
+                                            DESKTOP_PROVIDERS))}, 400)
+                try:
+                    effective = _validate_model_choice(
+                        provider, data.get("model", ""))
+                except ValueError as exc:
+                    return _send(self, {"error": str(exc)}, 400)
+                # Verify against the route's own list when it can
+                # be read. An unlisted or unverifiable id is still
+                # saved (router combos and new ids are real), but
+                # the response says plainly that it is unverified
+                # instead of pretending the route accepted it.
+                catalog = _model_catalog(state, provider)
+                verified = any(m["id"] == effective and m.get("listed")
+                               for m in catalog["models"])
+                warning = ""
+                if catalog["error"]:
+                    warning = catalog["error"]
+                elif not verified:
+                    warning = ("%s is not in the route's model list; "
+                               "saved anyway, the route may reject it"
+                               % effective)
+                state.save_settings({"provider": provider,
+                                     "model": effective})
+                state.bus.emit("model.switched", payload={
+                    "provider": provider, "model": effective})
+                running = state.current_task.get("status") == "running"
+                return _send(self, {
+                    "provider": provider, "model": effective,
+                    "verified": verified, "warning": warning,
+                    "applies": ("next task; the running task keeps "
+                                "its model" if running else
+                                "next task")})
             if path == "/api/settings":
                 return _send(self, state.save_settings(data))
             if path == "/api/terminal/create":

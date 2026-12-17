@@ -139,7 +139,8 @@ session service on 127.0.0.1 with a per-launch auth token; every
 request is re-validated server-side. The interface is
 terminal-first: a status line (model, mode, context, cost, inbox),
 inline diffs on exact-approval cards, a slash command palette, a
-plan mode banner, a checkpoint rewind picker, and a context
+plan mode banner, a model picker fed by the route's own model
+list, a checkpoint rewind picker, and a context
 breakdown, alongside the learning surfaces: memory caps, the
 approval inbox, the journey timeline, the skill library with
 curator state, profile switching, and gateway and cron status.

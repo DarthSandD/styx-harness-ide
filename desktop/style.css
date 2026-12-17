@@ -233,3 +233,13 @@ li button { margin: 2px 0; }
 .state-chip { border: 1px solid var(--stroke-strong); border-radius: 10px; padding: 0 8px; font-size: 11px; }
 .state-stale { color: #c08532; } .state-archived { color: var(--tertiary); }
 #inbox-list li, #journey-list li, #checkpoint-list li { margin: 8px 0; }
+
+/* Model picker: status-bar button plus searchable route list. */
+#model-btn { border: none; background: transparent; color: var(--tertiary); font-size: 11px; font-family: var(--mono); padding: 2px 4px; max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#model-btn:hover { color: var(--text); background: var(--active); }
+#model-list { list-style: none; padding-left: 0; max-height: 40vh; overflow: auto; font-family: var(--mono); font-size: 12px; }
+#model-list li { margin: 2px 0; }
+#model-list button { display: block; width: 100%; text-align: left; border: none; background: transparent; padding: 6px 8px; font-family: var(--mono); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#model-list button:hover { background: var(--active); }
+#model-list button.model-current-row { font-weight: 700; color: var(--accent); }
+#model-error { color: var(--warning); }

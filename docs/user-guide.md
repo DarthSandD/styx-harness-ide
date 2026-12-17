@@ -484,6 +484,16 @@ opening a session in the sidebar makes it active and shows its
 transcript, and the next task continues it. Switching workspace
 or profile clears the active session.
 
+The status bar carries a provider select and a model button
+(`/model` opens the same picker): the model list comes from the
+route's own `/models` endpoint, the current model is marked,
+search filters it, and an id the route does not list is saved
+unverified with the warning shown. The choice persists in desktop
+settings and applies to the next task, including a continued
+conversation; a running task keeps its model. Routes with no
+default model (Anthropic, generic OpenAI-compatible) refuse to
+start until a model is chosen.
+
 What you see: sessions sidebar, terminal-first chat with a status
 line, exact-approval cards with inline diffs, slash palette, plan
 banner, files, preview with Monaco, git review with a checkpoint

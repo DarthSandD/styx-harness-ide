@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.26.0
+
+Desktop model picker:
+
+- The status bar now shows the current model as a button next to
+  the provider select, and `/model` opens a real picker instead of
+  only focusing the provider dropdown. The list comes from the
+  route itself (`GET /api/models` reads the router/OpenAI-compatible
+  or Anthropic `/models` endpoint with the environment key; mock is
+  built in), the current model is marked, and search filters the
+  list. Typing an id the route does not list saves it unverified
+  with that warning shown, never as a fake confirmation; an
+  unreachable route or a missing Anthropic key says so plainly.
+- Choosing a model (`POST /api/model`) persists the provider/model
+  pair in desktop settings and applies to the next task, including
+  a continued conversation; a running task keeps its model.
+  Changing the provider adopts that route's current/default model,
+  and a route with no default model (Anthropic, generic
+  OpenAI-compatible) opens the picker instead of silently reusing
+  the previous route's model. Starting such a route with no model
+  chosen is refused up front with a picker hint, and unknown
+  providers are refused instead of failing inside the run.
+- The status bar and overview now report the effective model
+  (saved choice, else `STYX_MODEL`, else the route default), and
+  the provider select syncs from saved settings on load.
+
 ## 0.25.0
 
 Desktop rewind-to-message and live transcript prose:

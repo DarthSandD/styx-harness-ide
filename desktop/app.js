@@ -7,6 +7,8 @@ let currentFile = "";
 let currentTerminal = "";
 let currentApproval = "";
 let activeSessionId = "";
+let currentModel = "";
+let modelCatalog = null;
 
 async function api(path, options) {
   const opts = Object.assign({}, options || {});
@@ -102,7 +104,9 @@ document.querySelectorAll(".tabstrip button[data-side]").forEach((b) => b.addEve
   document.getElementById("side-sessions").classList.toggle("active", b.dataset.side === "sessions");
 }));
 document.querySelectorAll("[data-bot]").forEach((b) => b.addEventListener("click", () => {
-  document.getElementById("provider-select").value = b.dataset.bot;
+  const select = document.getElementById("provider-select");
+  select.value = b.dataset.bot;
+  select.dispatchEvent(new Event("change"));
 }));
 // Isolated profiles load from /api/profiles in loadProfiles().
 document.querySelectorAll(".tabstrip button[data-right]").forEach((b) => b.addEventListener("click", () => showRightPane(b.dataset.right)));
@@ -135,6 +139,10 @@ async function loadStatus() {
       s.cost && s.cost.known ? "cost USD " + s.cost.usd.toFixed(6) : "cost unknown";
     document.getElementById("status-inbox").textContent = "inbox " + s.inbox_pending;
     if (s.version) document.getElementById("status-version").textContent = "Styx " + s.version;
+    const providerSelect = document.getElementById("provider-select");
+    if (s.provider && providerSelect.querySelector('option[value="' + s.provider + '"]')) providerSelect.value = s.provider;
+    currentModel = s.model || "";
+    document.getElementById("model-btn").textContent = "Model: " + (currentModel || "not set");
     if (typeof s.active_session_id === "string") activeSessionId = s.active_session_id;
   } catch (e) {
     document.getElementById("status-left").textContent = "Runtime: unavailable";
@@ -305,7 +313,7 @@ on("search-btn", "click", async () => {
 });
 on("save-settings", "click", async () => {
   const theme = document.getElementById("theme-select").value;
-  await api("/settings", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({theme, permission_mode: document.getElementById("mode-select").value, provider: document.getElementById("provider-select").value})});
+  await api("/settings", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({theme, permission_mode: document.getElementById("mode-select").value, provider: document.getElementById("provider-select").value, model: currentModel})});
   document.documentElement.setAttribute("data-theme", theme === "system" ? "" : theme);
   document.getElementById("settings-status").textContent = "Settings saved.";
 });
@@ -323,8 +331,14 @@ on("create-workspace", "click", async () => {
 });
 async function startTask(task) {
   document.getElementById("welcome-intro").style.display = "none";
-  const started = await api("/task/start", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({task, provider: document.getElementById("provider-select").value, permission_mode: document.getElementById("mode-select").value, continue: !!activeSessionId, session_id: activeSessionId || undefined})});
-  if (started.session_id) activeSessionId = started.session_id;
+  try {
+    const started = await api("/task/start", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({task, provider: document.getElementById("provider-select").value, model: currentModel || undefined, permission_mode: document.getElementById("mode-select").value, continue: !!activeSessionId, session_id: activeSessionId || undefined})});
+    if (started.session_id) activeSessionId = started.session_id;
+    if (started.model) currentModel = started.model;
+  } catch (e) {
+    document.getElementById("task-progress").textContent = "Not started: " + e.message;
+    if (/choose a model/.test(e.message)) openModelPicker();
+  }
   showPage("page-chat");
 }
 on("start-task", "click", () => startTask(document.getElementById("task-input").value));
@@ -336,7 +350,7 @@ async function pollEvents() {
     const data = await api("/events?since=" + lastEventId);
     data.events.forEach((ev) => {
       lastEventId = Math.max(lastEventId, ev.id);
-      if (ev.type === "runtime.ready" || ev.type === "session.new") return;
+      if (ev.type === "runtime.ready" || ev.type === "session.new" || ev.type === "model.switched") return;
       if (ev.type === "task.started" && ev.session_id) activeSessionId = ev.session_id;
       document.getElementById("welcome-intro").style.display = "none";
       if (ev.type === "approval.requested") {
@@ -435,8 +449,9 @@ const STYX_COMMANDS = [
   ["Open audit overlay", () => openOverlay("audit-modal")],
   ["Open cron overlay", () => openOverlay("cron-modal")],
   ["Open profiles overlay", () => openOverlay("profiles-modal")],
-  ["Use Mock provider", () => { document.getElementById("provider-select").value = "mock"; }],
-  ["Use Router provider", () => { document.getElementById("provider-select").value = "openai_compatible"; }],
+  ["Choose model", () => openModelPicker()],
+  ["Use Mock provider", () => { const s = document.getElementById("provider-select"); s.value = "mock"; s.dispatchEvent(new Event("change")); }],
+  ["Use Router provider", () => { const s = document.getElementById("provider-select"); s.value = "openai_compatible"; s.dispatchEvent(new Event("change")); }],
   ["Open learning page", () => { showPage("page-learning"); loadLearning(); }],
   ["Open context pane", () => { showRightPane("context"); loadContext(); }],
   ["Toggle plan mode", () => document.getElementById("plan-toggle").click()],
@@ -646,6 +661,87 @@ document.querySelectorAll("#sidebar-nav button[data-page]").forEach((b) =>
   }));
 on("new-profile-btn", "click", loadProfiles);
 
+
+// Model picker: the list is the route's own /models answer, the
+// current model is marked, search filters, and typing an id the
+// route does not list saves it unverified with the warning shown,
+// never as a fake confirmation.
+function renderModelList(filter) {
+  const list = document.getElementById("model-list");
+  list.innerHTML = "";
+  const q = (filter || "").trim().toLowerCase();
+  const models = (modelCatalog && modelCatalog.models) || [];
+  const shown = models.filter((m) => !q || m.id.toLowerCase().includes(q) || (m.label || "").toLowerCase().includes(q));
+  if (!shown.length) {
+    list.appendChild(el("li", q ? "No listed model matches. Press Enter to use \"" + filter.trim() + "\" unverified." : "No models listed for this route. Type a model id and press Enter.", "muted"));
+    return;
+  }
+  shown.forEach((m) => {
+    const li = el("li");
+    const b = el("button", m.id + (m.label && m.label !== m.id ? "  " + m.label : "") + (m.current ? "  (current)" : "") + (m.listed === false ? "  (not in route list)" : ""));
+    if (m.current) b.className = "model-current-row";
+    b.addEventListener("click", () => chooseModel(m.id));
+    li.appendChild(b);
+    list.appendChild(li);
+  });
+}
+async function openModelPicker() {
+  openOverlay("model-modal");
+  const provider = document.getElementById("provider-select").value;
+  document.getElementById("model-current").textContent = "Loading models for " + provider + "...";
+  document.getElementById("model-error").textContent = "";
+  document.getElementById("model-search").value = "";
+  try {
+    modelCatalog = await api("/models?provider=" + encodeURIComponent(provider));
+    document.getElementById("model-current").textContent =
+      provider + " / " + (modelCatalog.current || "no model chosen") +
+      (modelCatalog.source ? "  (list: " + modelCatalog.source + ")" : "");
+    document.getElementById("model-error").textContent = modelCatalog.error || "";
+    renderModelList("");
+  } catch (e) {
+    modelCatalog = null;
+    document.getElementById("model-current").textContent = provider;
+    document.getElementById("model-error").textContent = e.message;
+    renderModelList("");
+  }
+  document.getElementById("model-search").focus();
+}
+async function chooseModel(model) {
+  const provider = document.getElementById("provider-select").value;
+  try {
+    const result = await api("/model", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({provider, model})});
+    currentModel = result.model;
+    document.getElementById("model-btn").textContent = "Model: " + currentModel;
+    document.getElementById("task-progress").textContent =
+      "Model: " + result.provider + "/" + result.model + " (" + result.applies + ")" +
+      (result.warning ? ". " + result.warning : "");
+    document.getElementById("model-modal").classList.add("hidden");
+    loadStatus();
+  } catch (e) {
+    document.getElementById("model-error").textContent = e.message;
+  }
+}
+on("model-btn", "click", openModelPicker);
+on("model-search", "input", (e) => renderModelList(e.target.value));
+on("model-search", "keydown", (e) => {
+  if (e.key !== "Enter") return;
+  const typed = e.target.value.trim();
+  if (typed) chooseModel(typed);
+});
+// Changing provider adopts that route's current/default model and
+// persists the pair; a route with no model opens the picker
+// instead of silently keeping the previous route's model.
+on("provider-select", "change", async (e) => {
+  const provider = e.target.value;
+  try {
+    const catalog = await api("/models?provider=" + encodeURIComponent(provider));
+    if (!catalog.current) { openModelPicker(); return; }
+    await chooseModel(catalog.current);
+  } catch (err) {
+    document.getElementById("task-progress").textContent = "Provider: " + err.message;
+  }
+});
+
 // Plan mode presentation: a visible state, not a hidden flag.
 on("plan-toggle", "click", () => {
   const mode = document.getElementById("mode-select");
@@ -672,7 +768,7 @@ function runSlash(command) {
   const actions = {
     "/help": () => document.getElementById("cmd-btn").click(),
     "/status": loadStatus,
-    "/model": () => document.getElementById("provider-select").focus(),
+    "/model": () => openModelPicker(),
     "/plan": () => document.getElementById("plan-toggle").click(),
     "/context": () => { showRightPane("context"); loadContext(); },
     "/checkpoints": () => { showRightPane("review"); loadCheckpoints(); },
