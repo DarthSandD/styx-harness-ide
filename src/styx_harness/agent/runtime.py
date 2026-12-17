@@ -60,6 +60,12 @@ reflection_mode=auto, a finished root session runs the hidden
 reflection profile (memory_propose and skill_propose only) into
 the inbox; manual and off never spend reflection tokens.
 
+Mid-turn steering: steer() queues a user message from another
+thread (full-screen TUI) for delivery at the next turn boundary;
+a steer pending at a final answer continues the loop, and steers
+still pending when a run stops ride in the result dict as
+pending_steers for the caller to carry over.
+
 Every step is appended to the event store when one is available, and
 the legacy session history is kept for the desktop and existing
 tests. Secrets are redacted in events, history, and tool results.
@@ -214,6 +220,14 @@ class AgentRuntime:
         self._auto_reviewer_error = ''
         self.stream_callback = stream_callback
         self.cancelled = False
+        # Mid-turn steering queue: steer() may be called from
+        # another thread (the full-screen TUI key reader) while
+        # run() executes on the main thread. Only the queue is
+        # shared; messages are appended by run() itself at turn
+        # boundaries. Steers apply to this runtime instance only
+        # and never propagate to child runtimes.
+        self._steer_lock = threading.Lock()
+        self._steer_queue: list[str] = []
         self._legacy_call_counter = 0
         self._repeat_signature = ""
         self._repeat_count = 0
@@ -298,6 +312,61 @@ class AgentRuntime:
             children = list(self._active_children)
         for child in children:
             child.cancel()
+
+    MAX_PENDING_STEERS = 20
+
+    def steer(self, text: str) -> bool:
+        """Queue a user message for the next turn boundary.
+
+        Thread-safe: the full-screen TUI calls this from its key
+        reader thread while run() executes. Returns False for
+        empty text or when 20 steers are already pending, so the
+        caller can keep the text instead of losing it. A queued
+        steer is delivered as a user message before the next
+        provider call, and a steer pending when the model gives a
+        final answer continues the loop instead of finishing.
+        """
+        cleaned = str(text or "").strip()
+        if not cleaned:
+            return False
+        with self._steer_lock:
+            if len(self._steer_queue) >= self.MAX_PENDING_STEERS:
+                return False
+            self._steer_queue.append(cleaned)
+            pending = len(self._steer_queue)
+        # Event only, no _record: _record saves the session, which
+        # run() also does on its own thread; the event store is
+        # lock-guarded and redacts like other user text.
+        self._append_event("steer_queued", {
+            "content": cleaned, "text": cleaned, "pending": pending})
+        return True
+
+    def pending_steers(self) -> list[str]:
+        """Snapshot of queued, undelivered steers, FIFO order."""
+        with self._steer_lock:
+            return list(self._steer_queue)
+
+    def take_pending_steers(self) -> list[str]:
+        """Remove and return queued steers (ownership transfer).
+
+        _finish uses this so undelivered steers ride in the result
+        dict exactly once; the CLI also uses it after a
+        KeyboardInterrupt, where no result dict exists.
+        """
+        with self._steer_lock:
+            pending, self._steer_queue = self._steer_queue, []
+        return pending
+
+    def _drain_steers(self, messages: list[dict]) -> int:
+        """Append queued steers as user messages; return count."""
+        pending = self.take_pending_steers()
+        for text in pending:
+            messages.append({"role": "user", "content": text})
+            self._append_event("user_message", {
+                "content": text, "text": text, "steer": True})
+        if pending:
+            self._sync_session(messages)
+        return len(pending)
 
     def _sandbox_network_block(self) -> str:
         """Reason string when the sandbox dial blocks network, else "".
@@ -3132,6 +3201,9 @@ class AgentRuntime:
         """
         start = time.monotonic()
         self._initial_files = self._snapshot()
+        # Cancellation applies to the run in flight, not forever:
+        # an interrupted REPL turn must not poison the next one.
+        self.cancelled = False
         self.state.consecutive_failures = 0
         self._pending_stop = None
         if task is not None:
@@ -3237,6 +3309,12 @@ class AgentRuntime:
             # Staged compaction before the provider call, so a long
             # task compacts and continues instead of overflowing.
             messages = self._maybe_compact(messages)
+            # Steering drain point: after the cancel/budget/limit
+            # checks above (a stopped run leaves steers pending
+            # for the result dict) and after compaction (a fresh
+            # steer is never summarized away), before the provider
+            # call, FIFO.
+            self._drain_steers(messages)
             self.state.iterations += 1
             try:
                 turn = self._next_turn(messages, ask_callback)
@@ -3290,6 +3368,13 @@ class AgentRuntime:
                     budget = self._budget_exceeded()
                     if budget:
                         return self._finish(budget, "stopped", "session_stopped", messages)
+                    # A steer queued while this final answer was
+                    # being produced prevents the session ending:
+                    # deliver it and take another turn. The loop
+                    # top re-checks cancel/iteration/budget limits
+                    # before that turn runs.
+                    if self._drain_steers(messages):
+                        continue
                     return self._finish(turn["text"], "finished", "session_finished", messages)
                 self.state.consecutive_failures += 1
                 self.state.failures.append("provider returned empty text with no tool calls")
@@ -3478,9 +3563,14 @@ class AgentRuntime:
         self.audit.log("finish", session_id=self.session["id"], summary=summary,
                        iterations=self.state.iterations, commands_run=self.state.commands_run)
         self._emit({"type": event_type, "summary": summary, "status": status})
+        # Undelivered steers (cancel, budget, limits) transfer to
+        # the caller exactly once so it can carry them to the
+        # next prompt; empty when everything was delivered.
+        pending_steers = self.take_pending_steers()
         return {
             "status": status,
             "summary": summary,
+            "pending_steers": pending_steers,
             "iterations": self.state.iterations,
             "commands_run": self.state.commands_run,
             "failures": self.state.failures,

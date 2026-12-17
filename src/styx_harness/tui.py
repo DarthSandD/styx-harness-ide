@@ -12,6 +12,9 @@ is a curses alternate-screen app: scrollback pane, multiline prompt
 editor, live slash palette, status bar, optional mouse (wheel scroll,
 click to place the cursor or pick a palette row), bracketed paste,
 and modal approval / question prompts that never leave the screen.
+While a turn runs, the composer stays live: Enter queues the text
+as a steer for the next turn boundary, Esc/Ctrl-C interrupt, and
+approval/question modals keep exclusive keyboard ownership.
 Its state machine (``FullscreenApp``) is pure and unit-testable
 without a TTY; ``FullscreenSession`` is the thin curses driver.
 Where curses or a TTY is unavailable (Windows, pipes, TERM=dumb,
@@ -1044,6 +1047,14 @@ class FullscreenApp:
         self.busy = False
         self.busy_since = None     # time.monotonic() at turn start
         self.busy_tokens = None    # cumulative tokens, when known
+        # Mid-turn steering: while busy the composer stays live;
+        # Enter queues the text through on_steer (CLI wires it to
+        # runtime.steer), Esc/Ctrl-C call on_interrupt (wired to
+        # runtime.cancel). queued_count is what the status row
+        # shows; the session ticker re-syncs it from the runtime.
+        self.queued_count = 0
+        self.on_steer = None
+        self.on_interrupt = None
         self.tick = 0
         self.modal = None
         self._open_line = None     # index of a streaming partial line
@@ -1137,9 +1148,13 @@ class FullscreenApp:
         if not busy:
             self.busy_since = None
             self.busy_tokens = None
+            self.queued_count = 0
         elif tokens is not None:
             self.busy_tokens = int(tokens)
         self.busy = busy
+
+    def set_queued_count(self, count):
+        self.queued_count = max(0, int(count or 0))
 
     # -- slash palette --------------------------------------------------
     def palette_query(self):
@@ -1150,6 +1165,11 @@ class FullscreenApp:
         return None
 
     def palette_matches(self):
+        if self.busy:
+            # No palette mid-turn: a slash line typed while busy
+            # is queued as a plain-text steer, never executed
+            # mid-turn, so completing it would promise otherwise.
+            return []
         query = self.palette_query()
         if query is None or query == self._palette_dismissed:
             return []
@@ -1196,6 +1216,10 @@ class FullscreenApp:
 
     # -- key handling -----------------------------------------------------
     def handle_paste(self, text):
+        with self._lock:
+            return self._handle_paste(text)
+
+    def _handle_paste(self, text):
         if self.modal is not None:
             if self.modal.kind == "text":
                 self.modal.editor.insert(
@@ -1206,8 +1230,27 @@ class FullscreenApp:
         return None
 
     def handle_key(self, key):
+        # The busy-reader thread calls this while the ticker
+        # renders; serialize against render_frame.
+        with self._lock:
+            return self._handle_key(key)
+
+    def _handle_key(self, key):
         if self.modal is not None:
             return self._handle_modal_key(key)
+        if self.busy:
+            # Mid-turn steering keys. Everything else (typing,
+            # cursor, kills, scroll) falls through to the normal
+            # editor handling below, so the composer stays fully
+            # editable while a turn runs.
+            if key == "enter":
+                return self._queue_steer()
+            if key in ("esc", "ctrl-c"):
+                return self._interrupt()
+            if key == "ctrl-d":
+                # Never exit mid-turn; delete-char only.
+                self.editor.delete()
+                return None
         self._sync_palette()
         palette = self.palette_matches()
         editor = self.editor
@@ -1299,6 +1342,51 @@ class FullscreenApp:
             editor.insert(key)
         self._sync_palette()
         return None
+
+    def _queue_steer(self):
+        """Enter while busy: queue composer text as a steer.
+
+        Slash commands typed while busy are queued as plain text
+        steers for the model; they are not executed mid-turn.
+        When the queue refuses the text (full), the composer keeps
+        it so nothing the user typed is lost.
+        """
+        text = self.editor.text
+        if not text.strip():
+            return None
+        accepted = True
+        if self.on_steer is not None:
+            try:
+                accepted = bool(self.on_steer(text.strip()))
+            except Exception:
+                accepted = False
+        if not accepted:
+            self.append_line(
+                "steer queue full; message kept in the composer",
+                "status")
+            return None
+        self.editor.remember(text)
+        self.editor.clear()
+        self.queued_count += 1
+        self.scroll_offset = 0
+        for index, part in enumerate(text.strip().split("\n")):
+            self.append_line(
+                ("queued: " if index == 0 else "  ") + part, "queued")
+        return ("steer", text.strip())
+
+    def _interrupt(self):
+        """Esc/Ctrl-C while busy: request turn cancellation.
+
+        Composer text stays put, so a half-typed steer survives
+        the interrupt and can be sent as the next prompt.
+        """
+        if self.on_interrupt is not None:
+            try:
+                self.on_interrupt()
+            except Exception:
+                pass
+        self.append_line("interrupt requested", "status")
+        return ("interrupt",)
 
     def _submit(self):
         text = self.editor.text
@@ -1549,11 +1637,14 @@ class FullscreenApp:
             mark = "> " if self.ascii else "❯ "
             for offset, (start, chunk) in enumerate(shown):
                 gutter = mark if view_start + offset == 0 else "  "
+                placeholder = ("Type to queue a message for the "
+                               "next turn" if self.busy
+                               else self.placeholder)
                 if not self.editor.text and offset == 0 and \
-                        self.placeholder:
+                        placeholder:
                     content = [(gutter, "prompt"),
                                (truncate_display(
-                                   self.placeholder,
+                                   placeholder,
                                    width - self.EDITOR_GUTTER
                                    - self.EDITOR_RIGHT),
                                 "placeholder")]
@@ -1643,6 +1734,9 @@ class FullscreenApp:
             if self.busy_tokens:
                 left.append(("%s{:,} tok".format(self.busy_tokens)
                              % sep, "statusbar"))
+            if self.queued_count:
+                left.append(("%s%d queued" % (sep, self.queued_count),
+                             "statusbar"))
         else:
             left = [(self.status or "ready", "statusbar")]
         left_width = sum(display_width(text) for text, _s in left)
@@ -1783,6 +1877,7 @@ class FullscreenSession:
         "plain": 0, "modal": 0, "modal_title": 2,
         "modal_choice": 3, "border": 4, "placeholder": 4,
         "mode": 4, "mode_alert": 1, "hint": 4, "spinner": 1,
+        "queued": 4,
         "banner_border": 4, "banner_title": 1, "banner_heading": 1,
         "banner_accent": 1, "banner_text": 3, "banner_muted": 4,
         "banner_faint": 4,
@@ -1802,6 +1897,35 @@ class FullscreenSession:
         self._colors = False
         self._ticker_stop = None
         self._ticker_thread = None
+        # Mid-turn steering callbacks; the CLI sets on_steer to
+        # runtime.steer and on_interrupt to runtime.cancel. They
+        # live on the app (handle_key uses them); the session
+        # properties below delegate. queued_count_fn, when set,
+        # is polled by the ticker so the status row tracks the
+        # runtime queue as steers are delivered.
+        self.queued_count_fn = None
+        self._key_timeout = -1
+        self._busy_stop = None
+        self._busy_thread = None
+        self._reader_pause = threading.Event()
+        self._reader_idle = threading.Event()
+        self._reader_idle.set()
+
+    @property
+    def on_steer(self):
+        return self.app.on_steer
+
+    @on_steer.setter
+    def on_steer(self, callback):
+        self.app.on_steer = callback
+
+    @property
+    def on_interrupt(self):
+        return self.app.on_interrupt
+
+    @on_interrupt.setter
+    def on_interrupt(self, callback):
+        self.app.on_interrupt = callback
 
     # -- lifecycle ------------------------------------------------------
     def start(self):
@@ -1869,6 +1993,7 @@ class FullscreenSession:
         if not self._started and self.window is None:
             return
         self._started = False
+        self._stop_busy_reader()
         self._stop_ticker()
         curses = self._curses
         if curses is None:
@@ -1922,7 +2047,7 @@ class FullscreenSession:
                      "mode_alert", "banner_title", "banner_heading"):
             attr |= curses.A_BOLD
         if style in ("status", "statusbar", "separator", "palette",
-                     "border", "placeholder", "mode", "hint",
+                     "border", "placeholder", "mode", "hint", "queued",
                      "banner_border", "banner_muted", "banner_faint"):
             attr |= curses.A_DIM
         if style == "placeholder":
@@ -1964,11 +2089,23 @@ class FullscreenSession:
                 pass
 
     # -- input --------------------------------------------------------------
-    def read_key(self):
-        """One normalized key; mouse events return ("mouse", y, x, btn)."""
-        curses = self._curses
-        self.window.timeout(-1)
-        key = self.window.get_wch()
+    def read_key(self, timeout_ms=-1):
+        """One normalized key; mouse events return ("mouse", y, x, btn).
+
+        With timeout_ms >= 0 a silent window returns None instead
+        of blocking (curses raises on timeout); the busy reader
+        polls this way so it can stop, or yield the keyboard to a
+        modal, within one poll interval. Escape/paste sub-reads
+        restore this timeout when they finish.
+        """
+        self._key_timeout = timeout_ms
+        self.window.timeout(timeout_ms)
+        try:
+            key = self.window.get_wch()
+        except Exception:
+            if timeout_ms >= 0:
+                return None
+            raise
         if isinstance(key, int):
             return self._named_key(key)
         if key == "\x1b":
@@ -2054,7 +2191,7 @@ class FullscreenSession:
                 if sequence.startswith("O") and len(sequence) == 2:
                     break
         finally:
-            self.window.timeout(-1)
+            self.window.timeout(self._key_timeout)
         key = parse_escape_sequence(sequence)
         if key == "paste-start":
             return ("paste", self._read_paste())
@@ -2082,7 +2219,7 @@ class FullscreenSession:
                     buffer = buffer[-len(end_marker):]
             chars.append(buffer)
         finally:
-            self.window.timeout(-1)
+            self.window.timeout(self._key_timeout)
         text = "".join(chars)
         return text.replace("\r\n", "\n").replace("\r", "\n")
 
@@ -2096,6 +2233,9 @@ class FullscreenSession:
     # -- blocking loops -------------------------------------------------------
     def read_line(self):
         """Editor loop; returns submitted text, raises EOFError to exit."""
+        # The busy reader must be joined before this loop reads,
+        # even if a caller forgot set_busy(False).
+        self._stop_busy_reader()
         self.app.set_busy(False)
         while True:
             self.draw()
@@ -2113,6 +2253,11 @@ class FullscreenSession:
                 raise EOFError
 
     def _run_modal(self, modal):
+        # The modal owns the keyboard exclusively: pause the busy
+        # reader and wait until it is out of get_wch before the
+        # first modal read, so no key is double-read or eaten by
+        # the composer. Resume afterwards if the turn still runs.
+        self._pause_busy_reader()
         self.app.open_modal(modal)
         try:
             while not modal.done:
@@ -2125,11 +2270,16 @@ class FullscreenSession:
         finally:
             self.app.close_modal()
             self.draw()
+            if self.app.busy:
+                self._resume_busy_reader()
         return modal.result
 
     def approval_callback(self, command_or_key, cwd, risk, reasons,
                           detail=None):
         """Exact-approval modal; same verdicts as the line callback."""
+        # Pause before the card is visible, so an anticipatory
+        # "1" cannot land in the composer as a steer.
+        self._pause_busy_reader()
         card = render_approval(Theme(enabled=False), command_or_key,
                                cwd, risk, reasons, detail)
         # Full exact card in scrollback (modal body may truncate a
@@ -2156,6 +2306,7 @@ class FullscreenSession:
 
     def ask(self, question, options=None):
         """ask_user modal; numbered options or free text, as line mode."""
+        self._pause_busy_reader()
         options = [str(o) for o in (options or []) if str(o).strip()]
         body = [str(question)]
         for index, option in enumerate(options, 1):
@@ -2182,9 +2333,92 @@ class FullscreenSession:
         self.app.set_busy(busy, tokens=tokens)
         if busy:
             self._start_ticker()
+            self._start_busy_reader()
         else:
+            # Stop and join the key reader before read_line
+            # resumes, so no key is lost or double-consumed.
+            self._stop_busy_reader()
             self._stop_ticker()
         self.draw()
+
+    # While a turn runs and no modal is open, a key-reader thread
+    # keeps the composer live: typing edits, Enter queues a steer
+    # through on_steer, Esc/Ctrl-C interrupt through
+    # on_interrupt. It polls with a short curses timeout so it
+    # can stop at turn end or yield the keyboard to a modal
+    # (approval/ask) within one poll interval; _pause_busy_reader
+    # waits for that yield before the modal reads. A key pressed
+    # in the same instant a modal opens may still land in the
+    # composer as a busy key; it is never read twice.
+    def _start_busy_reader(self):
+        if not self._started:
+            return
+        if self._busy_thread is not None and \
+                self._busy_thread.is_alive():
+            return
+        stop = threading.Event()
+        self._busy_stop = stop
+        self._reader_pause.clear()
+        self._reader_idle.clear()
+
+        def run():
+            while not stop.is_set():
+                if self._reader_pause.is_set() or \
+                        self.app.modal is not None:
+                    self._reader_idle.set()
+                    stop.wait(0.02)
+                    continue
+                self._reader_idle.clear()
+                try:
+                    key = self.read_key(timeout_ms=50)
+                except KeyboardInterrupt:
+                    key = "ctrl-c"
+                except Exception:
+                    key = None
+                if key is None:
+                    stop.wait(0.01)
+                    continue
+                if self.app.modal is not None:
+                    # A modal claimed the keyboard while this key
+                    # was in flight (only possible if the pause
+                    # wait timed out); never feed it to the
+                    # composer. Keys read as the turn ends are
+                    # still dispatched, so typing is not lost.
+                    continue
+                self._dispatch_key(key)
+                self.draw()
+            self._reader_idle.set()
+
+        self._busy_thread = threading.Thread(
+            target=run, name="styx-tui-busy-reader", daemon=True)
+        self._busy_thread.start()
+
+    def _stop_busy_reader(self):
+        if self._busy_stop is not None:
+            self._busy_stop.set()
+        self._reader_pause.clear()
+        thread, self._busy_thread = self._busy_thread, None
+        self._busy_stop = None
+        if thread is not None and \
+                thread is not threading.current_thread():
+            thread.join(timeout=2)
+        self._reader_idle.set()
+
+    def _pause_busy_reader(self):
+        if self._busy_thread is not None and \
+                self._busy_thread.is_alive():
+            self._reader_pause.set()
+            self._reader_idle.wait(timeout=2)
+
+    def _resume_busy_reader(self):
+        self._reader_pause.clear()
+
+    def _sync_queued_count(self):
+        if self.queued_count_fn is not None:
+            try:
+                self.app.set_queued_count(self.queued_count_fn())
+            except Exception:
+                pass
 
     # While a turn runs, a ticker keeps the spinner and elapsed
     # clock moving even when the model is silent; draws are
@@ -2200,6 +2434,7 @@ class FullscreenSession:
             while not stop.wait(0.25):
                 if self.app.busy and self.app.modal is None:
                     self.app.tick += 1
+                    self._sync_queued_count()
                     self.draw()
 
         self._ticker_thread = threading.Thread(

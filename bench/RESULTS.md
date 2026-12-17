@@ -336,3 +336,27 @@ Hermes 11/19 on the same probe set. Versions: Styx 0.21.0;
 Claude Code baseline 2.1.348 and Hermes baseline v1.0.5
 re-checked via the GitHub releases API on 17 Dec 2026, no
 movement; competitors not rerun on model cells (route down).
+
+## Stage 27 rerun (2026-12-17 Asia/Jakarta, Styx 0.22.0, local cells only)
+
+Route probes against local 9Router http://127.0.0.1:20128:
+router down on arrival (connection refused), restarted from
+~/workspace/9router-local/start-local.sh, GET /v1/models 200.
+Chat cx/gpt-6-luna 503 in 8.34s (Codex OAuth route still
+dead); combos darren1 503, Claude111 503, Hermes111 timeout
+75.06s; chat cbai/deepseek-v4.1-flash timeout 75.07s
+(OpenAI shape) but anthropic-messages same model 200 in
+40.09s. Model cells not rerun: steering does not touch the
+model loop and full-prompt latency on this route remains far
+above usable; no model movement claimed. Last full same-task
+score remains Styx 11/12, Claude Code 12/12, Hermes 6/12
+(Stage 9 bench, older competitor versions).
+
+Affected local cells: `startup` pass, Styx --version median
+0.214s (n=5, min 0.203 max 0.254), --help median 0.232s
+(n=3). `capability_probes` pass, 19/19 probes true
+(help-text scan, not proof of function; steering has no
+help-text probe). Versions: Styx 0.22.0; Claude Code baseline
+moved to 2.1.349 (16 Dec 2026), Hermes baseline v1.0.5,
+both re-checked via the GitHub releases API on 17 Dec 2026;
+competitors not rerun on model cells (route latency).

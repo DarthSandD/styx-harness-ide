@@ -207,7 +207,7 @@ editor, xterm, panels, palette). Final audit counts are below.
 
 | Capability | Styx stage | Status |
 |---|---|---|
-| Interactive terminal session (REPL/TUI) | 0 basic run, 1 full REPL, 6 status/palette, 20 full-screen TUI, 26 grammar | partial: line REPL plus opt-in full-screen curses TUI (boxed composer with placeholder and mode chip, attached slash palette, busy elapsed/interrupt status, modal approvals, mouse, bracketed paste); no ghost-text autocomplete, no mid-turn steering queue |
+| Interactive terminal session (REPL/TUI) | 0 basic run, 1 full REPL, 6 status/palette, 20 full-screen TUI, 26 grammar, 27 steering | partial: line REPL plus opt-in full-screen curses TUI (boxed composer with placeholder and mode chip, attached slash palette, busy elapsed/interrupt status, modal approvals, mouse, bracketed paste, mid-turn steering queue with queued count and Esc/Ctrl-C interrupt); no ghost-text autocomplete, steering is full-screen only |
 | Streaming output | 0 | done |
 | Native tool use: read, edit exact-replace, write, glob, grep, bash | 0 | done |
 | Parallel tool calls | 0 | done (read batches) |
@@ -327,10 +327,12 @@ crash-resumable subagents/background, voice seam. 403 tests.
 Partial rows and exact reasons:
 
 - Interactive terminal session: line REPL plus opt-in
-  full-screen TUI (Stage 20, grammar aligned Stage 26). Still
-  partial: no ghost-text autocomplete, no mid-turn steering
-  queue, full-screen is opt-in (`styx tui` / `repl
-  --fullscreen`) and unavailable on Windows (line REPL fallback).
+  full-screen TUI (Stage 20, grammar aligned Stage 26,
+  mid-turn steering queue Stage 27). Still partial: no
+  ghost-text autocomplete, steering is full-screen only
+  (line REPL has no mid-turn input), full-screen is opt-in
+  (`styx tui` / `repl --fullscreen`) and unavailable on
+  Windows (line REPL fallback).
 - Sandbox: bubblewrap is verified on Linux; the macOS
   sandbox-exec profile is generated and unit-tested but has not
   been run on macOS in this environment.
@@ -581,3 +583,26 @@ terminal wrap flat, competitors not installed on the VM so no
 live side-by-side reference screenshot this run. Competitor
 baseline unchanged: Claude Code 2.1.348, Hermes v1.0.5
 (GitHub releases API, 17 Dec 2026); see PARITY-LATEST.md.
+
+Stage 27 (0.22.0): mid-turn steering queue. While a turn runs
+in the full-screen TUI the composer stays editable; Enter
+queues the text (slash text queues as plain text, never
+executes mid-turn), the scrollback shows a dim `queued: ...`
+line, and the busy status row shows `· N queued`. The runtime
+drains the queue FIFO as user messages at the next turn
+boundary, and a steer pending at a final answer continues
+the loop instead of finishing. Esc/Ctrl-C interrupt the turn
+(composer draft kept); undelivered steers return in the
+result as `pending_steers` and are prefilled into the
+composer, never silently dropped. Approval/ask modals keep
+exclusive key ownership (busy reader pauses). Evidence:
+evidence/tui-steering-0.22.0.png (real frame segments,
+personally inspected; evidence font lacks the spinner and
+assistant glyphs), 12 new tests in unit/test_steering.py.
+Honest limits: steering is full-screen only (line REPL has
+no mid-turn input, desktop/ACP do not expose it), no
+ghost-text autocomplete, real-terminal key timing verified
+only against a fake curses window. Competitor baseline:
+Claude Code moved to 2.1.349 (16 Dec 2026; MCP event
+subscriptions, MCP sign-in prompt, fixes; no row status
+change), Hermes still v1.0.5; see PARITY-LATEST.md.

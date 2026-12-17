@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.22.0
+
+Mid-turn steering queue:
+
+- Full-screen TUI: the composer stays live while a turn runs.
+  Type and press Enter to queue a message; it is delivered to
+  the model as a user message at the next turn boundary, and a
+  queued message prevents the session ending on a final answer.
+  The status row shows the queued count, queued lines appear in
+  the scrollback, and Esc/Ctrl-C interrupt the turn without
+  losing composer text. Approval and question modals keep
+  exclusive keyboard ownership while they are open.
+- Slash commands typed while busy are queued as plain-text
+  steers for the model; they are not executed mid-turn.
+- Runtime: thread-safe `steer()` queue (cap 20 pending),
+  `pending_steers()`, drain at the loop top and on a final
+  answer, and undelivered steers returned in the result dict as
+  `pending_steers`. The CLI carries those over: full-screen
+  prefills the composer, the line REPL prints them. Cancellation
+  now applies to the run in flight only, so an interrupted REPL
+  turn no longer poisons the next one.
+- The line REPL has no mid-turn input; steering is full-screen
+  only.
+
 ## 0.21.0
 
 Stage 26 full-screen TUI grammar (looks parity):

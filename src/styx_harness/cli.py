@@ -2868,6 +2868,12 @@ def cmd_repl(args) -> int:
                 atexit.register(session.close)
                 session.install_stdout()
                 runtime.approval_callback = session.approval_callback
+                # Mid-turn steering: Enter while busy queues into
+                # the runtime, Esc/Ctrl-C cancel the running turn.
+                session.on_steer = runtime.steer
+                session.on_interrupt = runtime.cancel
+                session.queued_count_fn = \
+                    lambda: len(runtime.pending_steers())
     theme = Theme(enabled=False) if session is not None else Theme()
     if session is not None:
         # Styled segments, not print(): the banner keeps its colors
@@ -2903,6 +2909,29 @@ def cmd_repl(args) -> int:
             theme, session.writer("tool"))
     runtime.stream_callback = streamer.delta
     messages = None
+
+    def _carry_over_steers(pending):
+        """Undelivered steers after a turn: never silently dropped.
+
+        Full-screen prefills the composer (ahead of any draft typed
+        during the turn) so the user can send or edit; the line
+        REPL has no mid-turn input and no prefill, so it prints
+        them verbatim.
+        """
+        pending = [str(text) for text in (pending or []) if str(text)]
+        if not pending:
+            return
+        print(render_status(
+            theme, "%d queued message(s) carried over" % len(pending)))
+        if session is not None:
+            draft = session.app.editor.text
+            session.app.editor.set_text(
+                "\n".join(pending + ([draft] if draft.strip()
+                                      else [])))
+            session.draw()
+        else:
+            for text in pending:
+                print(text)
 
     def _close_repl():
         if session is not None:
@@ -3405,8 +3434,16 @@ def cmd_repl(args) -> int:
             if spinner is not None:
                 spinner.stop()
             streamer.finish()
+            if session is not None:
+                # Stop the busy reader before collecting steers,
+                # so no late Enter queues into a dead turn.
+                session.set_busy(False)
             print(render_status(theme, "interrupted"))
+            _carry_over_steers(runtime.take_pending_steers())
             continue
+        if session is not None:
+            # Join the busy reader before printing/prefilling.
+            session.set_busy(False)
         if spinner is not None:
             spinner.stop()
         streamer.finish()
@@ -3423,6 +3460,7 @@ def cmd_repl(args) -> int:
                             % (result["session_id"], result["status"])))
         print(render_status(
             theme, format_status_line(config, runtime, messages)))
+        _carry_over_steers(result.get("pending_steers"))
 
 
 

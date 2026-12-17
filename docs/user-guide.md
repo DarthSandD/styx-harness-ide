@@ -99,6 +99,32 @@ Approval prompts show the exact command or, for edits and writes,
 the exact diff, plus the working directory and reasons. Approving
 covers that exact action only.
 
+## Steering a running turn (full-screen only)
+
+In the full-screen TUI (`styx tui` / `styx repl --fullscreen`) the
+composer stays live while a turn runs. Type a message and press
+Enter to queue it: it shows in the scrollback as `queued: ...`,
+the status row shows how many are queued, and the message is
+delivered to the model as a user message at the next turn
+boundary. A queued message also prevents the session ending on a
+final answer; the model takes another turn with your message
+instead. Up to 20 messages can be queued; if the queue is full
+the text stays in the composer.
+
+Esc or Ctrl-C while busy interrupts the turn at the next boundary
+and keeps whatever you have typed in the composer. Approval and
+question prompts still own the keyboard while they are open, so
+steering pauses until you answer them.
+
+Slash commands typed while busy are queued as plain text for the
+model; they are not executed mid-turn. Send them again at the
+prompt if you meant the command. If a turn ends or is interrupted
+with messages still queued, they are carried over into the
+composer so you can send or edit them.
+
+The line REPL has no mid-turn input: typing waits until the turn
+finishes. Steering needs the full-screen surface.
+
 ## Configuration
 
 Layers, lowest precedence first: user settings
@@ -451,7 +477,8 @@ switching, and gateway and cron status.
 - ACP (`styx acp`) is text prompts only, with no session/load,
   no conversation history carried between prompts, and client
   `mcpServers` accepted but not wired.
-- The REPL is line-based, not a full-screen TUI.
+- Mid-turn steering is full-screen only; the line REPL cannot
+  accept input while a turn runs.
 - WhatsApp template messages (outside Meta's 24-hour window)
   are not implemented; free-form text inside the window is.
 - The Docker terminal backend needs a working Docker install; SSH

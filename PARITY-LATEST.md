@@ -730,3 +730,65 @@ teams/cross-session messaging, advisor consult, dynamic
 workflow scripts, natural-language cron, model-written
 compaction, ghost-text autocomplete and steering queue in
 the TUI, scorecard re-tag audit (counts above are stale).
+
+## Addendum 2026-12-17: Stage 27 mid-turn steering queue
+
+Landed in the 17 Dec 2026 parity run (0.22.0): mid-turn
+steering, closing the steering half of the Stage 26
+remaining list. Full-screen TUI composer stays editable
+while a turn runs; Enter queues the text (slash text queues
+as plain text, palette suppressed while busy), scrollback
+shows a dim `queued: ...` line, busy status shows
+`· N queued` and re-syncs as steers deliver. Runtime
+`steer()` is thread-safe (cap 20, empty rejected), drains
+FIFO as user messages at the next turn boundary after
+compaction, and a steer pending at a final answer continues
+the loop instead of finishing. Esc/Ctrl-C interrupt the
+turn with the composer draft kept; cancellation now resets
+per run so an interrupted REPL turn cannot poison the next.
+Undelivered steers return in the result as `pending_steers`
+and are prefilled into the composer (line REPL prints them),
+never silently dropped. Approval/ask modals keep exclusive
+key ownership: the busy key reader pauses before the card
+shows and resumes after. Interactive-terminal and
+streaming/steer rows stay partial: steering is full-screen
+only (line REPL has no mid-turn input, desktop/ACP do not
+expose it), no ghost-text autocomplete, full-screen opt-in
+and unavailable on Windows. Evidence:
+evidence/tui-steering-0.22.0.png (busy frame from real
+segments, personally inspected; evidence font lacks the
+spinner/assistant glyphs), 12 new tests in
+tests/unit/test_steering.py (app, session-thread, and
+runtime levels; real-terminal key timing not verified).
+Coordinator re-ran: targeted 48 tests OK; full suite 666
+tests with 1 failure, the pre-existing load-sensitive
+test_otel collector test (proven on clean tree by the
+implementing lane; module passes standalone 20/20, and CI
+was green on ubuntu/windows for 0.21.0).
+
+Version watch this run: Claude Code moved to 2.1.349
+(16 Dec 2026, GitHub releases API; MCP event subscriptions
+beta, Claude Platform plugin, MCP/connector sign-in prompt,
+fixes; no row status change). Hermes still v1.0.5 (16 Dec
+2026). Baseline header above updates on next re-tag audit.
+CI on Stage 26 HEAD: ubuntu/windows green on both Pythons;
+both macOS jobs failed twice without acquiring a runner
+(GitHub capacity, not code), so macOS proof for 0.21.0 is
+still outstanding and rides on the 0.22.0 push. npm
+`styx-harness` latest is still 0.14.0; publishing stays
+behind Darren's staged approval/security-key gate.
+
+Benchmark this run (bench/RESULTS.md Stage 27 rerun): local
+cells only. 9Router down on arrival, restarted; Codex OAuth
+model cx/gpt-6-luna 503 (dead), fallback
+cbai/deepseek-v4.1-flash timed out at 75s on the OpenAI
+shape and answered the Anthropic shape in 40.09s, so model
+cells were not rerun and no model movement is claimed.
+Startup median 0.214s, capability probes 19/19.
+
+Remaining ranked gaps: publish/auto-update (Darren gate),
+desktop rewind-to-message and desktop looks pass, agent
+teams/cross-session messaging, advisor consult, dynamic
+workflow scripts, natural-language cron, model-written
+compaction, ghost-text autocomplete, scorecard re-tag audit
+(counts above are stale).
