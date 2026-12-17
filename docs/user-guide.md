@@ -487,7 +487,9 @@ or profile clears the active session.
 What you see: sessions sidebar, terminal-first chat with a status
 line, exact-approval cards with inline diffs, slash palette, plan
 banner, files, preview with Monaco, git review with a checkpoint
-rewind picker, context breakdown, a user terminal (xterm) that is
+rewind picker (code and/or conversation of the active session,
+with summary mode, like CLI `/rewind`), live assistant prose in
+the transcript while a run streams, context breakdown, a user terminal (xterm) that is
 separate from agent execution, the Learning page (inbox, memory
 caps, journey), the skill library with curator state, profile
 switching, and gateway and cron status.

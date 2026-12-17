@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.25.0
+
+Desktop rewind-to-message and live transcript prose:
+
+- The Review pane checkpoint picker now rewinds the active
+  session, not just files: mode select for code + conversation
+  (default), code only, conversation only, or code + extractive
+  summary, matching CLI `/rewind`. Rows show the recorded
+  conversation point (or that none was recorded), newest first.
+  `POST /api/session/rewind` plans the conversation first, so a
+  missing or stale point refuses before any file is touched;
+  confirm is required and rewind is refused while a task runs.
+  The full transcript stays in the session event log.
+- Assistant prose now renders live in the desktop transcript
+  while a run streams: deltas grow one Styx row and the final
+  message replaces it, instead of raw event rows with JSON
+  details.
+
 ## 0.24.0
 
 Desktop conversation continuation:

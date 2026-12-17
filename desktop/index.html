@@ -143,7 +143,8 @@
 <p class="muted">Scope: Uncommitted only. Branch, Last turn, stage, commit, and push are not in this build, use the terminal for those.</p>
 <pre id="diff-box">Select a changed file in Artifacts to see its diff.</pre>
 <h3>Checkpoints and rewind</h3>
-<p class="muted">Files-only restore to a shadow-git checkpoint. Restoring rewrites workspace files and asks first.</p>
+<p class="muted">Rewind code and/or conversation to a shadow-git checkpoint of the active session. Asks first; the full transcript stays in the session event log.</p>
+<label>Rewind mode <select id="rewind-mode"><option value="both" selected>Code + conversation</option><option value="code">Code only</option><option value="conversation">Conversation only</option><option value="summary">Code + summary</option></select></label>
 <button id="refresh-checkpoints">Refresh checkpoints</button>
 <ul id="checkpoint-list"></ul>
 <div class="diff-cols">

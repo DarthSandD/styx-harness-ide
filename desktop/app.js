@@ -221,6 +221,33 @@ on("refresh-git", "click", async () => {
   const data = await api("/git");
   document.getElementById("git-status").textContent = data.is_repo ? ("Branch: " + data.branch + "\n" + (data.files.join("\n") || "Clean")) : "Not a git repository in this workspace.";
 });
+function renderSession(detail) {
+  activeSessionId = detail.id;
+  document.getElementById("events").innerHTML = "";
+  document.getElementById("welcome-intro").style.display = "none";
+  const box = document.getElementById("events");
+  const div = document.createElement("div");
+  div.className = "event";
+  const strong = document.createElement("strong");
+  strong.textContent = "Session " + detail.id.slice(0, 8) + " - " + detail.status;
+  div.appendChild(strong);
+  box.appendChild(div);
+  (detail.messages || []).forEach((m) => {
+    if (!m || (m.role !== "user" && m.role !== "assistant")) return;
+    const text = typeof m.content === "string" ? m.content : "";
+    if (!text.trim()) return;
+    const row = document.createElement("div");
+    row.className = "event";
+    const who = document.createElement("strong");
+    who.textContent = m.role === "user" ? "You" : "Styx";
+    row.appendChild(who);
+    row.appendChild(document.createTextNode(" " + text));
+    box.appendChild(row);
+  });
+  document.getElementById("final-report").textContent = detail.summary || "";
+  document.getElementById("detail-box").textContent = "Session: " + detail.id + "\nStatus: " + detail.status + "\nTask: " + detail.task + "\nSummary: " + (detail.summary || "") + "\nCommands: " + (detail.commands_run || []).join(", ") + "\nHistory entries: " + (detail.history || []).length;
+  showPage("page-chat");
+}
 async function loadSessions() {
   const data = await api("/sessions");
   const list = document.getElementById("session-list");
@@ -235,32 +262,8 @@ async function loadSessions() {
     b.title = s.task + " (" + s.status + ")";
     b.addEventListener("click", async () => {
       const detail = await api("/sessions/" + s.id);
-      activeSessionId = detail.id;
       try { await api("/session/open", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({session_id: detail.id})}); } catch (e) { /* task running */ }
-      document.getElementById("events").innerHTML = "";
-      document.getElementById("welcome-intro").style.display = "none";
-      const box = document.getElementById("events");
-      const div = document.createElement("div");
-      div.className = "event";
-      const strong = document.createElement("strong");
-      strong.textContent = "Session " + detail.id.slice(0, 8) + " - " + detail.status;
-      div.appendChild(strong);
-      box.appendChild(div);
-      (detail.messages || []).forEach((m) => {
-        if (!m || (m.role !== "user" && m.role !== "assistant")) return;
-        const text = typeof m.content === "string" ? m.content : "";
-        if (!text.trim()) return;
-        const row = document.createElement("div");
-        row.className = "event";
-        const who = document.createElement("strong");
-        who.textContent = m.role === "user" ? "You" : "Styx";
-        row.appendChild(who);
-        row.appendChild(document.createTextNode(" " + text));
-        box.appendChild(row);
-      });
-      document.getElementById("final-report").textContent = detail.summary || "";
-      document.getElementById("detail-box").textContent = "Session: " + detail.id + "\nStatus: " + detail.status + "\nTask: " + detail.task + "\nSummary: " + (detail.summary || "") + "\nCommands: " + (detail.commands_run || []).join(", ") + "\nHistory entries: " + (detail.history || []).length;
-      showPage("page-chat");
+      renderSession(detail);
     });
     li.appendChild(b); list.appendChild(li);
   });
@@ -357,6 +360,30 @@ async function pollEvents() {
         document.getElementById("approval-modal").classList.remove("hidden");
       }
       if (ev.type === "approval.resolved") document.getElementById("approval-modal").classList.add("hidden");
+      const pl0 = ev.payload || {};
+      if (ev.type === "agent.message" && (pl0.type === "assistant_delta" || pl0.type === "assistant_message") && pl0.text) {
+        // Live prose: deltas grow one Styx row; the final
+        // assistant_message replaces it (no duplicated text).
+        const box0 = document.getElementById("events");
+        let row = box0.querySelector(".event.prose.live");
+        if (!row) {
+          row = document.createElement("div");
+          row.className = "event prose live";
+          const who = document.createElement("strong");
+          who.textContent = "Styx";
+          row.appendChild(who);
+          row.appendChild(document.createElement("span"));
+          box0.appendChild(row);
+        }
+        const span = row.querySelector("span");
+        if (pl0.type === "assistant_delta") span.textContent += " " + pl0.text;
+        else { span.textContent = " " + pl0.text; row.classList.remove("live"); }
+        return;
+      }
+      if (ev.type === "task.completed" || ev.type === "task.failed") {
+        const live = document.querySelector(".event.prose.live");
+        if (live) live.classList.remove("live");
+      }
       const box = document.getElementById("events");
       const div = document.createElement("div");
       div.className = "event";
@@ -568,13 +595,18 @@ async function loadCheckpoints() {
     const list = document.getElementById("checkpoint-list");
     list.innerHTML = "";
     if (!data.checkpoints.length) list.appendChild(el("li", "No checkpoints yet.", "muted"));
-    data.checkpoints.slice(-20).forEach((item) => {
-      const li = el("li", item.id.slice(0, 12) + "  " + item.created_at + "  " + item.label + " ");
+    data.checkpoints.slice(0, 20).forEach((item) => {
+      const point = Number.isInteger(item.message_point) ? "message " + item.message_point : "no conversation point";
+      const li = el("li", item.id.slice(0, 12) + "  " + String(item.created_at).replace("T", " ").slice(0, 16) + "  " + item.label + "  (" + point + ") ");
       const b = el("button", "Rewind");
       b.addEventListener("click", async () => {
-        if (!confirm("Restore workspace files to checkpoint " + item.id.slice(0, 12) + "?")) return;
-        await api("/checkpoints/restore", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ id: item.id, confirm: true }) });
-        loadTree(); loadChanges(); loadCheckpoints();
+        const mode = document.getElementById("rewind-mode").value;
+        if (!confirm("Rewind " + mode + " to checkpoint " + item.id.slice(0, 12) + " (" + point + ")?")) return;
+        try {
+          const result = await api("/session/rewind", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ id: item.id, mode, confirm: true, session_id: activeSessionId || undefined }) });
+          if (result.session_id) renderSession(await api("/sessions/" + result.session_id));
+        } catch (e) { alert("Rewind failed: " + e.message); }
+        loadTree(); loadChanges(); loadCheckpoints(); loadSessions();
       });
       li.appendChild(b);
       list.appendChild(li);

@@ -36,6 +36,7 @@ Endpoints, all JSON unless noted:
        /api/session/open,
        /api/approvals/<id>,
        /api/memory, /api/settings, /api/checkpoints/restore,
+       /api/session/rewind,
        /api/inbox/<id>, /api/profiles/use, /api/terminal/create,
        /api/terminal/input, /api/terminal/stop, /api/providers/test
   DELETE /api/memory/<id>
@@ -487,12 +488,25 @@ class Handler(BaseHTTPRequestHandler):
 
                 manager = CheckpointManager(state.workspace.root,
                                             _data_dir(state))
+                points = {}
+                if state.active_session_id:
+                    try:
+                        points = SessionManager(
+                            _data_dir(state)).load(
+                            state.active_session_id).get(
+                            "checkpoint_messages") or {}
+                    except Exception:
+                        points = {}
                 return _send(self, {"available": manager.available(),
+                                    "active_session_id":
+                                        state.active_session_id,
                                     "checkpoints": [
                                         {"id": item.id,
                                          "created_at": item.created_at,
                                          "label": item.label,
-                                         "files": item.files}
+                                         "files": item.files,
+                                         "message_point":
+                                             points.get(item.id)}
                                         for item in manager.list()]})
             if path == "/api/inbox":
                 store = _learning_store(state)
@@ -643,6 +657,86 @@ class Handler(BaseHTTPRequestHandler):
             return _send(self, {"error": "unauthorized"}, 401)
         data = _read_json(self)
         try:
+            if path == "/api/session/rewind":
+                # Desktop rewind-to-message: same plan-first order
+                # as CLI /rewind. Conversation is planned before
+                # any file restore, so a missing/stale point
+                # leaves files untouched too.
+                if data.get("confirm") is not True:
+                    return _send(self, {"error": "rewind requires "
+                                        "confirm true; it rewrites "
+                                        "workspace files and/or the "
+                                        "conversation"}, 400)
+                if state.current_task.get("status") == "running":
+                    return _send(self, {"error": "cannot rewind "
+                                        "while a task runs"}, 409)
+                from styx_harness.checkpoints import (
+                    CheckpointError, CheckpointManager)
+                from styx_harness.rewind import (
+                    MODES, RewindError, prune_stale_points,
+                    resolve_target, rewind_conversation)
+
+                mode = str(data.get("mode", "both") or "both").lower()
+                if mode not in MODES:
+                    return _send(self, {"error": "mode must be one "
+                                        "of " + "|".join(MODES)}, 400)
+                manager = CheckpointManager(state.workspace.root,
+                                            _data_dir(state))
+                try:
+                    target = resolve_target(
+                        manager.list(), str(data.get("id", "")))
+                except RewindError as exc:
+                    return _send(self, {"error": str(exc)}, 400)
+                session = None
+                new_messages = None
+                dropped = 0
+                if mode in ("both", "conversation", "summary"):
+                    session_id = str(
+                        data.get("session_id", "") or "").strip() \
+                        or state.active_session_id
+                    if not session_id:
+                        return _send(self, {"error": "no active "
+                                            "session to rewind; open "
+                                            "a session first, or use "
+                                            "mode code"}, 400)
+                    try:
+                        session = SessionManager(
+                            _data_dir(state)).load(session_id)
+                    except Exception:
+                        return _send(self, {"error": "session not "
+                                            "found: " + session_id}, 404)
+                    try:
+                        new_messages, dropped = rewind_conversation(
+                            session.get("messages") or [],
+                            session.get("checkpoint_messages") or {},
+                            target.id,
+                            "summary" if mode == "summary"
+                            else "conversation")
+                    except RewindError as exc:
+                        return _send(self, {"error": str(exc)}, 400)
+                result = {"rewound": target.id, "mode": mode,
+                          "dropped_messages": dropped}
+                if mode in ("both", "code", "summary"):
+                    try:
+                        restored = manager.restore(target.id)
+                    except CheckpointError as exc:
+                        return _send(self, {"error": str(exc)}, 400)
+                    result["restored"] = restored.get("restored", "")
+                    result["deleted"] = restored.get("deleted", [])
+                    state.take_baseline()
+                if session is not None and new_messages is not None:
+                    session["messages"] = new_messages
+                    session["checkpoint_messages"] = \
+                        prune_stale_points(
+                            session.get("checkpoint_messages") or {},
+                            len(new_messages))
+                    session["status"] = "rewound"
+                    SessionManager(_data_dir(state)).save(session)
+                    state.active_session_id = session["id"]
+                    result["session_id"] = session["id"]
+                    result["messages"] = len(new_messages)
+                state.bus.emit("session.rewound", payload=result)
+                return _send(self, result)
             if path == "/api/checkpoints/restore":
                 if data.get("confirm") is not True:
                     return _send(self, {"error": "restore requires "
