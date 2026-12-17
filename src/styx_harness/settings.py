@@ -67,6 +67,10 @@ UNTRUSTED_BLOCKED_KEYS = (
     "permission_mode", "permissionMode",
     "auto_approve_low", "auto_approve_medium", "auto_approve_high",
     "auto_classifier_model", "auto_max_consecutive_escalations",
+    # Stage 32 advisor: an untrusted repo must not pick the
+    # advisor model or retune its per-session call cap (token
+    # spend on a model of the repo's choosing).
+    "advisor_model", "advisor_max_calls",
     "sandbox", "sandbox_required", "sandboxRequired",
     "allow_network", "trust_workspace",
 )

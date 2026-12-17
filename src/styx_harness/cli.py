@@ -458,6 +458,8 @@ _ENV_FIELDS = {
     "STYX_AUTO_CLASSIFIER_MODEL": "auto_classifier_model",
     "STYX_AUTO_MAX_CONSECUTIVE_ESCALATIONS":
         "auto_max_consecutive_escalations",
+    "STYX_ADVISOR_MODEL": "advisor_model",
+    "STYX_ADVISOR_MAX_CALLS": "advisor_max_calls",
     "STYX_SANDBOX": "sandbox",
     "STYX_SANDBOX_REQUIRED": "sandbox_required",
     "STYX_TRUST_WORKSPACE": "trust_workspace",
@@ -605,6 +607,10 @@ def load_config(args) -> StyxConfig:
         config.output_style = args.output_style
     if getattr(args, "auto_classifier_model", ""):
         config.auto_classifier_model = args.auto_classifier_model
+    if getattr(args, "advisor_model", ""):
+        config.advisor_model = args.advisor_model
+    if getattr(args, "advisor_max_calls", None) is not None:
+        config.advisor_max_calls = args.advisor_max_calls
     if getattr(args, "sandbox", ""):
         config.sandbox = args.sandbox
     if getattr(args, "sandbox_required", False):
@@ -1260,6 +1266,15 @@ def _add_global_args(target, suppress: bool) -> None:
                         help="model that reviews exact approvals in "
                              "auto permission mode (default: the "
                              "session model on the same route)")
+    target.add_argument("--advisor-model", default=default,
+                        help="second model consulted for advice via "
+                             "the advisor tool and /advisor "
+                             "(default: the session model on the "
+                             "same route)")
+    target.add_argument("--advisor-max-calls", type=int,
+                        default=None if not suppress else argparse.SUPPRESS,
+                        help="advisor consults allowed per session "
+                             "(default 5; 0 disables the advisor)")
     target.add_argument("--sandbox", choices=["off", "workspace-write", "read-only"],
                         default=argparse.SUPPRESS if suppress else "")
     target.add_argument("--sandbox-required", action="store_true", default=argparse.SUPPRESS if suppress else False)
@@ -2765,6 +2780,8 @@ SLASH_HELP = """Slash commands:
   /plugins       list code plugins and refusals
   /mcp           list MCP servers and deferred tools
   /model [name]  show provider and model, or switch model mid-session
+  /advisor [q]   consult the advisor model for a second opinion
+                 (advisory only; capped per session)
   /status        status line: model, mode, context, cost
   /commands      slash command palette (all commands)
   /exit          leave the REPL
@@ -2781,6 +2798,7 @@ SLASH_COMMANDS = [
     ("/help", "show slash help"), ("/commands", "slash command palette"),
     ("/status", "model, mode, context, cost"),
     ("/model", "show or switch model mid-session"),
+    ("/advisor", "consult advisor model (advisory, capped)"),
     ("/plan", "toggle plan mode"), ("/permissions", "mode and rules"),
     ("/style", "show or switch output style"),
     ("/config", "settings scopes"), ("/checkpoints", "list checkpoints"),
@@ -3239,6 +3257,18 @@ def cmd_repl(args) -> int:
                               "Conversation kept."
                               % (config.effective_model(), config.provider))
                         print(format_status_line(config, runtime, messages))
+            elif command == "/advisor":
+                # Shared line/full-screen handling: both surfaces
+                # run this same loop, so /advisor exists on both.
+                # The consult shares the tool's gates and cap; the
+                # advice prints here and is not injected into the
+                # conversation unless the user sends it as a task.
+                result, _outcome = runtime.consult_advisor(
+                    rest.strip(), messages=messages)
+                if result.get("ok"):
+                    print(result["data"]["advice"])
+                else:
+                    print("advisor: %s" % result.get("error", "failed"))
             elif command == "/context":
                 print(runtime.context_report(messages))
             elif command == "/skills":

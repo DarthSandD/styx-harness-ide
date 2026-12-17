@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.27.0
+
+Advisor consult:
+
+- The root session can consult a second model for advice before a
+  consequential decision or when stuck, through the `advisor` tool
+  (optional `question`) or `/advisor [question]` in the line REPL
+  and full-screen TUI. `--advisor-model` / `STYX_ADVISOR_MODEL`
+  names the advisor model on the same provider route; empty
+  consults the session model. The advisor receives a bounded,
+  redacted digest of the task and recent turns (system messages
+  excluded, transcript framed as untrusted data), has no tools,
+  and cannot act: its reply returns labelled advisory and the main
+  agent decides.
+- Consults are capped per session (`--advisor-max-calls` /
+  `STYX_ADVISOR_MAX_CALLS`, default 5; 0 disables the tool and
+  `/advisor` entirely), are never offered to subagents, and pass
+  the same PreToolUse hook and permission-rule gates as `delegate`
+  (deny blocks, ask needs exact approval). A provider error or
+  empty reply returns a clean error, never fabricated advice, and
+  still counts against the cap. The recorded `advisor_consult`
+  event carries the model name and question length, not the
+  question or advice text. An untrusted workspace cannot pick the
+  advisor model or retune the cap through project settings.
+
 ## 0.26.0
 
 Desktop model picker:

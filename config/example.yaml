@@ -37,6 +37,11 @@ auto_approve_medium: false
 auto_approve_high: false
 allow_network: false
 permission_mode: ask
+# Stage 32 advisor consult. Empty advisor_model consults the
+# session model on the same route; advisor_max_calls caps
+# consults per session and 0 disables the advisor entirely.
+advisor_model: ""
+advisor_max_calls: 5
 # Stage 3 delegation caps. Depth counts child levels below the root.
 delegation_enabled: true
 max_delegation_depth: 2

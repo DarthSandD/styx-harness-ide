@@ -302,6 +302,7 @@ _TOOL_NAMES = {
     "read": "Read", "edit": "Edit", "write": "Write", "bash": "Bash",
     "grep": "Grep", "glob": "Glob", "web_fetch": "Fetch",
     "web_search": "Search", "delegate": "Task", "ask_user": "Ask",
+    "advisor": "Advisor",
     "lsp": "LSP", "browser": "Browser", "computer": "Computer",
 }
 

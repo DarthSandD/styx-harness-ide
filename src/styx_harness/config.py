@@ -105,6 +105,13 @@ class StyxConfig:
     # the session after this many escalations in a row (0 = never).
     auto_classifier_model: str = ""
     auto_max_consecutive_escalations: int = 3
+    # Stage 32 advisor consult. advisor_model names a second
+    # (typically stronger) model on the same provider route for
+    # advisory second opinions; empty consults the session model.
+    # advisor_max_calls caps consults per session; 0 disables the
+    # advisor tool and /advisor entirely.
+    advisor_model: str = ""
+    advisor_max_calls: int = 5
     # Sandbox dial, separate from approvals: off, workspace-write,
     # or read-only. required makes a missing backend fail closed
     # instead of running unsandboxed with a warning label.
@@ -255,6 +262,10 @@ class StyxConfig:
             auto_max_consecutive_escalations=_env_int(
                 "STYX_AUTO_MAX_CONSECUTIVE_ESCALATIONS",
                 defaults.auto_max_consecutive_escalations),
+            advisor_model=os.environ.get(
+                "STYX_ADVISOR_MODEL", defaults.advisor_model),
+            advisor_max_calls=_env_int(
+                "STYX_ADVISOR_MAX_CALLS", defaults.advisor_max_calls),
             sandbox=os.environ.get("STYX_SANDBOX", defaults.sandbox),
             sandbox_required=_env_bool("STYX_SANDBOX_REQUIRED", defaults.sandbox_required),
             trust_workspace=_env_bool("STYX_TRUST_WORKSPACE", defaults.trust_workspace),

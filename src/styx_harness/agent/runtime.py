@@ -60,6 +60,14 @@ reflection_mode=auto, a finished root session runs the hidden
 reflection profile (memory_propose and skill_propose only) into
 the inbox; manual and off never spend reflection tokens.
 
+Stage 32 advisor consult: the root session may consult a second
+model (advisor_model, default the session model) through the
+advisor tool or /advisor. The advisor gets a bounded, redacted
+digest and no tools; its reply is advisory only. Consults are
+capped per session (advisor_max_calls, 0 disables), never offered
+to subagents, and pass the same hook and permission-rule gates as
+delegate.
+
 Mid-turn steering: steer() queues a user message from another
 thread (full-screen TUI) for delivery at the next turn boundary;
 a steer pending at a final answer continues the loop, and steers
@@ -218,6 +226,11 @@ class AgentRuntime:
         # Stage 14 auto mode reviewer, built lazily on first use.
         self._auto_reviewer = None
         self._auto_reviewer_error = ''
+        # Stage 32 advisor consult state: calls spent this session
+        # and the lazily built provider for a named advisor model.
+        self._advisor_calls = 0
+        self._advisor_provider = None
+        self._advisor_provider_model = ""
         self.stream_callback = stream_callback
         self.cancelled = False
         # Mid-turn steering queue: steer() may be called from
@@ -490,6 +503,8 @@ class AgentRuntime:
             names.append("plugin_tool")
         if self.depth == 0:
             names.append("ask_user")
+            if self._advisor_max_calls() > 0:
+                names.append("advisor")
         if self.allowed_tools is not None:
             allowed = set(self.allowed_tools)
             names = [name for name in names if name in allowed]
@@ -534,6 +549,10 @@ class AgentRuntime:
             from styx_harness.delegation import DELEGATE_SCHEMA
 
             schemas.append(copy.deepcopy(DELEGATE_SCHEMA))
+        if "advisor" in available:
+            from styx_harness.advisor import ADVISOR_SCHEMA
+
+            schemas.append(copy.deepcopy(ADVISOR_SCHEMA))
         if "code" in available:
             from styx_harness.tools.rpc_code import CODE_SCHEMA
 
@@ -1014,6 +1033,190 @@ class AgentRuntime:
         self._record({"type": "auto_review", **payload})
         return bool(verdict.approved)
 
+    # -- Stage 32 advisor consult ------------------------------------
+
+    def _advisor_max_calls(self) -> int:
+        try:
+            return max(0, int(getattr(
+                self.config, "advisor_max_calls", 5)))
+        except (TypeError, ValueError):
+            return 5
+
+    def _advisor_provider_for(self):
+        """(provider, model_name, error) for one consult.
+
+        A named advisor_model gets its own provider through the
+        provider factory (same route, different model), built once
+        and cached; without one the session provider/model is
+        consulted directly, so a mid-session /model switch is
+        honored. An unavailable named model is an honest error,
+        never a silent fall back to a different model than the
+        operator configured.
+        """
+        advisor_model = str(getattr(
+            self.config, "advisor_model", "") or "").strip()
+        if not advisor_model:
+            return self.provider, str(
+                getattr(self.config, "model", "") or ""), ""
+        if self._advisor_provider is not None and \
+                self._advisor_provider_model == advisor_model:
+            return self._advisor_provider, advisor_model, ""
+        if self.provider_factory is None:
+            return None, advisor_model, (
+                "advisor_model %s set but no provider factory is "
+                "available" % advisor_model)
+        from dataclasses import replace as _replace
+
+        try:
+            made = self.provider_factory(
+                _replace(self.config, model=advisor_model), None)
+        except Exception as exc:
+            return None, advisor_model, (
+                "advisor model %s unavailable (%s)"
+                % (advisor_model, redact_text(str(exc))))
+        if made is None:
+            return None, advisor_model, (
+                "advisor model %s unavailable on this route"
+                % advisor_model)
+        self._advisor_provider = made
+        self._advisor_provider_model = advisor_model
+        return made, advisor_model, ""
+
+    def consult_advisor(self, question: str = "",
+                        messages: list[dict] | None = None,
+                        source: str = "slash") -> tuple[dict, str]:
+        """One advisor consult for /advisor; same gates as the tool.
+
+        Returns (normalized result, outcome) like a tool call, so
+        the CLI prints advice or the exact error and nothing else
+        needs to know the gate order.
+        """
+        return self._run_advisor(
+            str(question or ""), messages=messages, source=source)
+
+    def _execute_advisor(self, call: dict) -> tuple[dict, str]:
+        args = call["arguments"]
+        if args is None:
+            args = {}
+        if not isinstance(args, dict):
+            return self._blocked_result(
+                "advisor arguments must be an object"), "error"
+        question = args.get("question", "")
+        if question is None:
+            question = ""
+        if not isinstance(question, str):
+            return self._blocked_result(
+                "advisor question must be a string"), "error"
+        return self._run_advisor(
+            question, source="tool", tool_call_id=call.get("id", ""))
+
+    def _run_advisor(self, question: str,
+                     messages: list[dict] | None = None,
+                     source: str = "tool",
+                     tool_call_id: str = "") -> tuple[dict, str]:
+        """Gate, count, and run one consult. Never raises.
+
+        Gate order mirrors delegate: depth and configuration
+        first, then the PreToolUse hook, then permission rules
+        (deny blocks, ask needs exact approval). The cap is
+        checked before any spend and the call counts once the
+        provider is resolved, so a failing advisor cannot be
+        retried into unbounded spend. The recorded event carries
+        the model name and question length only; the advice
+        itself reaches the session through the tool result (or
+        the terminal, for /advisor), like any other tool output.
+        """
+        if self.depth > 0:
+            return self._blocked_result(
+                "advisor is root-session only; subagents cannot "
+                "consult it"), "blocked"
+        max_calls = self._advisor_max_calls()
+        if max_calls <= 0:
+            return self._blocked_result(
+                "advisor is disabled by configuration "
+                "(advisor_max_calls=0)"), "blocked"
+        if self._advisor_calls >= max_calls:
+            return self._blocked_result(
+                "advisor call cap reached (%d of %d this session); "
+                "no consult was made"
+                % (self._advisor_calls, max_calls)), "blocked"
+        hook = self._run_hooks("PreToolUse", {
+            "tool_name": "advisor",
+            "tool_input": {"question": question},
+            "tool_call_id": tool_call_id})
+        if hook is not None and hook.decision == "deny":
+            reason = hook.reason or "denied by hook"
+            self._record({"type": "hook_denied", "tool": "advisor",
+                          "error": redact_text(reason)})
+            return self._blocked_result(
+                "hook denied: %s" % reason), "blocked"
+        model_name = str(getattr(
+            self.config, "advisor_model", "") or "").strip() or str(
+            getattr(self.config, "model", "") or "")
+        decision, rule = self._rule_decision(
+            "advisor", model_name or "session model")
+        if decision == "deny":
+            return self._blocked_result(
+                "permission rule denied: %s" % rule), "blocked"
+        if decision == "ask":
+            key = "advisor (%s): %s" % (
+                model_name or "session model",
+                question[:200] or "general review")
+            call = {"id": tool_call_id, "name": "advisor",
+                    "arguments": {"question": question}}
+            allowed, outcome = self._approve_exact(
+                call, key, "medium", ["permission rule ask"],
+                force=True)
+            if not allowed:
+                if outcome == "cancel":
+                    return self._blocked_result(
+                        "cancelled by user"), "cancel"
+                return self._blocked_result(
+                    "approval rejected for %s" % key), "rejected"
+        provider, model_name, error = self._advisor_provider_for()
+        if error:
+            payload = {"model": model_name, "source": source,
+                       "question_chars": len(question),
+                       "calls": self._advisor_calls,
+                       "max_calls": max_calls, "ok": False,
+                       "error": redact_text(error)}
+            self._append_event("advisor_consult", payload)
+            self._record({"type": "advisor_consult", **payload})
+            return self._blocked_result(error), "error"
+        from styx_harness.advisor import consult_advisor
+
+        self._advisor_calls += 1
+        result = consult_advisor(
+            provider, model_name, task=self.state.task,
+            messages=(messages if messages is not None
+                      else self.state.messages),
+            question=question)
+        payload = {"model": result.model or model_name,
+                   "source": source,
+                   "question_chars": len(question),
+                   "calls": self._advisor_calls,
+                   "max_calls": max_calls, "ok": result.ok}
+        if result.usage:
+            payload["usage"] = result.usage
+        if not result.ok:
+            payload["error"] = redact_text(result.error)
+        self._append_event("advisor_consult", payload)
+        self._record({"type": "advisor_consult", **payload})
+        if not result.ok:
+            return self._blocked_result(result.error), "error"
+        advice = (
+            "Advisory only, from %s (consult %d of %d): the main "
+            "agent decides whether to follow this.\n\n%s"
+            % (result.model or model_name or "advisor model",
+               self._advisor_calls, max_calls, result.advice))
+        return {"ok": True,
+                "data": {"advice": advice,
+                         "model": result.model or model_name,
+                         "advisory": True,
+                         "advisor_calls": self._advisor_calls,
+                         "advisor_max_calls": max_calls},
+                "error": "", "metadata": {}}, "ok"
+
     def _approve_exact(self, call: dict, key: str, risk: str, reasons: list[str],
                        force: bool = False):
         """Exact-approval gate for edit and write.
@@ -1300,6 +1503,8 @@ class AgentRuntime:
             return self._execute_plugin_tool(call)
         if name == "delegate":
             return self._execute_delegate(call)
+        if name == "advisor":
+            return self._execute_advisor(call)
         if name == "code":
             return self._execute_code(call)
         if self.context_engine is not None and name in (

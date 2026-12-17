@@ -83,6 +83,10 @@ list matches. `/help` and `/commands` list everything.
   each task.
 - `/model [name]`: show the model, or switch model mid-session.
   The conversation and approvals carry over.
+- `/advisor [question]`: consult the advisor model for a second
+  opinion on the work so far. The advice prints in the terminal
+  (it is not injected into the conversation) and is advisory
+  only. See Advisor consult below.
 - `/plan`: toggle plan mode (read-only, plan file output).
 - `/context`: context budget by category.
 - `/checkpoints`, `/rewind [n] [both|code|conversation|summary]`: numbered rewind picker; restore code and/or conversation to a checkpoint (default both), or summarize everything after it. Conversation points are recorded per checkpoint in the session; older checkpoints without a point refuse conversation rewind instead of guessing, code-only still works. The full transcript stays in the session event log.
@@ -168,6 +172,34 @@ deny over ask over allow with specifiers such as `Bash(git *)`,
 (`--sandbox`) is separate from approvals; add
 `--sandbox-required` to fail closed when no sandbox backend is
 available.
+
+## Advisor consult
+
+The root session can consult a second model for advice before a
+consequential or hard-to-reverse decision, or when stuck: the
+agent calls the `advisor` tool (optional `question`), or you type
+`/advisor [question]` in the line REPL or full-screen TUI.
+`--advisor-model` or `STYX_ADVISOR_MODEL` names the advisor model
+on the same provider route (typically a stronger one); empty
+consults the session model. The advisor receives a bounded,
+redacted digest of the task and recent turns, framed as untrusted
+data, and is called with no tools: it cannot act, approve, or
+change anything. Its reply returns labelled advisory and the main
+agent decides whether to follow it; `/advisor` advice prints in
+the terminal and is not injected into the conversation.
+
+Consults are capped per session by `--advisor-max-calls` or
+`STYX_ADVISOR_MAX_CALLS` (default 5; 0 disables the tool and
+`/advisor` entirely). The advisor is never offered to subagents.
+A consult passes the same PreToolUse hook and permission-rule
+gates as `delegate`: a deny rule (`Advisor` or
+`Advisor(model-name)`) blocks it, an ask rule needs exact
+approval. A provider error or empty reply returns a clean error,
+never fabricated advice, and still counts against the cap. The
+recorded `advisor_consult` event carries the model name and
+question length, not the question or advice text. An untrusted
+workspace cannot pick the advisor model or retune the cap through
+project settings.
 
 ## Doctor: setup diagnostics
 

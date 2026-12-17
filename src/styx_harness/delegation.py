@@ -41,11 +41,13 @@ _MODE_RANK = {"trusted": 0, "auto": 1, "ask": 2, "plan": 3,
 READ_ONLY_TOOLS = ["read", "glob", "grep", "lsp"]
 # Tools a child may never receive, whatever a profile asks for.
 # ask_user stays parent-only: a child question would bypass the
-# delegate envelope. MCP tools are inherited when the parent has
-# servers configured (child view, schemas deferred again, exact
-# approval routed to the parent human); the runtime drops them
-# when the parent has no MCP servers.
-NEVER_INHERITED = {"ask_user", "goal", "notify"}
+# delegate envelope. advisor is root-only too: second opinions
+# are for the session that owns the task, and the per-session
+# call cap lives on the root runtime. MCP tools are inherited
+# when the parent has servers configured (child view, schemas
+# deferred again, exact approval routed to the parent human);
+# the runtime drops them when the parent has no MCP servers.
+NEVER_INHERITED = {"ask_user", "goal", "notify", "advisor"}
 # Mutating tools removed when the effective child mode is read-only.
 READ_ONLY_MODE_REMOVED = {"edit", "write", "memory_propose",
                           "skill_propose", "code", "mcp_call"}

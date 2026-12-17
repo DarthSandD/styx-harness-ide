@@ -101,6 +101,15 @@ First run is local-only: the desktop defaults to the offline mock.
   parallel caps, budgets, worktree isolation, and background
   sessions. MCP tools are inherited by children with schemas
   deferred again and exact approval routed to the human.
+- Advisor consult: the root session can ask a second model for a
+  second opinion before a consequential decision (`advisor` tool
+  or `/advisor [question]`; `--advisor-model` /
+  `STYX_ADVISOR_MODEL`, default the session model on the same
+  route). The advisor sees a bounded, redacted digest, has no
+  tools, and its reply is advisory only. Consults are capped per
+  session (`STYX_ADVISOR_MAX_CALLS`, default 5; 0 disables),
+  never offered to subagents, and gated by the same hooks and
+  permission rules as delegation.
 - Skills with progressive disclosure, an MCP client (stdio and
   streamable HTTP, deferred schemas, scoped configuration), hooks
   that can deny, and an instruction hierarchy with workspace trust
