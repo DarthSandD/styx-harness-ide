@@ -110,6 +110,12 @@ First run is local-only: the desktop defaults to the offline mock.
   session (`STYX_ADVISOR_MAX_CALLS`, default 5; 0 disables),
   never offered to subagents, and gated by the same hooks and
   permission rules as delegation.
+- Agent teams: sessions join a named team as named teammates,
+  exchange peer messages (direct or broadcast, inbox with read
+  marking), and coordinate on a shared task list with claiming,
+  persisted across terminals, desktop, and gateway (`team` tool,
+  `styx team`, `/team`). Peer messages are labelled data, never
+  user instructions; names are bound to their session.
 - Skills with progressive disclosure, an MCP client (stdio and
   streamable HTTP, deferred schemas, scoped configuration), hooks
   that can deny, and an instruction hierarchy with workspace trust

@@ -108,7 +108,8 @@ FILE_TOOLS = {"read", "edit", "write", "glob", "grep", "lsp"}
 WEB_TOOLS = {"web_fetch", "web_search"}
 DELEGATION_TOOLS = {"delegate", "code"}
 COMPUTER_TOOLS = {"browser", "process", "computer"}
-STACK_TOOLS = {"todo", "goal", "artifact", "notify", "connector"}
+STACK_TOOLS = {"todo", "goal", "artifact", "notify", "connector",
+               "team"}
 VOICE_TOOLS = {"speak", "transcribe"}
 KNOWN_TOOLS = FILE_TOOLS | {"bash"} | WEB_TOOLS | DELEGATION_TOOLS \
     | COMPUTER_TOOLS | STACK_TOOLS | VOICE_TOOLS
@@ -873,7 +874,8 @@ class AgentRuntime:
             elif name in STACK_TOOLS:
                 action = str(args.get("action", ""))
                 label = (args.get("title") or args.get("slug")
-                         or args.get("name") or args.get("id") or "")
+                         or args.get("team") or args.get("name")
+                         or args.get("id") or "")
                 detail["diff"] = "%s %s %s" % (name, action, label)
                 if name == "connector" and action == "call":
                     detail["diff"] += " " + str(
@@ -1684,7 +1686,8 @@ class AgentRuntime:
         action = str(args.get("action") or ("send" if name == "notify"
                                             else ""))
         subject = str(args.get("title") or args.get("slug")
-                      or args.get("name") or args.get("id") or action)
+                      or args.get("team") or args.get("name")
+                      or args.get("id") or action)
         decision, rule = self._rule_decision(name, subject)
         if decision == "deny":
             self._record({"type": "policy_blocked", "command": subject,

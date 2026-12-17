@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.28.0
+
+Agent teams:
+
+- Sessions can join a named team as named teammates and coordinate
+  across terminals, desktop, and gateway through one persisted
+  store (`teams.json` in the data dir): the `team` tool offers
+  join/leave/list, peer `send` to a teammate or broadcast
+  (`to="*"`), `inbox` with read marking, and a shared task list
+  (`task_add`, `task_list`, `task_claim`, `task_done`) with claim
+  ownership; leaving releases claimed tasks. Humans use
+  `styx team list|show|join|send|inbox|tasks` and `/team [name]`
+  in the REPL and full-screen TUI.
+- Identity is the session: a member name is bound to the session
+  that claimed it and cannot be taken over. Peer messages are
+  redacted before storage and returned labelled as data from other
+  agent sessions, never user instructions; joining grants no
+  authority and every session keeps its own hooks, permission
+  rules, and exact approvals. Plan/observe modes keep reads
+  (list, inbox, task_list) and block mutations. Caps: 32 members,
+  500 messages, 200 tasks per team.
+
 ## 0.27.0
 
 Advisor consult:

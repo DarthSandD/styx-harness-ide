@@ -589,19 +589,25 @@ class ConnectorTool(Tool):
 
 def build_stack_tools(workspace: str, data_dir: str, styx_home: str,
                       session_id: str = "") -> list:
+    from styx_harness.teams import TeamTool
+
     return [
         TodoTool(data_dir, session_id),
         GoalTool(data_dir),
         ArtifactTool(workspace),
         NotifyTool(data_dir),
         ConnectorTool(styx_home),
+        TeamTool(data_dir, session_id),
     ]
 
 
-STACK_TOOLS = {"todo", "goal", "artifact", "notify", "connector"}
-# Actions that only read local stack state.
+STACK_TOOLS = {"todo", "goal", "artifact", "notify", "connector",
+               "team"}
+# Actions that only read local stack state. team inbox marks the
+# caller's own messages read, local bookkeeping like todo.
 STACK_READ_ACTIONS = {
     ("todo", "list"), ("goal", "list"), ("goal", "show"),
     ("artifact", "list"), ("artifact", "show"),
     ("connector", "search"),
+    ("team", "list"), ("team", "inbox"), ("team", "task_list"),
 }

@@ -1715,6 +1715,61 @@ def cmd_stack(args) -> int:
                   % (entry["name"], entry["description"],
                      ", ".join(entry["operations"]) or "none"))
         return 0
+    if args.command == "team":
+        from styx_harness.teams import TeamStore
+
+        store = TeamStore(config.data_dir)
+        # The human at the terminal is a teammate like any session,
+        # under a stable CLI identity; --as picks the member name.
+        session_id = "cli:" + (args.as_name or "user")
+        try:
+            if args.action == "list":
+                for summary in store.list_teams(session_id):
+                    print("%s members=%s unread=%d tasks=%d" % (
+                        summary["team"],
+                        ",".join(m["name"]
+                                 for m in summary["members"]) or "-",
+                        summary["unread"], len(summary["tasks"])))
+                return 0
+            if args.action == "show":
+                print(json.dumps(store.show(args.team, session_id),
+                                 indent=2, sort_keys=True))
+                return 0
+            if args.action == "join":
+                summary = store.join(args.team, args.as_name or "user",
+                                     session_id, args.role or "")
+                print("joined %s as %s (members: %s)" % (
+                    summary["team"], summary["you"],
+                    ", ".join(m["name"] for m in summary["members"])))
+                return 0
+            if args.action == "send":
+                result = store.send(args.team, session_id, args.to,
+                                    args.text or "")
+                print("sent %s to %s" % (result["message"]["id"],
+                                         result["message"]["to"]))
+                return 0
+            if args.action == "inbox":
+                result = store.inbox(args.team, session_id)
+                for message in result["messages"]:
+                    print("%s %s -> %s: %s" % (
+                        message["at"], message["from"],
+                        message["to"], message["text"]))
+                if not result["messages"]:
+                    print("no unread messages")
+                return 0
+            if args.action == "tasks":
+                summary = store.show(args.team, session_id)
+                for task in summary["tasks"]:
+                    print("%s [%s%s] %s" % (
+                        task["id"], task["status"],
+                        (" by " + task["claimed_by"])
+                        if task["claimed_by"] else "",
+                        task["title"]))
+                return 0
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        return 2
     if args.command == "notify":
         for entry in read_notifications(config.data_dir):
             print("%s [%s] %s %s" % (entry.get("at", ""),
@@ -2782,6 +2837,9 @@ SLASH_HELP = """Slash commands:
   /model [name]  show provider and model, or switch model mid-session
   /advisor [q]   consult the advisor model for a second opinion
                  (advisory only; capped per session)
+  /team [name]   agent teams: roster, unread peer messages,
+                 shared tasks (join/send via the team tool or
+                 styx team)
   /status        status line: model, mode, context, cost
   /commands      slash command palette (all commands)
   /exit          leave the REPL
@@ -2799,6 +2857,7 @@ SLASH_COMMANDS = [
     ("/status", "model, mode, context, cost"),
     ("/model", "show or switch model mid-session"),
     ("/advisor", "consult advisor model (advisory, capped)"),
+    ("/team", "agent teams: roster, inbox, shared tasks"),
     ("/plan", "toggle plan mode"), ("/permissions", "mode and rules"),
     ("/style", "show or switch output style"),
     ("/config", "settings scopes"), ("/checkpoints", "list checkpoints"),
@@ -3257,6 +3316,40 @@ def cmd_repl(args) -> int:
                               "Conversation kept."
                               % (config.effective_model(), config.provider))
                         print(format_status_line(config, runtime, messages))
+            elif command == "/team":
+                from styx_harness.teams import TeamStore
+
+                store = TeamStore(config.data_dir)
+                session_id = str(runtime.session.get("id") or "")
+                try:
+                    if rest.strip():
+                        summaries = [store.show(rest.strip(),
+                                                session_id)]
+                    else:
+                        summaries = store.list_teams(session_id)
+                except ValueError as exc:
+                    print("team: %s" % exc)
+                    summaries = []
+                if not summaries:
+                    print("no teams yet; the agent joins one with "
+                          "the team tool, or: styx team join <team>")
+                for summary in summaries:
+                    print("team %s%s unread=%d" % (
+                        summary["team"],
+                        (" (you: %s)" % summary["you"])
+                        if summary["you"] else "",
+                        summary["unread"]))
+                    for member in summary["members"]:
+                        print("  @%s%s" % (
+                            member["name"],
+                            (" - " + member["role"])
+                            if member["role"] else ""))
+                    for task in summary["tasks"]:
+                        print("  %s [%s%s] %s" % (
+                            task["id"], task["status"],
+                            (" by " + task["claimed_by"])
+                            if task["claimed_by"] else "",
+                            task["title"]))
             elif command == "/advisor":
                 # Shared line/full-screen handling: both surfaces
                 # run this same loop, so /advisor exists on both.
@@ -4067,6 +4160,20 @@ def build_parser() -> argparse.ArgumentParser:
     connector_p.add_argument("query", nargs="?", default="")
     connector_p.set_defaults(func=cmd_stack)
 
+    team_p = sub.add_parser(
+        "team", help="Agent teams: teammates, peer messages, "
+                     "shared tasks")
+    _add_global_args(team_p, suppress=True)
+    team_p.add_argument("action", choices=[
+        "list", "show", "join", "send", "inbox", "tasks"])
+    team_p.add_argument("team", nargs="?", default="")
+    team_p.add_argument("--as", dest="as_name", default="",
+                        help="your member name (default user)")
+    team_p.add_argument("--role", default="")
+    team_p.add_argument("--to", default="")
+    team_p.add_argument("--text", default="")
+    team_p.set_defaults(func=cmd_stack)
+
     notify_p = sub.add_parser(
         "notify", help="Queued notifications")
     _add_global_args(notify_p, suppress=True)
@@ -4089,7 +4196,7 @@ def _dispatch(args) -> int:
                         "search", "journey", "learn", "reflect",
                         "curator", "trajectory", "profile", "cron",
                         "gateway", "recipe", "mcp", "plugins", "marketplace", "browser", "computer", "vault", "voice", "goal",
-                        "artifact", "connector", "notify"):
+                        "artifact", "connector", "notify", "team"):
         if not hasattr(args, "task"):
             args.task = ""
         if not hasattr(args, "mock_script"):

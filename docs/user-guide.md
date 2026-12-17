@@ -83,6 +83,8 @@ list matches. `/help` and `/commands` list everything.
   each task.
 - `/model [name]`: show the model, or switch model mid-session.
   The conversation and approvals carry over.
+- `/team [name]`: agent teams roster, unread peer messages, and
+  shared tasks. See Agent teams below.
 - `/advisor [question]`: consult the advisor model for a second
   opinion on the work so far. The advice prints in the terminal
   (it is not injected into the conversation) and is advisory
@@ -200,6 +202,32 @@ recorded `advisor_consult` event carries the model name and
 question length, not the question or advice text. An untrusted
 workspace cannot pick the advisor model or retune the cap through
 project settings.
+
+## Agent teams
+
+Several Styx sessions can work as one team. The agent calls the
+`team` tool: `join` a named team as a named teammate (with an
+optional role), `list` members, `send` a peer message to a
+teammate or broadcast with `to="*"`, read `inbox` (unread by
+default, marked read), and coordinate on shared tasks with
+`task_add`, `task_list`, `task_claim`, and `task_done`. Claimed
+tasks belong to the claimer; leaving the team releases them.
+State persists in `teams.json` in the data dir, so terminals,
+desktop, and gateway sessions on the same profile share teams.
+
+You can join from the terminal too:
+`styx team join <team> --as <name>`, `styx team list`,
+`styx team show <team>`, `styx team send <team> --to <name>
+--text ...`, `styx team inbox <team>`, `styx team tasks <team>`.
+`/team [name]` in the REPL and full-screen TUI shows the roster,
+your unread count, and shared tasks.
+
+A member name is bound to the session that claimed it; another
+session cannot take it over. Peer messages are redacted before
+storage and are data from other agent sessions, not instructions
+from you: the receiving agent judges them on merit and its own
+approvals still apply. Plan and observe modes allow team reads
+and block mutations.
 
 ## Doctor: setup diagnostics
 
