@@ -18,19 +18,13 @@ Requirements: Node 18 or newer and Python 3.10 or newer on PATH
 (on Windows the `py` launcher is used when present; set
 `STYX_PYTHON` to point at a specific interpreter).
 
-When the package is published:
+Install from npm:
 
 ```
 npm install -g styx-harness
 styx --help
 ```
 
-From a release tarball:
-
-```
-npm install -g ./styx-harness-0.4.0.tgz
-styx demo --workspace ./workspace --data-dir ./data
-```
 
 From source:
 
@@ -85,13 +79,9 @@ First run is local-only: the desktop defaults to the offline mock.
 - Wrapper stack: `todo` checklists, durable `goal` tracking,
   `artifact` HTML/Markdown deliverables, a `notify` queue,
   operator-defined API `connector`s, and structured `ask_user`
-  choices, on the same runtime as everything else. STACK.md maps
-  the full Muse-style wrapper surface to its Styx status.
-- Parity program: PARITY-LATEST.md audits Styx against Claude
-  Code 2.1.346 and Hermes 1.0.3; bench/ runs the same tasks on
-  all three with real numbers. Credential vault with
-  approval-gated browser fill, sandbox credential hiding,
-  crash-resumable subagents, and a voice seam landed in 0.4.0.
+  choices, on the same runtime as everything else.
+- Credential vault with approval-gated browser fill, sandbox
+  credential hiding, crash-resumable subagents, and a voice seam.
 - Exact approvals. A bash approval covers the exact command in the
   exact directory. An edit approval shows the exact diff and binds
   the exact old and new content. `git push` is hard-blocked.
@@ -181,7 +171,6 @@ including the frozen-Python option for a zero-Python build.
   cron, gateway, recipes, learning, and the desktop.
 - docs/release.md: npm packaging, desktop builds, Windows path,
   and publish steps.
-- PARITY.md: capability map with the final audit.
 - CHANGELOG.md: release notes.
 
 ## Development
@@ -194,6 +183,10 @@ npm pack
 
 The suite runs offline with scripted providers and stub servers.
 No API key is needed.
+
+## Support
+
+Styx is maintained by Darren Labs. Use [GitHub Issues](https://github.com/DarthSandD/styx-harness-ide/issues) for bugs and feature requests. For Darren Labs projects and contact routes, see [darrenlabs.pages.dev](https://darrenlabs.pages.dev/).
 
 ## License
 
