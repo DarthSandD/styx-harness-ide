@@ -28,7 +28,7 @@ Endpoints, all JSON unless noted:
        /api/memory/bounded, /api/audit, /api/settings,
        /api/checkpoints, /api/inbox, /api/journey, /api/context,
        /api/skills, /api/profiles, /api/cron, /api/gateway,
-       /api/models, /api/stack,
+       /api/models, /api/stack, /api/teams,
        /api/terminal/<id>
   POST /api/workspace/open, /api/workspace/create, /api/file,
        /api/file/delete, /api/file/rename, /api/file/revert,
@@ -37,7 +37,8 @@ Endpoints, all JSON unless noted:
        /api/approvals/<id>,
        /api/memory, /api/settings, /api/model,
        /api/checkpoints/restore, /api/session/rewind,
-       /api/inbox/<id>, /api/profiles/use, /api/terminal/create,
+       /api/inbox/<id>, /api/profiles/use, /api/teams/action,
+       /api/terminal/create,
        /api/terminal/input, /api/terminal/stop, /api/providers/test
   DELETE /api/memory/<id>
 """
@@ -429,6 +430,8 @@ class Handler(BaseHTTPRequestHandler):
                 bus_type = "tool.completed" if result.get("ok") else "tool.failed"
             elif etype in ("assistant_delta", "assistant_message", "usage"):
                 bus_type = "agent.message"
+            elif etype == "peer_message":
+                bus_type = "team.peer"
             elif etype in ("policy_blocked", "provider_error"):
                 bus_type = "agent.error"
             elif etype == "approval_rejected":
@@ -709,6 +712,11 @@ class Handler(BaseHTTPRequestHandler):
                         getattr(state.config, "styx_home", "") or ""
                     ).search(""),
                 })
+            if path == "/api/teams":
+                from styx_harness.teams import TeamStore
+
+                return _send(self, TeamStore(
+                    _data_dir(state)).panel(state.active_session_id))
             if path == "/api/workspace":
                 return _send(self, {"root": state.workspace.root, "files": state.list_tree()})
             if path == "/api/changes":
@@ -907,6 +915,51 @@ class Handler(BaseHTTPRequestHandler):
                 state.bus.emit("checkpoint.restored",
                                payload={"id": result.get("restored", "")})
                 return _send(self, result)
+            if path == "/api/teams/action":
+                # Human operator acting as the active session's
+                # teammate: same store, same identity binding and
+                # redaction as the team tool. No active session,
+                # no identity to act as; the panel stays read-only.
+                from styx_harness.teams import TeamStore
+
+                if not state.active_session_id:
+                    return _send(self, {"error": "open or start a "
+                                        "session first; team actions "
+                                        "act as that session"}, 400)
+                store = TeamStore(_data_dir(state))
+                sid = state.active_session_id
+                action = str(data.get("action", ""))
+                team = str(data.get("team", ""))
+                try:
+                    if action == "join":
+                        result = store.join(
+                            team, str(data.get("name", "")), sid,
+                            str(data.get("role", "")))
+                    elif action == "leave":
+                        result = store.leave(team, sid)
+                    elif action == "send":
+                        result = store.send(
+                            team, sid, str(data.get("to", "")),
+                            str(data.get("text", "")))
+                    elif action == "task_add":
+                        result = store.task_add(
+                            team, sid, str(data.get("title", "")))
+                    elif action == "task_claim":
+                        result = store.task_claim(
+                            team, sid, str(data.get("task_id", "")))
+                    elif action == "task_done":
+                        result = store.task_done(
+                            team, sid, str(data.get("task_id", "")))
+                    else:
+                        return _send(self, {"error": "unknown team "
+                                            "action"}, 400)
+                except ValueError as exc:
+                    return _send(self, {"error": str(exc)}, 400)
+                state.bus.emit("team.updated",
+                               payload={"team": team,
+                                        "action": action})
+                return _send(self, {"result": result,
+                                    "panel": store.panel(sid)})
             if path.startswith("/api/inbox/"):
                 proposal_id = path.rsplit("/", 1)[-1]
                 decision = data.get("decision", "")

@@ -36,6 +36,7 @@
 <button data-page="skills">Skills</button>
 <button data-page="messaging">Gateway &amp; Cron</button>
 <button data-page="artifacts">Artifacts</button>
+<button data-page="teams">Teams <span id="teams-badge" class="team-badge hidden"></span></button>
 </nav>
 <div class="search-row"><span aria-hidden="true">&#8983;</span><input id="session-search" placeholder="Search sessions" aria-label="Search sessions"></div>
 <h2 class="section-label">Pinned</h2>
@@ -107,6 +108,15 @@
 <h2>Changes</h2>
 <button id="refresh-changes">Refresh changes</button>
 <ul id="change-list"></ul>
+</div>
+</section>
+<section id="page-teams" class="page">
+<div class="page-body">
+<h1>Teams</h1>
+<p class="muted">Teammates are separate Styx sessions. Messages arrive in a running session on their own, labelled as peer data, never as your instructions. Joining grants no authority; each session keeps its own approvals.</p>
+<button id="refresh-teams">Refresh teams</button>
+<p class="muted small" id="teams-status" role="status"></p>
+<div id="team-list"></div>
 </div>
 </section>
 <section id="page-messaging" class="page">

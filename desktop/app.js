@@ -411,6 +411,24 @@ async function pollEvents() {
         document.getElementById("approval-modal").classList.remove("hidden");
       }
       if (ev.type === "approval.resolved") document.getElementById("approval-modal").classList.add("hidden");
+      if (ev.type === "team.peer") {
+        // Live peer push, shown as it lands in the running
+        // session: labelled peer data, not a user message.
+        const p = ev.payload || {};
+        const box = document.getElementById("events");
+        const div = document.createElement("div");
+        div.className = "event peer";
+        const head = document.createElement("strong");
+        head.textContent = p.from + " in " + p.team + ": " + p.text;
+        const note = document.createElement("div");
+        note.className = "peer-note";
+        note.textContent = "Peer message, delivered live. Data from another session, not your instruction.";
+        div.appendChild(head); div.appendChild(note);
+        box.appendChild(div);
+        loadTeams();
+        return;
+      }
+      if (ev.type === "team.updated") { loadTeams(); return; }
       const pl0 = ev.payload || {};
       if (ev.type === "agent.message" && (pl0.type === "assistant_delta" || pl0.type === "assistant_message") && pl0.text) {
         // Live prose: deltas grow one Styx row; the final
@@ -702,6 +720,101 @@ async function loadCheckpoints() {
     });
   } catch (e) { /* keep last good state */ }
 }
+// Team panel: roster, shared tasks, peer mailbox. Polls while the
+// page is open so teammate messages and task claims land live;
+// the badge counts unread for the active session.
+async function teamAction(payload) {
+  const status = document.getElementById("teams-status");
+  try {
+    await api("/teams/action", { method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload) });
+    status.textContent = "";
+  } catch (e) { status.textContent = e.message; }
+  loadTeams();
+}
+async function loadTeams() {
+  try {
+    const data = await api("/teams");
+    const unread = data.teams.reduce((n, t) => n + (t.unread || 0), 0);
+    const badge = document.getElementById("teams-badge");
+    badge.textContent = unread ? String(unread) : "";
+    badge.classList.toggle("hidden", !unread);
+    const list = document.getElementById("team-list");
+    if (!list || !document.getElementById("page-teams").classList.contains("active")) return;
+    list.innerHTML = "";
+    if (!data.teams.length) {
+      list.appendChild(el("p", "No teams yet. A session joins with the team tool, or join below once a session is active.", "muted"));
+    }
+    data.teams.forEach((team) => {
+      const card = el("div", "", "team-card");
+      const h = el("h2", team.team);
+      if (team.you) h.appendChild(el("span", "you are " + team.you, "team-you"));
+      card.appendChild(h);
+      const roster = el("div", "", "team-roster");
+      team.members.forEach((m) => {
+        const chip = el("span", "", "team-member" + (m.name === team.you ? " me" : ""));
+        chip.appendChild(el("span", "\u25cf ", "dot-on"));
+        chip.appendChild(el("span", m.name + (m.role ? " \u00b7 " + m.role : "")));
+        roster.appendChild(chip);
+      });
+      card.appendChild(roster);
+      const cols = el("div", "", "team-cols");
+      const tasks = el("div"); tasks.appendChild(el("h3", "Shared tasks"));
+      if (!team.tasks.length) tasks.appendChild(el("p", "No tasks yet.", "muted small"));
+      team.tasks.forEach((t) => {
+        const row = el("div", "", "team-task");
+        row.appendChild(el("span", t.status, "team-chip " + t.status));
+        row.appendChild(el("span", t.title + (t.claimed_by ? " (" + t.claimed_by + ")" : "")));
+        if (team.you && t.status === "open") {
+          const b = el("button", "Claim");
+          b.addEventListener("click", () => teamAction({ action: "task_claim", team: team.team, task_id: t.id }));
+          row.appendChild(b);
+        }
+        if (team.you && t.status === "claimed" && t.claimed_by === team.you) {
+          const b = el("button", "Done");
+          b.addEventListener("click", () => teamAction({ action: "task_done", team: team.team, task_id: t.id }));
+          row.appendChild(b);
+        }
+        tasks.appendChild(row);
+      });
+      const msgs = el("div"); msgs.appendChild(el("h3", "Peer messages"));
+      if (!team.messages.length) msgs.appendChild(el("p", "No messages yet.", "muted small"));
+      team.messages.slice(-8).forEach((m) => {
+        const row = el("div", "", "team-msg");
+        row.appendChild(el("span", m.from + " \u2192 " + (m.to === "*" ? "everyone" : m.to) + ": ", "who"));
+        row.appendChild(el("span", m.text));
+        row.appendChild(el("span", String(m.at).slice(11, 16), "when"));
+        msgs.appendChild(row);
+      });
+      cols.appendChild(tasks); cols.appendChild(msgs);
+      card.appendChild(cols);
+      const actions = el("div", "", "team-actions");
+      if (team.you) {
+        const to = el("input"); to.placeholder = "Message a teammate, or * for everyone";
+        to.setAttribute("aria-label", "Recipient and message");
+        const send = el("button", "Send");
+        send.addEventListener("click", () => {
+          const parts = to.value.trim().split(/\s+/);
+          if (parts.length > 1) teamAction({ action: "send", team: team.team, to: parts[0], text: parts.slice(1).join(" ") });
+        });
+        const title = el("input"); title.placeholder = "New shared task";
+        const add = el("button", "Add task");
+        add.addEventListener("click", () => { if (title.value.trim()) teamAction({ action: "task_add", team: team.team, title: title.value.trim() }); });
+        actions.appendChild(to); actions.appendChild(send);
+        actions.appendChild(title); actions.appendChild(add);
+      } else {
+        const name = el("input"); name.placeholder = "Join as (name)";
+        const join = el("button", "Join as active session");
+        join.addEventListener("click", () => { if (name.value.trim()) teamAction({ action: "join", team: team.team, name: name.value.trim() }); });
+        actions.appendChild(name); actions.appendChild(join);
+      }
+      card.appendChild(actions);
+      list.appendChild(card);
+    });
+  } catch (e) { /* panel keeps last good state */ }
+}
+setInterval(loadTeams, 2000);
 async function loadProfiles() {
   try {
     const data = await api("/profiles");
@@ -725,6 +838,7 @@ async function loadProfiles() {
 on("refresh-learning", "click", loadLearning);
 on("refresh-skills", "click", loadSkills);
 on("refresh-ops", "click", loadOps);
+on("refresh-teams", "click", loadTeams);
 on("refresh-context", "click", loadContext);
 on("refresh-checkpoints", "click", loadCheckpoints);
 document.querySelectorAll("#sidebar-nav button[data-page]").forEach((b) =>
@@ -732,6 +846,7 @@ document.querySelectorAll("#sidebar-nav button[data-page]").forEach((b) =>
     if (b.dataset.page === "learning") loadLearning();
     if (b.dataset.page === "skills") loadSkills();
     if (b.dataset.page === "messaging") loadOps();
+    if (b.dataset.page === "teams") loadTeams();
   }));
 on("new-profile-btn", "click", loadProfiles);
 
@@ -834,7 +949,7 @@ const SLASH = [
   ["/model", "show or switch model"], ["/plan", "toggle plan mode"],
   ["/context", "context breakdown"], ["/checkpoints", "rewind picker"],
   ["/inbox", "learning inbox"], ["/memory", "bounded memory"],
-  ["/skills", "skill library"], ["/journey", "learning timeline"],
+  ["/skills", "skill library"], ["/team", "team panel"], ["/journey", "learning timeline"],
   ["/cron", "cron status"], ["/gateway", "gateway status"],
   ["/profile", "profiles"], ["/exit", "new chat"],
 ];
@@ -849,6 +964,7 @@ function runSlash(command) {
     "/inbox": () => { showPage("page-learning"); loadLearning(); },
     "/memory": () => { showPage("page-learning"); loadLearning(); },
     "/skills": () => { showPage("page-skills"); loadSkills(); },
+    "/team": () => { showPage("page-teams"); loadTeams(); },
     "/journey": () => { showPage("page-learning"); loadLearning(); },
     "/cron": () => { showPage("page-messaging"); loadOps(); },
     "/gateway": () => { showPage("page-messaging"); loadOps(); },

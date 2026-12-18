@@ -27,6 +27,7 @@ EVENT_TYPES = {
     "task.started", "task.updated", "task.completed", "task.failed", "task.cancelled",
     "checkpoint.restored", "inbox.approve", "inbox.reject",
     "profile.switched", "model.switched",
+    "team.peer", "team.updated",
 }
 
 

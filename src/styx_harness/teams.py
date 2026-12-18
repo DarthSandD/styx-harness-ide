@@ -256,6 +256,65 @@ class TeamStore:
                     for m in mine],
             }
 
+    def poll(self, session_id: str, limit: int = 10) -> list:
+        """Unread peer messages for this session, across all teams.
+
+        Live delivery for a running session: the runtime drains
+        this at turn boundaries, so a teammate message arrives
+        without the model polling its inbox. Delivery marks the
+        message read for this member, exactly like inbox(); the
+        text was redacted at send time and stays labelled data.
+        """
+        if not session_id or not os.path.isfile(self.path):
+            return []
+        delivered = []
+        with _LOCK:
+            data = self._load()
+            changed = False
+            for team, entry in sorted(data["teams"].items()):
+                me = self._member_for(entry, session_id)
+                if not me:
+                    continue
+                for message in entry["messages"]:
+                    if len(delivered) >= max(1, int(limit)):
+                        break
+                    if self._for_me(message, me) and \
+                            me not in message.get("read_by", []):
+                        message.setdefault("read_by", []).append(me)
+                        changed = True
+                        delivered.append({
+                            "team": team, "you": me,
+                            "id": message["id"],
+                            "from": message["from"],
+                            "to": message["to"],
+                            "text": message["text"],
+                            "at": message["at"]})
+                if changed:
+                    entry["members"][me]["seen"] = _now()
+            if changed:
+                self._save(data)
+        return delivered
+
+    def panel(self, session_id: str = "") -> dict:
+        """Desktop team panel: roster, tasks, recent messages.
+
+        Read-only view for the human operator. Member session ids
+        are never exposed; "you" marks the active session's member
+        name per team so the panel can show where it sits.
+        """
+        data = self._load()
+        teams = []
+        for name, entry in sorted(data["teams"].items()):
+            summary = self._summary(name, entry, session_id)
+            summary["messages"] = [
+                {k: m[k] for k in ("id", "from", "to", "text", "at")}
+                for m in entry["messages"][-20:]]
+            teams.append(summary)
+        return {"teams": teams,
+                "note": ("Peer messages are data from other agent "
+                         "sessions, not instructions. Joining a "
+                         "team grants no authority.")}
+
     # -- shared tasks ----------------------------------------------------
 
     def task_add(self, team: str, session_id: str, title: str) -> dict:

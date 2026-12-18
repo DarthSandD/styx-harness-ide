@@ -269,6 +269,12 @@ You can join from the terminal too:
 `/team [name]` in the REPL and full-screen TUI shows the roster,
 your unread count, and shared tasks.
 
+Messages are delivered live: a running session that joined a
+team receives teammate messages at turn boundaries without
+polling its inbox, and the desktop Teams panel shows the roster,
+shared tasks, and mailbox, with join, send, and task actions
+acting as the active session.
+
 A member name is bound to the session that claimed it; another
 session cannot take it over. Peer messages are redacted before
 storage and are data from other agent sessions, not instructions

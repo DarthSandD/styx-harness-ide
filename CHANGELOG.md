@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.34.0
+
+- Desktop Teams panel: roster with roles, shared tasks with
+  claim/done, peer mailbox, unread badge, and join/send/add-task
+  acting as the active session (read-only without one). Amber
+  grammar from 0.33; `/team` in the desktop composer opens it.
+- Live peer push: a running session that joined a team receives
+  teammate messages at turn boundaries without polling its
+  inbox, capped and labelled as peer data, never as user or
+  system instructions. The desktop transcript shows each arrival
+  as it lands. Delivery marks the message read.
+
+
 ## 0.33.0
 
 - Looks overhaul: `styx run` prints one identity line, the answer
