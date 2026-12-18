@@ -1,0 +1,31 @@
+$ styx repl   # fake live provider, /compact after 12 turns
+> /compact
+Compacted (summarize): about 6638 -> 1300 tokens, 10 tool results pruned, 40 messages summarized, model-written summary (fake-summary-model)
+
+Summary message now in context:
+[Compacted conversation summary. Earlier turns were summarized by the model (model-written, not
+verbatim) to fit the context window; the full transcript remains in the session event log.
+Verify load-bearing details against the workspace before relying on them.]  Task: read the big
+file in chunks and report conclusions. Decisions: use the read tool per chunk; no edits made.
+Files: big.txt read 10 times, unchanged. Commands: none. Failures: none. Next: finish the
+remaining chunks, then summarize findings for the user.
+
+$ styx repl   # summarizer route down, /compact again
+> /compact
+Compacted (summarize): about 6638 -> 1367 tokens, 10 tool results pruned, 40 messages summarized, extractive summary (model fallback: provider_error)
+
+Summary message now in context (extractive fallback):
+[Compacted conversation summary. Earlier turns were summarized extractively to fit the context
+window; the full transcript remains in the session event log.]  User requests so far: - request
+number 0 - request number 1 - request number 2 - request number 3 - request number 4 - request
+number 5 - request number 6 - request number 7 - request number 8 - request number 9  Assistant
+conclusions so far: - conclusion number 0 - conclusion number 1 - conclusion number 2 -
+conclusion number 3 - conclusion number 4 - conclusion number 5 - conclusion number 6 -
+conclusion number 7 - conclusion number 8 - conclusion number 9  Tool calls so far: read
+(failed), read (failed), read (failed), read (failed), read (failed), read (failed), read
+(failed), read (failed), read (failed), read (failed)
+
+$ styx repl --compaction-summarizer extractive
+> /compact
+Compacted (summarize): about 6638 -> 1367 tokens, 10 tool results pruned, 40 messages summarized, extractive summary
+provider calls for summary: 0

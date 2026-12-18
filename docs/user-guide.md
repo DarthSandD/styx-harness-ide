@@ -102,6 +102,9 @@ list matches. `/help` and `/commands` list everything.
 - `/agents`, `/background`, `/profile`, `/cron`, `/recipes`,
   `/gateway`, `/plugins`, `/mcp`: status views.
 - `/compact`: compact the conversation now, with re-injection.
+  The output names the summary source (model-written or
+  extractive, with the fallback reason when the model summary
+  could not be used). See Compaction below.
 - `/exit`: leave.
 
 Approval prompts show the exact command or, for edits and writes,
@@ -205,6 +208,42 @@ recorded `advisor_consult` event carries the model name and
 question length, not the question or advice text. An untrusted
 workspace cannot pick the advisor model or retune the cap through
 project settings.
+
+## Compaction
+
+Long tasks compact in stages before the window overflows: old
+tool results are stubbed first, then older turns collapse into
+one summary message, then key state (task, plan file, files
+changed, commands, failures) is re-injected from disk and
+session records. System tiers and the most recent turns are
+never compacted, and a tool call is never split from its result.
+`/compact` forces it now; `/context` shows the budget.
+
+The summary is model-written by default
+(`--compaction-summarizer model`, the default): the session
+model, or the model named by `--compaction-model` /
+`STYX_COMPACTION_MODEL` on the same route, receives a bounded,
+redacted digest of the old turns only, framed as untrusted data,
+with no tools, and is told to cover the task, decisions, files,
+commands, failures, and next steps without inventing facts. The
+reply is validated (non-empty, bounded, smaller than the turns
+it replaces). Any failure (provider error, empty or oversize
+reply, no shrink, unavailable named model, or a scripted/mock
+provider, which is never called for a summary) falls back to
+the deterministic extractive summary of user requests, assistant
+conclusions, and tool calls, so compaction never blocks the
+task. `--compaction-summarizer extractive` (or
+`STYX_COMPACTION_SUMMARIZER=extractive`) skips the model call
+entirely. The compaction event and `/compact` output record
+`summary_source` (`model` or `extractive`), the model when one
+was involved, and the fallback reason when the extractive
+summary was used instead. The summary header says model-written
+when it is, so it is never mistaken for verbatim transcript; the
+full transcript stays in the session event log. Compaction is
+internal context management, not a tool: it runs the same for
+subagents, with no hooks or approvals. An untrusted workspace
+cannot pick the summarizing model or mode through project
+settings.
 
 ## Agent teams
 

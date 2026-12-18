@@ -110,6 +110,16 @@ First run is local-only: the desktop defaults to the offline mock.
   session (`STYX_ADVISOR_MAX_CALLS`, default 5; 0 disables),
   never offered to subagents, and gated by the same hooks and
   permission rules as delegation.
+- Model-written compaction: stage B summarization asks the
+  session model (or `--compaction-model` /
+  `STYX_COMPACTION_MODEL` on the same route) for the summary of
+  older turns from a bounded, redacted digest with no tools,
+  validated for non-empty, bounded, actually-shrinking output.
+  Any failure, and `--compaction-summarizer extractive`, falls
+  back to the deterministic extractive summary; the compaction
+  event and `/compact` output record the source and fallback
+  reason. Scripted/mock providers are never called for a
+  summary, so offline runs stay offline.
 - Agent teams: sessions join a named team as named teammates,
   exchange peer messages (direct or broadcast, inbox with read
   marking), and coordinate on a shared task list with claiming,

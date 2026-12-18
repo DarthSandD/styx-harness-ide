@@ -464,6 +464,8 @@ _ENV_FIELDS = {
         "auto_max_consecutive_escalations",
     "STYX_ADVISOR_MODEL": "advisor_model",
     "STYX_ADVISOR_MAX_CALLS": "advisor_max_calls",
+    "STYX_COMPACTION_SUMMARIZER": "compaction_summarizer",
+    "STYX_COMPACTION_MODEL": "compaction_model",
     "STYX_SANDBOX": "sandbox",
     "STYX_SANDBOX_REQUIRED": "sandbox_required",
     "STYX_TRUST_WORKSPACE": "trust_workspace",
@@ -617,6 +619,10 @@ def load_config(args) -> StyxConfig:
         config.advisor_model = args.advisor_model
     if getattr(args, "advisor_max_calls", None) is not None:
         config.advisor_max_calls = args.advisor_max_calls
+    if getattr(args, "compaction_summarizer", ""):
+        config.compaction_summarizer = args.compaction_summarizer
+    if getattr(args, "compaction_model", ""):
+        config.compaction_model = args.compaction_model
     if getattr(args, "sandbox", ""):
         config.sandbox = args.sandbox
     if getattr(args, "sandbox_required", False):
@@ -1285,6 +1291,16 @@ def _add_global_args(target, suppress: bool) -> None:
                         default=None if not suppress else argparse.SUPPRESS,
                         help="advisor consults allowed per session "
                              "(default 5; 0 disables the advisor)")
+    target.add_argument("--compaction-summarizer",
+                        choices=["model", "extractive"],
+                        default=default,
+                        help="stage B compaction summary: model-written "
+                             "with extractive fallback (default), or "
+                             "extractive only, never calling a model")
+    target.add_argument("--compaction-model", default=default,
+                        help="model that writes compaction summaries "
+                             "(default: the session model on the "
+                             "same route)")
     target.add_argument("--sandbox", choices=["off", "workspace-write", "read-only"],
                         default=argparse.SUPPRESS if suppress else "")
     target.add_argument("--sandbox-required", action="store_true", default=argparse.SUPPRESS if suppress else False)
@@ -3707,13 +3723,28 @@ def cmd_repl(args) -> int:
                     messages = runtime._maybe_compact(messages, force=True)
                     if runtime.compactions:
                         last = runtime.compactions[-1]
+                        source = last.get("summary_source", "none")
+                        if source == "model":
+                            source_text = "model-written summary (%s)" % (
+                                last.get("summary_model")
+                                or "session model")
+                        elif source == "extractive":
+                            source_text = "extractive summary"
+                            reason = last.get(
+                                "summary_fallback_reason", "")
+                            if reason:
+                                source_text += (
+                                    " (model fallback: %s)" % reason)
+                        else:
+                            source_text = "no summary needed"
                         print("Compacted (%s): about %d -> %d tokens, "
                               "%d tool results pruned, %d messages "
-                              "summarized"
+                              "summarized, %s"
                               % (last["stage"], last["tokens_before"],
                                  last["tokens_after"],
                                  last["pruned_tool_results"],
-                                 last["compacted_messages"]))
+                                 last["compacted_messages"],
+                                 source_text))
                     else:
                         print("conversation already small; nothing "
                               "compacted")

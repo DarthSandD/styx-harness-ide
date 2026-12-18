@@ -49,6 +49,7 @@ class _StreamRejected(Exception):
 
 class OpenAICompatibleProvider(ModelProvider):
     name = "openai_compatible"
+    supports_model_summary = True
 
     def __init__(
         self,

@@ -74,6 +74,10 @@ UNTRUSTED_BLOCKED_KEYS = (
     # advisor model or retune its per-session call cap (token
     # spend on a model of the repo's choosing).
     "advisor_model", "advisor_max_calls",
+    # Stage 36 compaction: an untrusted repo must not pick the
+    # summarizing model or switch model summaries on/off (token
+    # spend and what the summary may drop are operator choices).
+    "compaction_summarizer", "compaction_model",
     "sandbox", "sandbox_required", "sandboxRequired",
     "allow_network", "trust_workspace",
 )

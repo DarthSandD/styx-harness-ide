@@ -112,6 +112,13 @@ class StyxConfig:
     # advisor tool and /advisor entirely.
     advisor_model: str = ""
     advisor_max_calls: int = 5
+    # Stage 36 model-written compaction. compaction_summarizer is
+    # "model" (default: stage B asks a model, extractive summary on
+    # any failure) or "extractive" (never call a model to compact).
+    # compaction_model names the summarizing model on the same
+    # provider route; empty uses the session model.
+    compaction_summarizer: str = "model"
+    compaction_model: str = ""
     # Sandbox dial, separate from approvals: off, workspace-write,
     # or read-only. required makes a missing backend fail closed
     # instead of running unsandboxed with a warning label.
@@ -271,6 +278,11 @@ class StyxConfig:
                 "STYX_ADVISOR_MODEL", defaults.advisor_model),
             advisor_max_calls=_env_int(
                 "STYX_ADVISOR_MAX_CALLS", defaults.advisor_max_calls),
+            compaction_summarizer=os.environ.get(
+                "STYX_COMPACTION_SUMMARIZER",
+                defaults.compaction_summarizer),
+            compaction_model=os.environ.get(
+                "STYX_COMPACTION_MODEL", defaults.compaction_model),
             sandbox=os.environ.get("STYX_SANDBOX", defaults.sandbox),
             sandbox_required=_env_bool("STYX_SANDBOX_REQUIRED", defaults.sandbox_required),
             trust_workspace=_env_bool("STYX_TRUST_WORKSPACE", defaults.trust_workspace),

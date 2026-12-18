@@ -42,6 +42,12 @@ permission_mode: ask
 # consults per session and 0 disables the advisor entirely.
 advisor_model: ""
 advisor_max_calls: 5
+# Stage 36 model-written compaction. compaction_summarizer is
+# "model" (stage B asks a model, extractive summary on failure) or
+# "extractive" (never call a model to compact). Empty
+# compaction_model summarizes with the session model.
+compaction_summarizer: "model"
+compaction_model: ""
 # Stage 3 delegation caps. Depth counts child levels below the root.
 delegation_enabled: true
 max_delegation_depth: 2

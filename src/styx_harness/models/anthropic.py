@@ -37,6 +37,7 @@ DEFAULT_BASE_URL = "https://api.anthropic.com"
 
 class AnthropicProvider(ModelProvider):
     name = "anthropic"
+    supports_model_summary = True
 
     def __init__(
         self,

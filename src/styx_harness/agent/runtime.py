@@ -68,6 +68,14 @@ capped per session (advisor_max_calls, 0 disables), never offered
 to subagents, and pass the same hook and permission-rule gates as
 delegate.
 
+Stage 36 model-written compaction: stage B summarization asks a
+model (compaction_model, default the session model) for the summary
+when compaction_summarizer=model and the provider is a live model
+provider; any failure falls back to the extractive summary and is
+recorded in the compaction report. The summarizer call is internal
+context management, not a tool: no hooks, approvals, or recursion,
+and subagents compact the same way as the root session.
+
 Stage 35 dynamic workflows: the root session may run a restricted
 Python orchestration script (workflow tool) whose agent()/parallel()/
 pipeline() primitives delegate through the same gates as direct
@@ -241,6 +249,12 @@ class AgentRuntime:
         self._advisor_calls = 0
         self._advisor_provider = None
         self._advisor_provider_model = ""
+        # Stage 36 compaction summarizer state: lazily built
+        # provider for a named compaction model, plus the recursion
+        # guard so a summarizer call can never compact itself.
+        self._compaction_provider = None
+        self._compaction_provider_model = ""
+        self._in_compaction = False
         self.stream_callback = stream_callback
         self.cancelled = False
         # Mid-turn steering queue: steer() may be called from
@@ -609,9 +623,66 @@ class AgentRuntime:
                 plan_mode=self._permission_mode() == "plan")
         return self.context_engine.render_report(current, self._tool_schemas())
 
+    def _compaction_summarizer(self):
+        """(summarizer callable or None, summary_info) for stage B.
+
+        Model-written by default (compaction_summarizer=model):
+        the named compaction_model through the provider factory, or
+        the session provider/model. Only a live model provider
+        (supports_model_summary) is ever called: scripted/mock
+        providers consume a queued turn per complete() call, so
+        automatic compaction must not spend one; they keep the
+        extractive summary, recorded as a fallback. Extractive
+        mode and an invalid mode value never call a model. This is
+        internal context management, not a tool, so it runs the
+        same at any delegation depth with no hooks or approvals.
+        """
+        mode = str(getattr(
+            self.config, "compaction_summarizer", "model")
+            or "model").strip().lower()
+        if mode == "extractive":
+            return None, {"summary_source": "extractive"}
+        if mode != "model":
+            return None, {
+                "summary_source": "extractive",
+                "summary_fallback_reason": "invalid_config",
+                "summary_fallback_detail":
+                    "compaction_summarizer=%r" % mode[:40]}
+        def summarize(old):
+            # Resolve lazily: building a named-model provider (or
+            # recording why not) only happens when stage B actually
+            # runs, not on every turn that checks the window.
+            provider, model_name, error = self._named_model_provider(
+                "compaction_model", "compaction",
+                "_compaction_provider", "_compaction_provider_model")
+            if error or provider is None:
+                return None, {
+                    "summary_source": "extractive",
+                    "summary_model": model_name,
+                    "summary_fallback_reason": "model_unavailable",
+                    "summary_fallback_detail":
+                        redact_text(error)[:200]}
+            if not getattr(provider, "supports_model_summary",
+                           False):
+                return None, {
+                    "summary_source": "extractive",
+                    "summary_model": model_name,
+                    "summary_fallback_reason": "provider_unsupported"}
+            from styx_harness.compaction import model_summarizer
+
+            inner = model_summarizer(provider, model_name)
+            if inner is None:
+                return None, {
+                    "summary_source": "extractive",
+                    "summary_model": model_name,
+                    "summary_fallback_reason": "provider_unsupported"}
+            return inner(old)
+
+        return summarize, {}
+
     def _maybe_compact(self, messages: list[dict],
                        force: bool = False) -> list[dict]:
-        if self.context_engine is None:
+        if self.context_engine is None or self._in_compaction:
             return messages
         from styx_harness.compaction import maybe_compact, reinjection_block
 
@@ -624,11 +695,18 @@ class AgentRuntime:
             loaded_skills=self.context_engine.skills.loaded_names,
             instruction_sources=self.context_engine.instruction_sources(),
         )
-        compacted, report = maybe_compact(
-            messages,
-            window_tokens=int(getattr(self.config,
-                                      "context_window_tokens", 0) or 0),
-            reinjection=reinjection, force=force)
+        summarizer, summary_info = self._compaction_summarizer()
+        self._in_compaction = True
+        try:
+            compacted, report = maybe_compact(
+                messages,
+                window_tokens=int(getattr(self.config,
+                                          "context_window_tokens", 0)
+                                  or 0),
+                reinjection=reinjection, force=force,
+                summarizer=summarizer, summary_info=summary_info)
+        finally:
+            self._in_compaction = False
         if report is not None:
             # Compaction shrinks/reorders messages; recorded
             # checkpoint conversation points no longer index this
@@ -1059,45 +1137,52 @@ class AgentRuntime:
         except (TypeError, ValueError):
             return 5
 
-    def _advisor_provider_for(self):
-        """(provider, model_name, error) for one consult.
+    def _named_model_provider(self, config_key, label,
+                              cache_attr, cache_model_attr):
+        """(provider, model_name, error) for a named second model.
 
-        A named advisor_model gets its own provider through the
-        provider factory (same route, different model), built once
-        and cached; without one the session provider/model is
-        consulted directly, so a mid-session /model switch is
-        honored. An unavailable named model is an honest error,
-        never a silent fall back to a different model than the
-        operator configured.
+        A named model (advisor_model, compaction_model) gets its
+        own provider through the provider factory (same route,
+        different model), built once and cached; without one the
+        session provider/model is used directly, so a mid-session
+        /model switch is honored. An unavailable named model is an
+        honest error, never a silent fall back to a different
+        model than the operator configured.
         """
-        advisor_model = str(getattr(
-            self.config, "advisor_model", "") or "").strip()
-        if not advisor_model:
+        named_model = str(getattr(
+            self.config, config_key, "") or "").strip()
+        if not named_model:
             return self.provider, str(
                 getattr(self.config, "model", "") or ""), ""
-        if self._advisor_provider is not None and \
-                self._advisor_provider_model == advisor_model:
-            return self._advisor_provider, advisor_model, ""
+        cached = getattr(self, cache_attr, None)
+        if cached is not None and \
+                getattr(self, cache_model_attr, "") == named_model:
+            return cached, named_model, ""
         if self.provider_factory is None:
-            return None, advisor_model, (
-                "advisor_model %s set but no provider factory is "
-                "available" % advisor_model)
+            return None, named_model, (
+                "%s %s set but no provider factory is available"
+                % (config_key, named_model))
         from dataclasses import replace as _replace
 
         try:
             made = self.provider_factory(
-                _replace(self.config, model=advisor_model), None)
+                _replace(self.config, model=named_model), None)
         except Exception as exc:
-            return None, advisor_model, (
-                "advisor model %s unavailable (%s)"
-                % (advisor_model, redact_text(str(exc))))
+            return None, named_model, (
+                "%s model %s unavailable (%s)"
+                % (label, named_model, redact_text(str(exc))))
         if made is None:
-            return None, advisor_model, (
-                "advisor model %s unavailable on this route"
-                % advisor_model)
-        self._advisor_provider = made
-        self._advisor_provider_model = advisor_model
-        return made, advisor_model, ""
+            return None, named_model, (
+                "%s model %s unavailable on this route"
+                % (label, named_model))
+        setattr(self, cache_attr, made)
+        setattr(self, cache_model_attr, named_model)
+        return made, named_model, ""
+
+    def _advisor_provider_for(self):
+        return self._named_model_provider(
+            "advisor_model", "advisor",
+            "_advisor_provider", "_advisor_provider_model")
 
     def consult_advisor(self, question: str = "",
                         messages: list[dict] | None = None,

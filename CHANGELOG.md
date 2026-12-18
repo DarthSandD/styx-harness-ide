@@ -1,5 +1,44 @@
 # Changelog
 
+## 0.31.0
+
+Model-written compaction:
+
+- Stage B compaction summarization is now model-written by
+  default (`compaction_summarizer = "model"`): when older turns
+  collapse, the session model, or the model named by
+  `--compaction-model` / `STYX_COMPACTION_MODEL` on the same
+  provider route (mirroring `advisor_model`), receives a bounded
+  (24k chars), secret-redacted digest of the old turns only,
+  framed as untrusted data, called with no tools, and asked for
+  the task, decisions, files, commands, failures, and next steps
+  without inventing facts. The summary message keeps the
+  `[Compacted conversation summary` header contract and says
+  model-written, not verbatim.
+- The reply is validated before use: non-empty, at most 8000
+  chars, and smaller than the turns it replaces. Any failure
+  (provider error, empty/oversize/no-shrink reply, unavailable
+  named model) falls back to the existing deterministic
+  extractive summary, so compaction never fails or blocks the
+  task because the summarizer did. `--compaction-summarizer
+  extractive` / `STYX_COMPACTION_SUMMARIZER=extractive` never
+  calls a model to compact.
+- Only live model providers are called for a summary
+  (`supports_model_summary` on the OpenAI-compatible and
+  Anthropic providers). Scripted/mock providers consume a queued
+  turn per `complete()` call, so automatic compaction never
+  spends one; offline and mock runs keep the extractive summary,
+  recorded as a `provider_unsupported` fallback.
+- The compaction report/event gains `summary_source`
+  (`model`/`extractive`/`none`), `summary_model`, and
+  `summary_fallback_reason`/`summary_fallback_detail` (category
+  plus redacted short detail, never raw secrets). `/compact`
+  prints which source was used. Compaction is internal context
+  management, not a tool: no hooks, approvals, or recursion, and
+  subagents compact the same way as the root session. An
+  untrusted workspace cannot set `compaction_summarizer` or
+  `compaction_model` through project settings.
+
 ## 0.30.0
 
 Dynamic workflows:

@@ -328,6 +328,11 @@ LEGACY_ACTION_TYPES = {
 
 class ModelProvider:
     name: str = ""
+    # Stage 36: only a live model provider may be called for a
+    # compaction summary. Scripted/mock providers consume a queued
+    # turn per complete() call, so automatic compaction must never
+    # call them; they keep the extractive summary.
+    supports_model_summary: bool = False
 
     def complete(
         self,
