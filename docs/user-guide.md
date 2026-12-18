@@ -65,7 +65,7 @@ table is checked against that help.
 | `styx curator run\|status` | Skill aging, telemetry, consolidation proposals. |
 | `styx trajectory export <session\|all> --out file` | Deterministic redacted JSONL export. |
 | `styx profile list\|create\|show\|use\|clone\|delete` | Isolated profiles. |
-| `styx cron add\|list\|show\|remove\|enable\|disable\|run-now\|tick\|daemon\|history` | Durable cron jobs. |
+| `styx cron add\|parse\|list\|show\|remove\|enable\|disable\|run-now\|tick\|daemon\|history` | Durable cron jobs. |
 | `styx gateway telegram\|discord\|slack\|email\|signal\|whatsapp run\|status\|pair` | Messaging gateway. |
 | `styx recipe list\|show\|validate\|run` | Recipes and the deterministic DAG runner. |
 | `styx mcp list\|health\|tools` | MCP servers, health, deferred tools. |
@@ -390,6 +390,30 @@ overlap and missed-run policies. Unattended exact approvals are
 denied and recorded unless a narrow allow rule pre-authorizes the
 action; the hard floor (for example `git push`) never moves.
 Delivery goes to a file, the log, or the gateway.
+
+The schedule is five-field cron (`0 9 * * 1-5`) or a deterministic
+natural-language subset, in local time:
+
+```sh
+styx cron add standup --schedule "every weekday at 9am" --prompt "..."
+styx cron parse "mondays and fridays at 9:30 pm"   # preview, no job
+```
+
+Supported: `every minute`, `every N minutes` (1-59), `hourly`,
+`every N hours` (1-23), `daily` / `every day at TIME`, `weekdays`
+and `weekends` at a time, day lists (`every mon,wed,fri at 9`),
+`monthly on the 1st at 9`, `on day 15 of every month at 9`, and
+the `@daily`, `@hourly`, `@weekly`, `@monthly`, `@midnight`
+aliases. TIME is `HH:MM`, `9am`, `9:30 pm`, `noon`, or `midnight`;
+a bare hour (`at 9`) means 09:00, and no time means midnight. The
+canonical five-field form is stored as the schedule and the
+original words are kept and shown by `styx cron list`. Anything
+outside the subset, vague wording (`sometimes`) or one-shot dates
+(`tomorrow`) included, is rejected with examples rather than
+guessed. A monthly day past a short month's end does not fire
+that month. Intervals use cron step alignment: `every 15 minutes`
+fires at :00/:15/:30/:45 and `every 6 hours` at 00/06/12/18,
+regardless of when the job was created.
 
 ## Gateway
 

@@ -36,7 +36,9 @@ Usage:
   styx memory rollback <ledger-hash>
   styx profile list | create <name> | show [name] | use <name>
   styx profile clone <src> --to <dst> | delete <name> --yes
-  styx cron add --schedule "0 9 * * 1" --prompt "..." <job-id>
+  styx cron add <job-id> --schedule "0 9 * * 1" --prompt "..."
+  styx cron add <job-id> --schedule "every weekday at 9am" --prompt "..."
+  styx cron parse "every weekday at 9am"
   styx cron list | show <id> | remove <id> | enable|disable <id>
   styx cron run-now <id> | tick [--dry-run] | daemon | history
   styx gateway telegram run | status | pair
@@ -3919,15 +3921,17 @@ def build_parser() -> argparse.ArgumentParser:
     profile_p.set_defaults(func=cmd_profile)
 
     cron_p = sub.add_parser(
-        "cron", help="Durable cron jobs: add, list, show, remove, enable, disable, run-now, tick, daemon, history")
+        "cron", help="Durable cron jobs: add, parse, list, show, remove, enable, disable, run-now, tick, daemon, history")
     _add_global_args(cron_p, suppress=True)
     cron_p.add_argument(
         "action",
-        choices=["add", "list", "show", "remove", "enable",
+        choices=["add", "parse", "list", "show", "remove", "enable",
                  "disable", "run-now", "tick", "daemon", "history"])
     cron_p.add_argument("job_id", nargs="?", default="")
     cron_p.add_argument("--schedule", default="",
-                        help="five-field cron expression")
+                        help="five-field cron expression or natural "
+                             "language, e.g. \"every weekday at 9am\" "
+                             "(see styx cron parse)")
     cron_p.add_argument("--prompt", default="")
     cron_p.add_argument("--recipe", default="")
     cron_p.add_argument("--skill", default="")

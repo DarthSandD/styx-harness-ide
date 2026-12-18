@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.29.0
+
+Natural-language cron schedules:
+
+- `styx cron add <job-id> --schedule "every weekday at 9am"` now
+  works alongside five-field cron. A deterministic grammar (no
+  model call) covers intervals ("every 15 minutes", "every 6
+  hours", "hourly"), daily/weekday/weekend/day-list forms with a
+  local time ("mondays and fridays at 9:30 pm", "daily at noon"),
+  monthly forms ("monthly on the 1st at 9", "on day 15 of every
+  month"), and the @daily/@hourly/@weekly/@monthly/@midnight
+  aliases. A bare hour means HH:00 local time; no time means
+  midnight. Vague wording ("sometimes"), one-shot dates
+  ("tomorrow"), and invalid values are rejected with examples,
+  never guessed.
+- The canonical five-field expression is stored in `schedule`
+  (the stored invariant stays strict cron) and the original words
+  in `schedule_text`, shown by `styx cron list`. Plain cron jobs
+  are unchanged. New `styx cron parse "<text>"` prints the
+  canonical expression and next fire without creating a job.
+
 ## 0.28.0
 
 Agent teams:

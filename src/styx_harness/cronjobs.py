@@ -13,9 +13,20 @@ single values, ranges (a-b), stepped ranges (a-b/step), and comma
 lists of those. Day of week is 0-7 with both 0 and 7 meaning
 Sunday. When both day-of-month and day-of-week are restricted,
 standard cron semantics apply: a day matches when either field
-matches. Times are local time, like system cron. No seconds field,
-no @daily aliases, no names; anything outside the subset is a
-clear error, never a guess.
+matches. Times are local time, like system cron. No seconds field
+and no names inside the five fields; anything outside the subset
+is a clear error, never a guess.
+
+Job creation also accepts a deterministic natural-language subset
+(Stage 34, parse_natural_schedule): "every 15 minutes", "hourly",
+"every weekday at 9am", "mondays and fridays at 9:30 pm",
+"monthly on the 1st at 09:00", and the @daily/@hourly/@weekly/
+@monthly/@midnight aliases. It is a fixed grammar, not a model
+call: anything outside it (vague wording, one-shot dates like
+"tomorrow") is rejected with examples. The canonical five-field
+expression is what gets stored in "schedule"; the original words
+are kept in "schedule_text". CronSchedule itself stays strict
+five-field, so the stored form is always the invariant.
 
 Unattended policy is the point. A cron run has no human at a
 terminal, so there is no approval callback and anything that would
@@ -203,6 +214,218 @@ class CronSchedule:
                 return fires
 
 
+# -- natural-language schedules (Stage 34) --------------------------------
+#
+# A deterministic grammar, stdlib only, no model call. Supported:
+#   every minute | every N minutes        (N 1-59)
+#   hourly | every hour | every N hours   (N 1-23, on the hour)
+#   daily | every day [at TIME]           (no time means midnight)
+#   weekdays | every weekday [at TIME]    (Mon-Fri)
+#   weekends | every weekend [at TIME]    (Sat+Sun)
+#   [every] DAY[,DAY| and DAY...] [at TIME]
+#       full or 3-letter day names, singular or plural
+#   weekly [on DAYS] [at TIME]            (bare weekly = Sunday)
+#   monthly [on the Dth | on day D] [at TIME]     (D 1-31, default 1)
+#   every month on the Dth [at TIME]
+#   on day D of every month [at TIME]
+#   @daily @midnight @hourly @weekly @monthly @yearly @annually
+# TIME is local time: 24-hour HH:MM, 12-hour with am/pm ("9am",
+# "9:30 pm"), "noon", "midnight", or a bare hour ("at 9" means
+# 09:00, documented rather than guessed silently). Anything else,
+# including vague wording and one-shot dates, raises ValueError
+# with examples. A monthly day past a short month's end simply
+# does not fire that month (standard cron day-of-month semantics).
+
+_NATURAL_EXAMPLES = (
+    'examples: "every 15 minutes", "hourly", "every day at 9am", '
+    '"weekdays at 09:00", "mondays and fridays at 9:30 pm", '
+    '"monthly on the 1st at 9", "@daily", or a five-field cron '
+    'expression like "0 9 * * 1-5"')
+
+_NATURAL_ALIASES = {
+    "@daily": "0 0 * * *",
+    "@midnight": "0 0 * * *",
+    "@hourly": "0 * * * *",
+    "@weekly": "0 0 * * 0",
+    "@monthly": "0 0 1 * *",
+    "@yearly": "0 0 1 1 *",
+    "@annually": "0 0 1 1 *",
+}
+
+_DAY_NAMES = {
+    "sun": 0, "sunday": 0, "sundays": 0,
+    "mon": 1, "monday": 1, "mondays": 1,
+    "tue": 2, "tues": 2, "tuesday": 2, "tuesdays": 2,
+    "wed": 3, "weds": 3, "wednesday": 3, "wednesdays": 3,
+    "thu": 4, "thur": 4, "thurs": 4, "thursday": 4, "thursdays": 4,
+    "fri": 5, "friday": 5, "fridays": 5,
+    "sat": 6, "saturday": 6, "saturdays": 6,
+}
+
+_TIME_RE = re.compile(
+    r"^(noon|midnight|(\d{1,2})(?::(\d{2}))?"
+    r"\s*(am|pm|a\.m\.?|p\.m\.?)?)$")
+
+
+def _natural_error(text: str, reason: str = "") -> ValueError:
+    message = "unsupported schedule %r" % text
+    if reason:
+        message += ": " + reason
+    return ValueError(message + "; " + _NATURAL_EXAMPLES)
+
+
+def _parse_time_of_day(text: str, whole: str) -> tuple:
+    match = _TIME_RE.match(text.strip())
+    if not match:
+        raise _natural_error(
+            whole, "invalid time %r (use HH:MM, 9am, 9:30 pm, "
+            "noon, or midnight)" % text.strip())
+    if match.group(1) == "noon":
+        return (12, 0)
+    if match.group(1) == "midnight":
+        return (0, 0)
+    hour = int(match.group(2))
+    minute = int(match.group(3) or 0)
+    meridiem = (match.group(4) or "").replace(".", "")
+    if minute > 59:
+        raise _natural_error(
+            whole, "invalid time %r: minute must be 0-59"
+            % text.strip())
+    if meridiem:
+        if not 1 <= hour <= 12:
+            raise _natural_error(
+                whole, "invalid time %r: hour with am/pm must be "
+                "1-12" % text.strip())
+        if meridiem == "am":
+            hour = 0 if hour == 12 else hour
+        else:
+            hour = 12 if hour == 12 else hour + 12
+    elif hour > 23:
+        raise _natural_error(
+            whole, "invalid time %r: hour must be 0-23"
+            % text.strip())
+    return (hour, minute)
+
+
+def _parse_day_list(text: str):
+    """Cron day-of-week numbers for 'mon,wed and fridays', or None."""
+    parts = [part.strip() for part in
+             re.split(r",|\band\b|&", text) if part.strip()]
+    if not parts:
+        return None
+    days = []
+    for part in parts:
+        if part not in _DAY_NAMES:
+            return None
+        days.append(_DAY_NAMES[part])
+    return sorted(set(days))
+
+
+def parse_natural_schedule(text: str) -> str:
+    """Canonical five-field cron for a natural-language schedule.
+
+    Raises ValueError with examples for anything outside the
+    supported deterministic subset; never guesses.
+    """
+    original = str(text or "").strip()
+    normalized = " ".join(original.lower().split()).rstrip(".")
+    if not normalized:
+        raise _natural_error(original, "schedule is empty")
+    if normalized in _NATURAL_ALIASES:
+        return _NATURAL_ALIASES[normalized]
+    if re.search(r"\b(tomorrow|today|tonight|once)\b"
+                 r"|^next\b|\bin \d+ (minute|hour|day)", normalized):
+        raise _natural_error(
+            original, "one-shot dates are not a recurring cron "
+            "schedule")
+    if re.search(r"\b(sometimes|occasionally|whenever)\b"
+                 r"|now and then|every other", normalized):
+        raise _natural_error(
+            original, "vague or alternating schedules cannot be "
+            "expressed as cron")
+
+    def at_time(rest):
+        if not rest:
+            return (0, 0)
+        return _parse_time_of_day(rest, original)
+
+    match = re.match(r"^every (\d+) ?(minutes?|mins?)$", normalized)
+    if match or normalized == "every minute":
+        count = int(match.group(1)) if match else 1
+        if not 1 <= count <= 59:
+            raise _natural_error(
+                original, "every N minutes needs N between 1 and "
+                "59 (use \"hourly\" for 60)")
+        return "* * * * *" if count == 1 else \
+            "*/%d * * * *" % count
+    match = re.match(r"^every (\d+) ?(hours?|hrs?)$", normalized)
+    if match or normalized in ("hourly", "every hour"):
+        count = int(match.group(1)) if match else 1
+        if not 1 <= count <= 23:
+            raise _natural_error(
+                original, "every N hours needs N between 1 and 23 "
+                "(use \"daily\" for 24)")
+        return "0 * * * *" if count == 1 else \
+            "0 */%d * * *" % count
+
+    match = re.match(r"^(?:daily|every day)(?: at (.+))?$",
+                     normalized)
+    if match:
+        hour, minute = at_time(match.group(1))
+        return "%d %d * * *" % (minute, hour)
+    match = re.match(
+        r"^(?:every )?(weekdays?|weekends?)(?: at (.+))?$",
+        normalized)
+    if match:
+        hour, minute = at_time(match.group(2))
+        dow = "1-5" if match.group(1).startswith("weekday") \
+            else "0,6"
+        return "%d %d * * %s" % (minute, hour, dow)
+
+    # Monthly forms.
+    monthly = re.match(
+        r"^(?:monthly|every month)"
+        r"(?: on (?:the (\d{1,2})(?:st|nd|rd|th)?"
+        r"|day (\d{1,2})))?"
+        r"(?: at (.+))?$", normalized)
+    if not monthly:
+        monthly = re.match(
+            r"^on (?:the (\d{1,2})(?:st|nd|rd|th)?"
+            r"|day (\d{1,2})) of every month(?: at (.+))?$",
+            normalized)
+    if monthly:
+        day = int(monthly.group(1) or monthly.group(2) or 1)
+        if not 1 <= day <= 31:
+            raise _natural_error(
+                original, "monthly day must be between 1 and 31")
+        hour, minute = at_time(monthly.group(3))
+        return "%d %d %d * *" % (minute, hour, day)
+
+    match = re.match(
+        r"^(?:weekly|every week)(?: on (.+?))?(?: at (.+))?$",
+        normalized)
+    if match:
+        days = _parse_day_list(match.group(1)) \
+            if match.group(1) else [0]
+        if days is None:
+            raise _natural_error(
+                original, "unknown day name in %r"
+                % match.group(1))
+        hour, minute = at_time(match.group(2))
+        return "%d %d * * %s" % (
+            minute, hour, ",".join(str(d) for d in days))
+
+    match = re.match(r"^(?:every |on )?(.+?)(?: at (.+))?$",
+                     normalized)
+    if match:
+        days = _parse_day_list(match.group(1))
+        if days is not None:
+            hour, minute = at_time(match.group(2))
+            return "%d %d * * %s" % (
+                minute, hour, ",".join(str(d) for d in days))
+    raise _natural_error(original)
+
+
 # -- job store ------------------------------------------------------------
 
 
@@ -218,8 +441,47 @@ def validate_job(job: dict) -> dict:
             "dash, underscore" % job_id)
     job["id"] = job_id
     schedule = str(job.get("schedule", "") or "").strip()
-    CronSchedule(schedule)  # raises with a clear message
-    job["schedule"] = " ".join(schedule.split())
+    try:
+        CronSchedule(schedule)
+    except ValueError as cron_error:
+        # Not five-field cron: try the natural-language subset and
+        # store its canonical form plus the original words. A
+        # five-token cron-shaped attempt keeps the precise cron
+        # error instead of the natural-language one.
+        try:
+            canonical = parse_natural_schedule(schedule)
+        except ValueError:
+            tokens = schedule.split()
+            if len(tokens) == 5 and all(
+                    re.fullmatch(r"[0-9*,/-]+", token)
+                    for token in tokens):
+                raise cron_error
+            raise
+        CronSchedule(canonical)  # invariant: stored form is strict
+        job["schedule"] = canonical
+        job["schedule_text"] = " ".join(schedule.split())
+    else:
+        job["schedule"] = " ".join(schedule.split())
+        # Plain cron keeps working unchanged. An existing
+        # schedule_text is preserved so re-validating a stored
+        # natural-language job does not lose its original words.
+        # Preserve only text that still parses to this exact
+        # schedule, whitespace-collapsed: a hand-edited jobs.json
+        # must not make list/show display words (or control
+        # characters) that contradict the stored schedule.
+        schedule_text = " ".join(
+            str(job.get("schedule_text", "") or "").split())
+        keep = False
+        if schedule_text:
+            try:
+                keep = parse_natural_schedule(
+                    schedule_text) == job["schedule"]
+            except ValueError:
+                keep = False
+        if keep:
+            job["schedule_text"] = schedule_text
+        else:
+            job.pop("schedule_text", None)
     kinds = [kind for kind in ("prompt", "recipe", "skill")
              if str(job.get(kind, "") or "").strip()]
     if len(kinds) != 1:

@@ -327,12 +327,42 @@ def _gateway_deliver_fn(args):
 
 def cmd_cron(args) -> int:
     from styx_harness.cronjobs import (
-        CronSchedule, daemon_loop, run_job_once, tick)
+        CronSchedule, daemon_loop, parse_natural_schedule,
+        run_job_once, tick)
     from styx_harness.profiles import ProfileStore
 
     cli = _cli()
     action = args.action
     try:
+        if action == "parse":
+            text = (getattr(args, "schedule", "") or ""
+                    or args.job_id or "").strip()
+            if not text:
+                print('usage: styx cron parse "every weekday at '
+                      '9am"', file=sys.stderr)
+                return 2
+            try:
+                canonical = " ".join(text.split())
+                CronSchedule(canonical)
+            except ValueError as cron_error:
+                try:
+                    canonical = parse_natural_schedule(text)
+                except ValueError:
+                    # Cron-shaped attempt: keep the precise cron
+                    # error, same as cron add.
+                    tokens = text.split()
+                    if len(tokens) == 5 and all(
+                            all(ch in "0123456789*,/-" for ch in tok)
+                            for tok in tokens):
+                        raise cron_error
+                    raise
+            schedule = CronSchedule(canonical)
+            print("schedule: %s" % canonical)
+            if canonical != " ".join(text.split()):
+                print('from: "%s"' % text)
+            print("next fire: %s (local time)" % schedule.next_fire(
+                datetime.now().astimezone()).isoformat())
+            return 0
         if action == "add":
             profile_name = getattr(args, "job_profile", "") or \
                 cli.resolve_profile(args).name
@@ -386,6 +416,9 @@ def cmd_cron(args) -> int:
             print("Added cron job %s (profile %s, schedule %s)"
                   % (saved["id"], saved["profile"],
                      saved["schedule"]))
+            if saved.get("schedule_text"):
+                print('Schedule text: "%s"'
+                      % saved["schedule_text"])
             print("Next fire: %s" % schedule.next_fire(
                 datetime.now().astimezone()).isoformat())
             print("Unattended policy: exact approvals deny and are "
@@ -413,10 +446,12 @@ def cmd_cron(args) -> int:
                           % profile_name)
                 for job in jobs:
                     schedule = CronSchedule(job["schedule"])
-                    print("%s  [%s] %s  %s  next %s" % (
+                    text = ('  "%s"' % job["schedule_text"]
+                            if job.get("schedule_text") else "")
+                    print("%s  [%s] %s  %s%s  next %s" % (
                         job["id"], profile_name,
                         "enabled" if job["enabled"] else "disabled",
-                        job["schedule"],
+                        job["schedule"], text,
                         schedule.next_fire(
                             datetime.now().astimezone()
                         ).strftime("%Y-%m-%d %H:%M")))
