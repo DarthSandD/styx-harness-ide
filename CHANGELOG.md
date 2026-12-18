@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.36.0
+
+- Granular MCP permission rules: settings rules can now name an
+  MCP server and tool and restrict one argument, for example
+  deny `mcp__github__create_pull_request(repo:acme*)` or ask
+  `mcp__github__merge(repo:acme*)`. Whole-tool
+  (`mcp__github__create_pull_request`) and server-wide
+  (`mcp__github`) rules work too, and wildcards in server/tool
+  names are allowed in deny/ask rules. Parameter rules are
+  deny/ask only: an allow rule with a parameter specifier, or with
+  a wildcard server/tool, is rejected with a settings warning
+  instead of silently dropped, so a pattern can restrict a call
+  but never pre-authorize one. Invalid permission rules of any
+  kind now surface as settings warnings.
+- MCP rules merge with legacy `mcp_call(tool_name)` rules under
+  one deny-over-ask-over-allow precedence: a parameter deny blocks
+  before any approval prompt, and a parameter ask forces exact
+  approval even over a legacy allow. Server/tool names match
+  exactly (case-sensitive, underscores kept); the parameter glob
+  is lexical and case-sensitive, matching strings as-is, JSON
+  spellings for booleans/null/numbers, any list element, and
+  nested object values. Rule-evaluation errors fail closed.
+
 ## 0.35.0
 
 - ACP sessions are now real conversations: the ACP session id is

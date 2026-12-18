@@ -181,7 +181,16 @@ risk still asks). An untrusted workspace cannot select a
 permission mode, pre-approve risk classes, or pick the
 reviewer model through project settings. Permission rules use
 deny over ask over allow with specifiers such as `Bash(git *)`,
-`WebFetch(example.com)`, and `Edit(src/**)`. The sandbox dial
+`WebFetch(example.com)`, and `Edit(src/**)`. MCP calls take
+granular rules: deny or ask on one argument with
+`mcp__github__create_pull_request(repo:acme*)`, a whole tool with
+`mcp__github__create_pull_request`, or a whole server with
+`mcp__github`. Parameter rules are deny/ask only and an allow rule
+must name one exact server/tool, so a pattern can restrict a call
+but never pre-authorize one; invalid rules surface as settings
+warnings. The legacy `mcp_call(tool_name)` form still matches by
+tool name alone, on any server, under the same precedence. The
+sandbox dial
 (`--sandbox`) is separate from approvals; add
 `--sandbox-required` to fail closed when no sandbox backend is
 available.

@@ -11,6 +11,23 @@ A rule names a tool and optionally a specifier in parentheses:
     WebFetch(*.example.com) fetches from subdomains of example.com
     WebFetch(https://example.com/docs/*) fetches matching URLs
     WebSearch(python *)   searches whose query matches the pattern
+    mcp__github__create_pull_request(repo:acme*)
+                          MCP calls whose "repo" argument matches
+    mcp__github__create_pull_request
+                          every call of that one MCP tool
+    mcp__github           every tool on that MCP server
+
+MCP parameter rules (the ``param:glob`` specifier) are deny and ask
+only, matching Claude Code: an allow rule with a parameter
+specifier is a parse error, so a parameter pattern can restrict a
+call but never pre-authorize one. Server and tool names in an MCP
+rule match exactly (case-sensitive, underscores kept, so distinct
+servers never cross-match) and may contain ``*``/``?`` wildcards in
+deny/ask rules; an allow rule must name one exact server (and tool,
+if given), never a wildcard. The parameter value glob is lexical
+and case-sensitive. The legacy ``mcp_call(tool_name)`` form still
+matches by tool name alone, on any server, and merges with MCP
+rules under the same precedence.
 
 Tool names are canonicalized by lowercasing and dropping underscores
 and hyphens, so WebFetch, web_fetch, and webfetch name the same
@@ -36,6 +53,7 @@ command is not allowed, and a deny rule for rm makes it denied.
 """
 
 import fnmatch
+import json
 import re
 import urllib.parse
 from dataclasses import dataclass
@@ -60,12 +78,24 @@ _SHELL_KEYWORDS = frozenset(
 
 @dataclass
 class Rule:
-    """One parsed permission rule."""
+    """One parsed permission rule.
+
+    ``mcp_server``/``mcp_tool`` are set only for ``mcp__server`` /
+    ``mcp__server__tool`` rules; ``mcp_tool`` is None for a
+    server-wide rule. They keep the original underscores that
+    canonical tool names drop.
+    """
 
     raw: str
     tool: str
     specifier: Optional[str]
     decision: str
+    mcp_server: Optional[str] = None
+    mcp_tool: Optional[str] = None
+
+
+_MCP_NAME_RE = re.compile(r"^[A-Za-z0-9*?][A-Za-z0-9_.*?-]*$")
+_MCP_PARAM_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]*$")
 
 
 def parse_rule(text, decision):
@@ -114,10 +144,57 @@ def parse_rule(text, decision):
 
     if not tool:
         raise ValueError("empty tool name in rule: %r" % (text,))
-    if not _TOOL_RE.match(tool):
+    if not _TOOL_RE.match(tool) and not (
+            tool.lower().startswith("mcp__")
+            and _TOOL_RE.match(tool.replace("*", "x").replace("?", "x"))):
         raise ValueError("invalid tool name in rule: %r" % (text,))
+    mcp_server = None
+    mcp_tool = None
+    if tool.lower().startswith("mcp__"):
+        parts = tool.split("__")
+        # parts[0] is "mcp"; the tool name may itself contain "__".
+        mcp_server = parts[1] if len(parts) > 1 else ""
+        mcp_tool = "__".join(parts[2:]) if len(parts) > 2 else None
+        if not _MCP_NAME_RE.match(mcp_server):
+            raise ValueError(
+                "invalid MCP server name in rule: %r" % (text,))
+        if mcp_tool is not None and not _MCP_NAME_RE.match(mcp_tool):
+            raise ValueError(
+                "invalid MCP tool name in rule: %r" % (text,))
+        if specifier is not None:
+            param, sep, pattern = specifier.partition(":")
+            if not sep or not _MCP_PARAM_RE.match(param.strip()) \
+                    or not pattern.strip():
+                raise ValueError(
+                    "MCP rule specifier must be param:glob, "
+                    "e.g. mcp__github__create_pull_request(repo:acme*): "
+                    "%r" % (text,))
+            if decision == "allow":
+                raise ValueError(
+                    "MCP parameter rules are deny/ask only; an allow "
+                    "rule cannot pre-authorize by parameter: %r"
+                    % (text,))
+            if len(pattern.strip()) > 512:
+                raise ValueError(
+                    "MCP parameter pattern too long in rule: %r"
+                    % (text,))
+        if decision == "allow" and (
+                any(ch in mcp_server for ch in "*?")
+                or (mcp_tool is not None
+                    and any(ch in mcp_tool for ch in "*?"))):
+            raise ValueError(
+                "an MCP allow rule must name one exact server/tool, "
+                "not a wildcard: %r" % (text,))
+    elif canonical_tool_name(tool) == "mcpcall" \
+            and specifier is not None and ":" in specifier:
+        # mcp_call(repo:acme*) would silently never match a tool
+        # name; point at the grammar that does what was meant.
+        raise ValueError(
+            "parameter rules use the mcp__server__tool(param:glob) "
+            "form, not mcp_call(param:glob): %r" % (text,))
     return Rule(raw=raw, tool=canonical_tool_name(tool),
-                specifier=specifier, decision=decision)
+                specifier=specifier, decision=decision,
+                mcp_server=mcp_server, mcp_tool=mcp_tool)
 
 
 def canonical_tool_name(name):
@@ -531,6 +608,10 @@ def _web_search_specifier_matches(specifier, query):
 
 
 def _rule_matches(rule, tool_name, subject):
+    if rule.mcp_server is not None:
+        # MCP rules only match through evaluate_mcp; never let a
+        # parameter specifier fall through to file-glob matching.
+        return False
     if rule.tool != canonical_tool_name(tool_name):
         return False
     if rule.specifier is None:
@@ -542,6 +623,61 @@ def _rule_matches(rule, tool_name, subject):
     if rule.tool == "websearch":
         return _web_search_specifier_matches(rule.specifier, subject or "")
     return _file_specifier_matches(rule.specifier, subject or "")
+
+
+def _param_value_matches(pattern, value, _depth=0):
+    """Glob one MCP argument value against a param pattern.
+
+    Strings match as-is (case-sensitive); booleans and null use
+    their JSON spellings; numbers their JSON form. A list matches
+    when any element does, and an object matches on its canonical
+    JSON or any nested value, so a deny rule cannot be dodged by
+    wrapping the value in a container. Parameter rules are deny/ask
+    only, so past the depth cap this returns True: an argument too
+    nested to inspect restricts the call instead of slipping past.
+    """
+    if _depth > 8:
+        return True
+    if isinstance(value, str):
+        return fnmatch.fnmatchcase(value, pattern)
+    if isinstance(value, bool):
+        return fnmatch.fnmatchcase("true" if value else "false", pattern)
+    if value is None:
+        return fnmatch.fnmatchcase("null", pattern)
+    if isinstance(value, (int, float)):
+        return fnmatch.fnmatchcase(json.dumps(value), pattern)
+    if isinstance(value, (list, tuple)):
+        return any(_param_value_matches(pattern, item, _depth + 1)
+                   for item in value)
+    if isinstance(value, dict):
+        try:
+            canonical = json.dumps(value, sort_keys=True,
+                                   separators=(",", ":"))
+        except Exception:
+            canonical = ""
+        if canonical and fnmatch.fnmatchcase(canonical, pattern):
+            return True
+        return any(_param_value_matches(pattern, item, _depth + 1)
+                   for item in value.values())
+    return fnmatch.fnmatchcase(str(value), pattern)
+
+
+def _mcp_rule_matches(rule, server, tool, arguments):
+    if rule.mcp_server is None:
+        return False
+    if not fnmatch.fnmatchcase(server or "", rule.mcp_server):
+        return False
+    if rule.mcp_tool is not None and not fnmatch.fnmatchcase(
+            tool or "", rule.mcp_tool):
+        return False
+    if rule.specifier is None:
+        return True
+    param, _sep, pattern = rule.specifier.partition(":")
+    param = param.strip()
+    pattern = pattern.strip()
+    if not isinstance(arguments, dict) or param not in arguments:
+        return False
+    return _param_value_matches(pattern, arguments[param])
 
 
 class PermissionRules:
@@ -659,6 +795,38 @@ class PermissionRules:
                 "segments": segments,
             }
         decision, rule = self._match(tool_name, subject)
+        return {
+            "decision": decision,
+            "rule": rule.raw if rule is not None else None,
+            "segments": [],
+        }
+
+    def _match_mcp(self, server, tool, arguments):
+        """First matching rule under deny, then ask, then allow.
+
+        Both grammars compete in one precedence order: legacy
+        ``mcp_call(tool_name)`` rules and ``mcp__server__tool``
+        rules (whole-tool, server-wide, and parameter rules), so a
+        parameter ask beats a legacy allow and a parameter deny
+        beats everything.
+        """
+        for rules in (self.deny, self.ask, self.allow):
+            for rule in rules:
+                if _mcp_rule_matches(rule, server, tool, arguments):
+                    return rule.decision, rule
+                if rule.mcp_server is None and _rule_matches(
+                        rule, "mcp_call", tool or ""):
+                    return rule.decision, rule
+        return None, None
+
+    def evaluate_mcp(self, server, tool, arguments):
+        """Decision for one MCP call, or None when no rule matches."""
+        decision, _rule = self._match_mcp(server, tool, arguments)
+        return decision
+
+    def explain_mcp(self, server, tool, arguments):
+        """Decision plus the raw rule that produced it, for MCP."""
+        decision, rule = self._match_mcp(server, tool, arguments)
         return {
             "decision": decision,
             "rule": rule.raw if rule is not None else None,

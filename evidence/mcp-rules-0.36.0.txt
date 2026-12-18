@@ -1,0 +1,13 @@
+Styx 0.36.0 granular MCP permission rules evidence (real rule engine)
+Rules: deny mcp__github__create_pull_request(repo:acme*)
+       ask  mcp__github__create_pull_request(repo:beta*)
+       allow mcp_call(create_pull_request)
+       allow mcp__github__create_pull_request(repo:gamma*)  <- invalid
+errors: ["invalid allow rule 'mcp__github__create_pull_request(repo:gamma*)': MCP parameter rules are deny/ask only; an allow rule cannot pre-authorize by parameter: 'mcp__github__create_pull_request(repo:gamma*)'"]
+acme/api -> deny via mcp__github__create_pull_request(repo:acme*)
+beta/api -> ask via mcp__github__create_pull_request(repo:beta*)
+other/api -> allow via mcp_call(create_pull_request)
+Runtime gate proven in tests/unit/test_mcp_permission_rules.py:
+parameter deny blocks with zero approval callbacks, parameter ask
+forces exact approval over legacy allow, exact whole-tool allow
+skips approval. 18 tests.

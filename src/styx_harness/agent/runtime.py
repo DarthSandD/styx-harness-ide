@@ -1513,6 +1513,18 @@ class AgentRuntime:
         except Exception:
             return None, None
 
+    def _mcp_rule_decision(self, server: str, tool: str, arguments: dict):
+        """Merged legacy + mcp__server__tool(param:glob) decision."""
+        if self.rules is None:
+            return None, None
+        try:
+            info = self.rules.explain_mcp(server, tool, arguments)
+            return info.get("decision"), info.get("rule")
+        except Exception:
+            # Fail closed: a rule engine error must not wave an
+            # external call through on a legacy allow.
+            return "deny", "MCP permission rule evaluation failed"
+
     def _snapshot_checkpoint(self, label: str) -> None:
         if self.checkpoints is None:
             return
@@ -3424,10 +3436,22 @@ class AgentRuntime:
                     "%s mode: MCP calls are blocked" % mode), "blocked"
             server = str(args.get("server", ""))
             tool = str(args.get("tool", ""))
-            arguments = args.get("arguments") or {}
+            arguments = args.get("arguments")
+            if arguments is None:
+                arguments = {}
             if not isinstance(arguments, dict):
                 return self._blocked_result(
                     "mcp_call arguments must be an object"), "error"
+            # Granular MCP rules see server, tool, and arguments;
+            # this merged decision replaces the tool-name-only one
+            # above, so a parameter deny blocks before approval and
+            # a parameter ask forces exact approval even over a
+            # legacy mcp_call allow.
+            decision, rule = self._mcp_rule_decision(
+                server, tool, arguments)
+            if decision == "deny":
+                return self._blocked_result(
+                    "permission rule denied: %s" % rule), "blocked"
             if not engine.mcp.is_loaded(server, tool):
                 return self._blocked_result(
                     "MCP tool %s/%s schema is not loaded; call "

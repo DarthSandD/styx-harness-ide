@@ -308,6 +308,9 @@ def make_runtime(config: StyxConfig, task: str, mock_script: list[dict] | None, 
         allow=[rule for rule, _scope in loaded.permissions.get("allow", [])]
         + list(extra_allow_rules or []),
     )
+    # A malformed rule (e.g. a typo'd deny) must never drop
+    # silently: surface it with the other settings warnings.
+    loaded.warnings.extend(rules.errors)
     hooks = HookRunner(loaded.hooks, cwd=workspace.root)
     # Stage 5 code plugins: profile plugins always, project
     # plugins only in a trusted workspace, checksum pinned,
