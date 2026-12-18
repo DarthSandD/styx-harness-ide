@@ -244,3 +244,57 @@ li button { margin: 2px 0; }
 #model-list button.model-current-row { font-weight: 700; color: var(--accent); }
 #model-error { color: var(--warning); }
 .image-chip{font-size:12px;border:1px solid var(--border,#444);border-radius:10px;padding:2px 8px;margin-right:4px}
+
+/* Stage 38 looks: one brand across surfaces. CLI amber, solid,
+   no cyan/violet gradient; final answer is prose, not a <pre> dump. */
+:root { --accent:#b97a08; --focus:#b97a08; --bg:#faf9f6;
+  --sidebar-bg:#f4f1ea; --selection:#f7e3b8;
+  --bubble:color-mix(in srgb,#ffb224 14%,#ffffff);
+  --hover:color-mix(in srgb,#ffb224 10%,transparent);
+  --active:color-mix(in srgb,#ffb224 18%,transparent);
+  --term-bg:#141310; --term-text:#f2efe9; }
+[data-theme="dark"] { --accent:#ffb224; --focus:#ffb224;
+  --bg:#141310; --chrome:#141310; --sidebar-bg:#1a1815;
+  --surface:#201d19; --input-bg:#201d19; --stroke:#35302a;
+  --stroke-strong:#453f36; --selection:#4a3a14; --term-bg:#0e0d0b; }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) { --accent:#ffb224;
+    --focus:#ffb224; --bg:#141310; --chrome:#141310;
+    --sidebar-bg:#1a1815; --surface:#201d19; --input-bg:#201d19;
+    --stroke:#35302a; --stroke-strong:#453f36;
+    --selection:#4a3a14; --term-bg:#0e0d0b; } }
+.brand { background:none; color:var(--accent); letter-spacing:0; }
+.hero { font-family:var(--font); font-weight:700; background:none;
+  color:var(--text); font-size:clamp(40px,6vw,64px); }
+.hero::before { content:"\2733 "; color:var(--accent); }
+#events, #task-input, #chat-statusbar { font-family:var(--font); }
+.event strong { font-family:var(--mono); font-size:12px; }
+#final-report { font-size:14px; line-height:1.65; color:var(--text);
+  padding:12px 0 4px; }
+#composer-bar { border-radius:16px; box-shadow:var(--shadow-card);
+  padding:10px 12px; }
+#composer-bar:focus-within { border-color:var(--accent);
+  box-shadow:0 0 0 1px var(--accent); }
+.send-btn { background:var(--accent); color:#141310; }
+#plan-banner { border-color:var(--accent);
+  border-left:4px solid var(--accent); border-radius:8px; }
+#plan-toggle[aria-pressed="true"] { color:var(--accent); }
+.cap-fill { background:var(--accent); }
+.section-label { color:var(--tertiary); }
+
+.event { border-bottom:none; padding:4px 0; margin:2px 0; }
+.event.user { background:var(--bubble); border-radius:12px;
+  padding:10px 14px; margin:12px 0 8px auto; max-width:85%;
+  width:fit-content; color:var(--text); }
+.event.user strong { font-family:var(--font); font-weight:500; }
+.event.prose { font-size:14px; line-height:1.65; color:var(--text);
+  padding:8px 0; }
+.event.tool strong { font-family:var(--mono); font-size:12.5px; }
+.event.tool-result { color:var(--tertiary); padding-left:14px; }
+.event.tool-result strong { font-family:var(--font); font-weight:400;
+  font-size:12.5px; }
+.event.done { color:var(--success); font-size:12.5px; }
+.event.done.danger, .event.tool-result.danger { color:var(--danger); }
+.event details { font-size:11px; color:var(--quaternary); }
+.event details summary { cursor:pointer; }
+.event.danger { border-top:none; }

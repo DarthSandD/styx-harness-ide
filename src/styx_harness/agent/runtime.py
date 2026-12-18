@@ -4099,9 +4099,10 @@ class AgentRuntime:
             self.state.usage["input_tokens"], self.state.usage["output_tokens"],
             self.state.usage["total_tokens"])
         cost_text = ("USD %.6f" % self.state.cost_usd) if self.state.cost_known else "unknown"
+        files_changed = self._files_changed()
         report = FINISH_TEMPLATE.format(
             completed=summary,
-            files=self._files_changed(),
+            files=files_changed,
             commands=", ".join(self.state.commands_run) if self.state.commands_run else "none",
             tool_calls=self.state.tool_calls,
             usage=usage_text,
@@ -4124,6 +4125,7 @@ class AgentRuntime:
             "pending_steers": pending_steers,
             "iterations": self.state.iterations,
             "commands_run": self.state.commands_run,
+            "files_changed": files_changed,
             "failures": self.state.failures,
             "report": report,
             "session_id": self.session["id"],

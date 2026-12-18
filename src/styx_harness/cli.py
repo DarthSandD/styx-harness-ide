@@ -812,14 +812,17 @@ def cmd_run(args) -> int:
         print("Styx: %s" % exc, file=sys.stderr)
         return 2
     if output_format != "json":
-        print("Styx: task: %s" % args.task)
-        print("Workspace: %s" % runtime.workspace.root)
-        print("Provider: %s" % config.provider)
-        print("Model: %s" % (config.effective_model() or "not set"))
-        print("Permission mode: %s" % config.permission_mode)
-        print("Profile: %s" % config.profile)
-        if runtime.terminal.sandbox is not None:
-            print(runtime.terminal.sandbox.describe())
+        from styx_harness.tui import Theme as _Theme, render_run_header
+        note = runtime.terminal.sandbox.describe() \
+            if runtime.terminal.sandbox is not None else ""
+        if getattr(config, "profile", "default") != "default":
+            note = (note + "  " if note else "") + \
+                "profile %s" % config.profile
+        print(render_run_header(
+            _Theme(), __version__,
+            config.effective_model() or config.provider,
+            config.provider, config.permission_mode,
+            runtime.workspace.root, note))
     loaded = getattr(config, "loaded_settings", None)
     if loaded is not None:
         for warning in loaded.warnings:
@@ -863,7 +866,10 @@ def cmd_run(args) -> int:
             parsed_result, schema_errors = check_answer(
                 result.get("summary", ""), output_schema)
     if streamed["any"]:
-        print()
+        # Flush the buffered final line: without finish() a
+        # one-line streamed answer never reached the terminal
+        # and the old report dump masked the loss.
+        _streamer.finish()
     status = result.get("status", "stopped")
     if output_schema is not None and schema_errors:
         status = "schema_invalid"
@@ -892,17 +898,22 @@ def cmd_run(args) -> int:
         }
         print(json.dumps(envelope, indent=2, sort_keys=True))
     else:
-        print("\n" + result["report"])
-        usage = result.get("usage", {})
-        print("Usage: %d input, %d output, %d total tokens" % (
-            usage.get("input_tokens", 0), usage.get("output_tokens", 0),
-            usage.get("total_tokens", 0)))
-        if result.get("cost_known"):
-            print("Cost: USD %.6f" % result.get("cost_usd", 0.0))
-        else:
-            print("Cost: unknown")
-        print("Session: %s" % result["session_id"])
-        print("Event log: %s" % result.get("event_log_path", ""))
+        from styx_harness.tui import (
+            Theme as _Theme, render_final, render_run_footer)
+        theme = _Theme()
+        facts = render_final(
+                theme, "" if streamed["any"]
+                else result.get("summary", ""),
+                files=result.get("files_changed", ""),
+                commands=result.get("commands_run"),
+                failures=result.get("failures"))
+        if facts:
+            print(facts)
+        print()
+        print(render_run_footer(
+            theme, status, result.get("tool_calls", 0),
+            result.get("usage", {}), result.get("cost_known"),
+            result.get("cost_usd", 0.0), result.get("session_id", "")))
         reflection = result.get("reflection")
         if reflection:
             if reflection.get("error"):
@@ -915,7 +926,7 @@ def cmd_run(args) -> int:
                                    reflection["proposals"])))
                 print("Review with: styx inbox list")
             else:
-                print("Reflection proposed nothing durable.")
+                pass  # nothing proposed: silence, not a status row
         if output_schema is not None:
             if schema_errors:
                 print("Output schema: invalid after %d repair "
@@ -1096,11 +1107,16 @@ def cmd_sessions(args) -> int:
         runtime.session = previous
         runtime._started = True
         result = runtime.run(task=args.task, messages=messages)
-        print(result["summary"])
-        print("Session: %s  Status: %s"
-              % (result["session_id"], result["status"]))
-        print(format_status_line(config, runtime,
-                                 result.get("messages")))
+        from styx_harness.tui import Theme, render_final, render_run_footer
+        print(render_final(Theme(), result.get("summary", ""),
+                           files=result.get("files_changed", ""),
+                           commands=result.get("commands_run"),
+                           failures=result.get("failures")))
+        print(render_run_footer(
+            Theme(), result.get("status", ""),
+            result.get("tool_calls", 0), result.get("usage", {}),
+            result.get("cost_known"), result.get("cost_usd", 0.0),
+            result.get("session_id", "")))
         return 0 if result.get("status") == "finished" else 1
     if args.action == "replay":
         if not args.session_id:
@@ -2786,9 +2802,16 @@ def _cmd_agents_resume(args, config) -> int:
     state["status"] = result.get("status", "stopped")
     previous["delegate_state"] = state
     sessions.save(previous)
-    print(result["summary"])
-    print("Session: %s  Status: %s"
-          % (result["session_id"], result["status"]))
+    from styx_harness.tui import Theme, render_final, render_run_footer
+    print(render_final(Theme(), result.get("summary", ""),
+                       files=result.get("files_changed", ""),
+                       commands=result.get("commands_run"),
+                       failures=result.get("failures")))
+    print(render_run_footer(
+        Theme(), result.get("status", ""),
+        result.get("tool_calls", 0), result.get("usage", {}),
+        result.get("cost_known"), result.get("cost_usd", 0.0),
+        result.get("session_id", "")))
     return 0 if result.get("status") == "finished" else 1
 
 
@@ -3837,10 +3860,11 @@ def cmd_repl(args) -> int:
         if result.get("plan_path"):
             print(render_status(
                 theme, "Plan written to %s" % result["plan_path"]))
-        print(render_status(theme, "Session: %s  Status: %s"
-                            % (result["session_id"], result["status"])))
         print(render_status(
-            theme, format_status_line(config, runtime, messages)))
+            theme, format_status_line(config, runtime, messages)
+            + " \u00b7 session " + str(result["session_id"])[:12]
+            + ("" if result.get("status") == "finished"
+               else " \u00b7 " + str(result.get("status")))))
         _carry_over_steers(result.get("pending_steers"))
 
 

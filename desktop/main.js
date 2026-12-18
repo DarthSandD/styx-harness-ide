@@ -126,7 +126,7 @@ async function runGuiTest() {
     const data = await res.json();
     hello = (data.content || "").trim();
   } catch (e) { hello = "fetch failed: " + e.message; }
-  const pass = hello === "Hello from Styx" && eventsText.includes("command.completed") && monacoCheck.value === "Hello from Styx" && xtermCheck === true && paletteCheck >= 10 && detailCheck === true && panelsCheck === true;
+  const pass = hello === "Hello from Styx" && eventsText.includes("Bash") && monacoCheck.value === "Hello from Styx" && xtermCheck === true && paletteCheck >= 10 && detailCheck === true && panelsCheck === true;
   console.log("STYX_GUI_TEST hello=" + JSON.stringify(hello) + " events=" + eventsText.length + " pass=" + pass);
   console.log(pass ? "STYX_GUI_TEST_PASS" : "STYX_GUI_TEST_FAIL");
   app.exit(pass ? 0 : 1);

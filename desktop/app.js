@@ -435,18 +435,54 @@ async function pollEvents() {
         const live = document.querySelector(".event.prose.live");
         if (live) live.classList.remove("live");
       }
+      // Transcript grammar, not raw event names: user bubble,
+      // tool cards, one done line. Plumbing events stay hidden;
+      // full payload remains under Details for audit.
+      const pl = ev.payload || {};
+      if (ev.type === "session.started" || ev.type === "agent.message"
+          || ev.type === "agent.action_summary"
+          || ev.type === "command.completed"
+          || ev.type === "command.failed"
+          || ev.type === "checkpoint.created") return;
       const box = document.getElementById("events");
       const div = document.createElement("div");
       div.className = "event";
-      const pl = ev.payload || {};
-      let summary = ev.type;
-      if (pl.command) summary += " - " + pl.command;
-      else if (pl.task) summary += " - " + pl.task;
-      else if (pl.summary) summary += " - " + pl.summary;
-      else if (pl.exit_code !== undefined) summary += " - exit " + pl.exit_code;
+      const toolName = (pl.name || pl.tool || "").replace(/^./,
+        (c) => c.toUpperCase());
+      const args = pl.args || {};
+      const subject = pl.path || args.path || pl.command
+        || args.command || args.pattern || args.query || "";
+      let summary;
+      if (ev.type === "task.started") {
+        div.className = "event user";
+        summary = pl.task || "Task";
+      } else if (ev.type === "tool.proposed" || ev.type === "tool.call") {
+        div.className = "event tool";
+        summary = "\u25cf " + (toolName || "Tool")
+          + (subject ? "(" + subject + ")" : "");
+      } else if (ev.type === "tool.completed" || ev.type === "tool.failed"
+                 || ev.type === "command.completed") {
+        div.className = "event tool-result"
+          + (ev.type === "tool.failed" ? " danger" : "");
+        const res = pl.result || {};
+        summary = "\u2514  " + (pl.summary || res.summary || pl.error
+          || res.error || "done");
+      } else if (ev.type === "task.completed") {
+        div.className = "event done";
+        summary = "\u2713 Done";
+      } else if (ev.type === "task.failed") {
+        div.className = "event done danger";
+        summary = "\u2717 " + (pl.summary || pl.error || "Failed");
+      } else {
+        summary = ev.type.replace(/\./g, " ");
+        if (pl.summary) summary += " - " + pl.summary;
+      }
       const strong = document.createElement("strong");
       strong.textContent = summary;
       div.appendChild(strong);
+      if (!div.className.includes("tool")
+          && !div.className.includes("user")
+          && !div.className.includes("done")) {
       const details = document.createElement("details");
       const sum = document.createElement("summary");
       sum.textContent = "Details";
@@ -455,6 +491,7 @@ async function pollEvents() {
       pre.textContent = JSON.stringify(pl, null, 2).slice(0, 2000);
       details.appendChild(pre);
       div.appendChild(details);
+      }
       box.appendChild(div);
       if (ev.type === "task.completed" || ev.type === "task.failed") {
         loadStatus(); loadTree(); loadChanges(); loadSessions();

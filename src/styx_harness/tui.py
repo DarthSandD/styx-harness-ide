@@ -74,7 +74,7 @@ class Theme:
         return "".join(codes) + text + RESET
 
     def width(self):
-        return max(60, min(shutil.get_terminal_size((100, 24)).columns, 120))
+        return max(60, min(shutil.get_terminal_size((100, 24)).columns, 100))
 
 
 def _fit(text, width):
@@ -104,7 +104,7 @@ def render_banner_segments(version, workspace, provider, model, mode,
     Segment form lets the full-screen scrollback keep the colors the
     line REPL paints with ANSI; ``render_banner`` is the ANSI view.
     """
-    w = max(40, min(int(width), 88))
+    w = max(40, min(int(width), 100))
     sep = " - " if ascii else " \u00b7 "
     spark = "*" if ascii else "\u2733"
     tl, tr, bl, br, hz, vt = ("+", "+", "+", "+", "-", "|") if ascii else ("\u256d", "\u256e", "\u2570", "\u256f", "\u2500", "\u2502")
@@ -126,11 +126,14 @@ def render_banner_segments(version, workspace, provider, model, mode,
         return out
     left_w = 34
     right_w = w - left_w - 7
-    boat = ["          |", "        __|__", "       \\_o_o_/"]
+    # Ferry mark: mast, sail, hull, river. Geometric, own brand.
+    boat = ["       |", "       |\\", "    \\__|__/"] if ascii else \
+        ["       \u2502", "       \u2502\u2572",
+         "    \u2572\u2500\u2500\u2534\u2500\u2500\u2571"]
     left = [("Welcome to Styx", "banner_title"), ("", "plain"),
             (boat[0], "banner_accent"), (boat[1], "banner_accent"),
             (boat[2], "banner_accent"),
-            ("     ~~~~~~~~~~~", "banner_faint"),
+            ("    ~ ~ ~ ~ ~ ~", "banner_faint"),
             ("%s%s%s" % (model or "not set", sep, provider),
              "banner_text"),
             ("%s mode%s%s" % (mode, sep, profile), "banner_muted"),
@@ -160,7 +163,7 @@ def render_banner(theme, version, workspace, provider, model, mode,
                   profile="default"):
     rows = render_banner_segments(
         version, workspace, provider, model, mode, profile,
-        ascii=theme.ascii, width=min(theme.width(), 88))
+        ascii=theme.ascii, width=theme.width())
     lines = []
     for row in rows:
         lines.append("".join(
@@ -185,7 +188,7 @@ def render_composer_bottom(theme, left="? for shortcuts", right=""):
         rule = theme.paint("\u2570" + "\u2500" * (w - 2) + "\u256f", FAINT)
     hint = "  " + left
     if right:
-        hint += right.rjust(max(0, w - len(hint)))
+        hint += " " * max(1, w - len(hint) - len(right)) + right
     return rule + "\n" + theme.paint(hint[:w], FAINT)
 
 
@@ -444,6 +447,88 @@ def render_status(theme, text):
 
 def render_hint(theme, text="? for shortcuts \u00b7 /help commands"):
     return theme.paint("  " + text, FAINT)
+
+
+def _compact_count(value):
+    value = int(value or 0)
+    if value >= 1000000:
+        return "%.1fM" % (value / 1000000)
+    if value >= 1000:
+        return "%.1fk" % (value / 1000)
+    return str(value)
+
+
+def render_run_header(theme, version, model, provider, mode,
+                      workspace, note=""):
+    """One identity line + dim workspace, not a config dump.
+
+    Headless references print the answer, not seven labelled
+    fields the caller just typed. Facts that change behaviour
+    (sandbox note) stay, dim, on their own line.
+    """
+    sep = " - " if theme.ascii else " \u00b7 "
+    spark = "*" if theme.ascii else "\u2733"
+    head = theme.paint("%s Styx" % spark, AMBER, BOLD) + theme.paint(
+        "%sv%s%s%s%s%s mode" % (sep, version, sep,
+                                model or provider or "not set",
+                                sep, mode), MUTED)
+    lines = [head, theme.paint("  %s" % workspace, FAINT)]
+    if note:
+        lines.append(theme.paint("  %s" % note, FAINT))
+    return "\n".join(lines)
+
+
+def render_final(theme, summary, files="", commands=None,
+                 failures=None):
+    """Answer first (markdown), then only facts that happened.
+
+    Empty files/commands/failures print nothing: "none detected"
+    rows are noise, not honesty. Failures stay loud.
+    """
+    lines = [render_assistant(theme, summary)] if summary else []
+    facts = []
+    if files and "none detected" not in str(files):
+        facts.append(str(files))
+    commands = [str(c) for c in (commands or []) if str(c)]
+    if commands:
+        shown = "; ".join(commands[:3])
+        if len(commands) > 3:
+            shown += " (+%d more)" % (len(commands) - 3)
+        facts.append("ran: %s" % shown)
+    for fact in facts:
+        lines.append(theme.paint("  \u2514  " + fact[:160], FAINT)
+                     if not theme.ascii else
+                     theme.paint("  -> " + fact[:160], FAINT))
+    for failure in (failures or []):
+        lines.append(theme.paint(
+            "  %s %s" % ("x" if theme.ascii else "\u2717",
+                         str(failure)[:160]), RED))
+    return "\n".join(lines)
+
+
+def render_run_footer(theme, status, tool_calls=0, usage=None,
+                      cost_known=False, cost_usd=0.0,
+                      session_id=""):
+    """Single dim footer. Unknown cost and zero usage omitted:
+    they were printed twice before and said nothing."""
+    sep = " - " if theme.ascii else " \u00b7 "
+    done = status == "finished"
+    mark = ("ok" if done else "stopped") if theme.ascii else \
+        ("\u2713 done" if done else "\u2717 " + str(status))
+    parts = [mark]
+    if tool_calls:
+        parts.append("%d tool%s" % (tool_calls,
+                                    "" if tool_calls == 1 else "s"))
+    total = int((usage or {}).get("total_tokens", 0) or 0)
+    if total:
+        parts.append("%s tokens" % _compact_count(total))
+    if cost_known:
+        parts.append("$%.4f" % float(cost_usd or 0.0))
+    if session_id:
+        parts.append("session %s" % str(session_id)[:12])
+    rule = ("-" if theme.ascii else "\u2500") * 24
+    return theme.paint(rule, FAINT) + "\n" + theme.paint(
+        sep.join(parts), GREEN if done else RED)
 
 
 def render_slash(theme, rows, selected=None):

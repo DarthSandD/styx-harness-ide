@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.33.0
+
+- Looks overhaul: `styx run` prints one identity line, the answer
+  as markdown, only facts that happened (files, commands,
+  failures), and one dim footer. The duplicated usage/cost/
+  session/event-log dump is gone from text output (JSON keeps
+  every field). REPL turns end with one status line.
+- Welcome banner ferry mark redrawn (mast, sail, hull, river);
+  desktop shares the CLI amber brand, solid, no gradient, and
+  the final answer renders as prose instead of a monospace dump.
+
 ## 0.32.0
 
 Vision input:
