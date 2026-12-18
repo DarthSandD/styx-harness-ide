@@ -202,11 +202,15 @@ class ContextEngine:
                 "changes.")
         return text
 
-    def initial_messages(self, task: str, plan_mode: bool = False) -> list[dict]:
+    def initial_messages(self, task: str, plan_mode: bool = False,
+                         images=None) -> list[dict]:
         messages = [{"role": "system", "content": self.tier1_text(plan_mode)}]
         if self.tier2_text:
             messages.append({"role": "system", "content": self.tier2_text})
-        messages.append({"role": "user", "content": task})
+        from styx_harness.vision import user_content
+
+        messages.append({"role": "user",
+                         "content": user_content(task, images)})
         return messages
 
     def instruction_sources(self) -> list[str]:

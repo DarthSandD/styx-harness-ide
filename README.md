@@ -101,6 +101,12 @@ First run is local-only: the desktop defaults to the offline mock.
   parallel caps, budgets, worktree isolation, and background
   sessions. MCP tools are inherited by children with schemas
   deferred again and exact approval routed to the human.
+- Vision input: attach images to a turn with `styx run --image
+  PATH`, `/image <path>` in the REPL/TUI, ACP image blocks, or
+  the desktop composer. PNG/JPEG/GIF/WebP by magic bytes, 5 MiB
+  and 8 per turn; Anthropic base64 blocks and OpenAI-compatible
+  `image_url` data URLs from one canonical part. Image data is
+  stripped before the session is saved (name/media type kept).
 - Advisor consult: the root session can ask a second model for a
   second opinion before a consequential decision (`advisor` tool
   or `/advisor [question]`; `--advisor-model` /

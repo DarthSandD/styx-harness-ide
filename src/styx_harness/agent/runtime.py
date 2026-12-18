@@ -3725,7 +3725,7 @@ class AgentRuntime:
     # -- main loop ------------------------------------------------------
 
     def run(self, ask_callback=None, task: str | None = None,
-            messages: list[dict] | None = None) -> dict:
+            messages: list[dict] | None = None, images=None) -> dict:
         """Run one task. With messages given, continue that
         conversation with task as the next user turn (REPL, resume).
         """
@@ -3739,10 +3739,16 @@ class AgentRuntime:
         if task is not None:
             self.state.task = task
         task = self.state.task
+        # Vision attachments for this user turn (Stage 37). Parts
+        # are re-validated here; callers never bypass size/type caps.
+        from styx_harness.vision import user_content, validate_image_parts
+
+        image_parts = validate_image_parts(images)
         if messages is None:
             if self.context_engine is not None:
                 messages = self.context_engine.initial_messages(
-                    task, plan_mode=self._permission_mode() == "plan")
+                    task, plan_mode=self._permission_mode() == "plan",
+                    images=image_parts)
                 for warning in self.context_engine.warnings:
                     self._record({"type": "context_warning",
                                   "warning": redact_text(warning)})
@@ -3757,16 +3763,22 @@ class AgentRuntime:
                         "changes.")
                 messages = [
                     {"role": "system", "content": system},
-                    {"role": "user", "content": task},
+                    {"role": "user",
+                     "content": user_content(task, image_parts)},
                 ]
             if self.system_extra:
                 messages.insert(1, {"role": "system",
                                     "content": self.system_extra})
         else:
             messages = list(messages)
-            messages.append({"role": "user", "content": task})
-            self._append_event("user_message",
-                               {"content": task, "text": task})
+            messages.append({"role": "user",
+                             "content": user_content(task, image_parts)})
+            self._append_event("user_message", {
+                "content": task, "text": task,
+                "images": [{"name": part["name"],
+                            "media_type": part["media_type"]}
+                           for part in image_parts],
+            })
         self.state.messages = messages
         # Persist before the first provider call and after every
         # assistant turn, so a crash at any point leaves a
@@ -3782,6 +3794,9 @@ class AgentRuntime:
                 "model": self.config.model,
                 "workspace": self.workspace.root,
                 "permission_mode": self._permission_mode(),
+                "images": [{"name": part["name"],
+                            "media_type": part["media_type"]}
+                           for part in image_parts],
             })
             # session_started carries the task; replay projects it as
             # the first user message, so no duplicate user_message here.
@@ -3952,7 +3967,10 @@ class AgentRuntime:
         self.session["cost_known"] = self.state.cost_known
         self.session["tool_calls"] = self.state.tool_calls
         self.session["event_log_path"] = self.event_log_path
-        self.session["messages"] = redact_value(messages)
+        from styx_harness.vision import strip_image_data
+
+        self.session["messages"] = redact_value(
+            strip_image_data(messages))
         self.sessions.save(self.session)
 
     def _finish(self, summary: str, status: str, event_type: str,
@@ -4072,7 +4090,10 @@ class AgentRuntime:
         self.session["event_log_path"] = self.event_log_path
         self.session["event_count"] = event_count
         self.session["event_last_hash"] = last_hash
-        self.session["messages"] = redact_value(messages)
+        from styx_harness.vision import strip_image_data
+
+        self.session["messages"] = redact_value(
+            strip_image_data(messages))
         self.sessions.save(self.session)
         usage_text = "%d input, %d output, %d total tokens" % (
             self.state.usage["input_tokens"], self.state.usage["output_tokens"],

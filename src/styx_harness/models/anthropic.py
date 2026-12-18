@@ -371,6 +371,28 @@ def _user_blocks(content) -> list:
             elif isinstance(part, dict):
                 if part.get("type") in ("text", "input_text", None) and part.get("text"):
                     blocks.append({"type": "text", "text": str(part["text"])})
+                elif part.get("type") == "image":
+                    if part.get("data"):
+                        blocks.append({
+                            "type": "image",
+                            "source": {
+                                "type": "base64",
+                                "media_type": str(
+                                    part.get("media_type") or "image/png"),
+                                "data": str(part["data"]),
+                            },
+                        })
+                    else:
+                        # Resumed session: data was stripped before
+                        # persistence; say so instead of dropping it.
+                        from styx_harness.vision import image_placeholder
+
+                        blocks.append({
+                            "type": "text",
+                            "text": image_placeholder(part)
+                            + " (image data not retained in the "
+                            "saved session)",
+                        })
                 elif part.get("type") in ("text", "tool_result"):
                     blocks.append(dict(part))
         return blocks

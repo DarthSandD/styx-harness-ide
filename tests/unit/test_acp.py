@@ -229,7 +229,7 @@ class TestAcpProtocol(unittest.TestCase):
         self.assertEqual(result["protocolVersion"], 1)
         self.assertEqual(result["agentCapabilities"], {
             "loadSession": False,
-            "promptCapabilities": {"image": False, "audio": False,
+            "promptCapabilities": {"image": True, "audio": False,
                                    "embeddedContext": False}})
         self.assertEqual(result["agentInfo"], {
             "name": "styx", "title": "Styx",
@@ -262,7 +262,8 @@ class TestAcpProtocol(unittest.TestCase):
         response = client.request(3, "session/prompt", {
             "sessionId": session_id,
             "prompt": [{"type": "text", "text": "Say hello"},
-                       {"type": "image", "data": "ignored"},
+                       {"type": "image", "mimeType": "image/png",
+                        "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII="},
                        {"type": "text", "text": "please"}]})
         self.assertEqual(response["result"],
                          {"stopReason": "end_turn"})

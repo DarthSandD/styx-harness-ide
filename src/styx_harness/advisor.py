@@ -101,6 +101,11 @@ def _content_text(content) -> str:
             if isinstance(part, str):
                 parts.append(part)
             elif isinstance(part, dict):
+                if part.get("type") == "image":
+                    from styx_harness.vision import image_placeholder
+
+                    parts.append(image_placeholder(part))
+                    continue
                 text = part.get("text") or part.get("content") or ""
                 if text:
                     parts.append(str(text))

@@ -243,3 +243,4 @@ li button { margin: 2px 0; }
 #model-list button:hover { background: var(--active); }
 #model-list button.model-current-row { font-weight: 700; color: var(--accent); }
 #model-error { color: var(--warning); }
+.image-chip{font-size:12px;border:1px solid var(--border,#444);border-radius:10px;padding:2px 8px;margin-right:4px}

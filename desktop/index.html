@@ -65,6 +65,9 @@
 <div id="slash-palette" class="hidden" role="listbox" aria-label="Slash commands"></div>
 <div id="composer-bar">
 <button id="new-chat" aria-label="New chat">+</button>
+<button id="attach-image" aria-label="Attach image" title="Attach image (PNG, JPEG, GIF, WebP)">&#128206;</button>
+<input id="image-file" type="file" accept="image/png,image/jpeg,image/gif,image/webp" multiple hidden>
+<span id="image-chips" aria-live="polite"></span>
 <input id="task-input" placeholder="Describe a task, or type / for commands" aria-label="Task">
 <button id="start-task" class="send-btn" aria-label="Send">&#8593;</button>
 <button id="plan-toggle" class="stop-btn" aria-pressed="false">Plan</button>

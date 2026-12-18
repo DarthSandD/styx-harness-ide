@@ -98,7 +98,7 @@ class OpenAICompatibleProvider(ModelProvider):
     def _payload(self, messages, tools, streaming: bool) -> dict:
         payload: dict = {
             "model": self.model,
-            "messages": list(messages),
+            "messages": [_wire_message(m) for m in messages or []],
             "stream": streaming,
         }
         if tools:
@@ -346,3 +346,44 @@ def _close(response) -> None:
             close()
         except Exception:
             pass
+
+
+def _wire_message(message):
+    """Translate canonical image parts to OpenAI image_url parts.
+
+    Messages without images pass through unchanged. An image whose
+    data was stripped before persistence (resumed session) becomes
+    an explicit text placeholder, never a broken data URL.
+    """
+    if not isinstance(message, dict):
+        return message
+    content = message.get("content")
+    if not isinstance(content, list) or not any(
+            isinstance(part, dict) and part.get("type") == "image"
+            for part in content):
+        return message
+    from styx_harness.vision import image_placeholder
+
+    wire = []
+    for part in content:
+        if isinstance(part, dict) and part.get("type") == "image":
+            if part.get("data"):
+                wire.append({
+                    "type": "image_url",
+                    "image_url": {
+                        "url": "data:%s;base64,%s" % (
+                            part.get("media_type") or "image/png",
+                            part["data"]),
+                    },
+                })
+            else:
+                wire.append({
+                    "type": "text",
+                    "text": image_placeholder(part)
+                    + " (image data not retained in the saved session)",
+                })
+        else:
+            wire.append(part)
+    converted = dict(message)
+    converted["content"] = wire
+    return converted

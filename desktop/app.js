@@ -329,10 +329,47 @@ on("create-workspace", "click", async () => {
   await api("/workspace/create", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({path})});
   await loadStatus(); await loadTree();
 });
+let pendingImages = [];
+function renderImageChips() {
+  const box = document.getElementById("image-chips");
+  box.innerHTML = "";
+  pendingImages.forEach((img, i) => {
+    const chip = document.createElement("span");
+    chip.className = "image-chip";
+    chip.textContent = img.name + " ";
+    const drop = document.createElement("button");
+    drop.textContent = "\u00d7";
+    drop.setAttribute("aria-label", "Remove " + img.name);
+    drop.addEventListener("click", () => { pendingImages.splice(i, 1); renderImageChips(); });
+    chip.appendChild(drop);
+    box.appendChild(chip);
+  });
+}
+on("attach-image", "click", () => document.getElementById("image-file").click());
+on("image-file", "change", async (e) => {
+  for (const file of e.target.files) {
+    if (pendingImages.length >= 8) break;
+    const total = pendingImages.reduce((n, i) => n + i.data.length, 0);
+    if (file.size > 5 * 1024 * 1024 || total + file.size * 1.4 > 11000000) {
+      document.getElementById("task-progress").textContent =
+        "Image too large: 5 MiB each, about 8 MiB total per message on desktop.";
+      continue;
+    }
+    const data = await new Promise((resolve) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result).split(",", 2)[1] || "");
+      reader.readAsDataURL(file);
+    });
+    pendingImages.push({name: file.name, media_type: file.type, data});
+  }
+  e.target.value = "";
+  renderImageChips();
+});
 async function startTask(task) {
   document.getElementById("welcome-intro").style.display = "none";
   try {
-    const started = await api("/task/start", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({task, provider: document.getElementById("provider-select").value, model: currentModel || undefined, permission_mode: document.getElementById("mode-select").value, continue: !!activeSessionId, session_id: activeSessionId || undefined})});
+    const started = await api("/task/start", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({task, provider: document.getElementById("provider-select").value, model: currentModel || undefined, permission_mode: document.getElementById("mode-select").value, continue: !!activeSessionId, session_id: activeSessionId || undefined, images: pendingImages.length ? pendingImages : undefined})});
+    pendingImages = []; renderImageChips();
     if (started.session_id) activeSessionId = started.session_id;
     if (started.model) currentModel = started.model;
   } catch (e) {
@@ -343,7 +380,7 @@ async function startTask(task) {
 }
 on("start-task", "click", () => startTask(document.getElementById("task-input").value));
 on("task-input", "keydown", (e) => { if (e.key === "Enter") startTask(document.getElementById("task-input").value); });
-on("demo-btn", "click", () => startTask("Create hello.txt, write 'Hello from Styx', list the workspace, verify the file contents, and explain the completed work."));
+on("demo-btn", "click", () => { const held = pendingImages; pendingImages = []; renderImageChips(); startTask("Create hello.txt, write 'Hello from Styx', list the workspace, verify the file contents, and explain the completed work."); pendingImages = held; renderImageChips(); });
 on("stop-task", "click", () => api("/task/cancel", {method: "POST"}));
 async function pollEvents() {
   try {

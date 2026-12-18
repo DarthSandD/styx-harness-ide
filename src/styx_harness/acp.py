@@ -11,8 +11,9 @@ diagnostic goes to stderr. Exact approvals are bridged to the
 client with ``session/request_permission`` and fail closed: a
 timeout, an error response, or a malformed reply all deny.
 
-Honest limits of this stage: text prompt blocks only (no image,
-audio, or embedded context), no ``session/load`` (sessions live
+Prompt blocks: text and image (base64 ``data`` + ``mimeType``,
+validated by magic bytes; Stage 37). Honest limits: no audio or
+embedded context, no ``session/load`` (sessions live
 only for the life of this process and each prompt runs as a fresh
 Styx task in the session workspace, so conversation history is
 not carried between prompts yet), and ``mcpServers`` sent with
@@ -313,7 +314,7 @@ class AcpServer:
             "agentCapabilities": {
                 "loadSession": False,
                 "promptCapabilities": {
-                    "image": False,
+                    "image": True,
                     "audio": False,
                     "embeddedContext": False,
                 },
@@ -376,11 +377,34 @@ class AcpServer:
                  and block.get("type") == "text"
                  and isinstance(block.get("text"), str)]
         task = "\n\n".join(texts)
-        if not task.strip():
+        from styx_harness.vision import image_part_from_base64
+
+        from styx_harness.vision import MAX_IMAGES_PER_TURN
+
+        if sum(1 for block in blocks if isinstance(block, dict)
+               and block.get("type") == "image") > MAX_IMAGES_PER_TURN:
             self._send_error(
                 request_id, INVALID_PARAMS,
-                "prompt has no text content blocks")
+                "at most %d images per prompt" % MAX_IMAGES_PER_TURN)
             return
+        images = []
+        for block in blocks:
+            if isinstance(block, dict) and block.get("type") == "image":
+                try:
+                    images.append(image_part_from_base64(
+                        block.get("data", ""),
+                        block.get("mimeType", "")))
+                except ValueError as exc:
+                    self._send_error(request_id, INVALID_PARAMS,
+                                     "invalid image block: %s" % exc)
+                    return
+        if not task.strip() and not images:
+            self._send_error(
+                request_id, INVALID_PARAMS,
+                "prompt has no text or image content blocks")
+            return
+        if not task.strip():
+            task = "Describe the attached image." 
         with session.lock:
             if session.running:
                 busy = True
@@ -395,7 +419,7 @@ class AcpServer:
             return
         worker = threading.Thread(
             target=self._run_prompt,
-            args=(session, request_id, task),
+            args=(session, request_id, task, images),
             name="styx-acp-prompt", daemon=True)
         self._workers.append(worker)
         worker.start()
@@ -428,7 +452,7 @@ class AcpServer:
         })
 
     def _run_prompt(self, session: _Session, request_id,
-                    task: str) -> None:
+                    task: str, images=None) -> None:
         runtime = None
         streamed = {"any": False}
 
@@ -457,7 +481,7 @@ class AcpServer:
             if cancel_now:
                 runtime.cancel()
             runtime.stream_callback = on_delta
-            result = runtime.run()
+            result = runtime.run(images=images)
             status = result.get("status", "stopped")
             summary = str(result.get("summary", "") or "")
             if not streamed["any"] and summary:

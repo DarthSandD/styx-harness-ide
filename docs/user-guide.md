@@ -88,6 +88,11 @@ list matches. `/help` and `/commands` list everything.
   shared tasks. See Agent teams below.
 - `/workflows [id]`: dynamic workflow runs, list or show one.
   See Dynamic workflows below.
+- `/image <path>`: attach an image (PNG/JPEG/GIF/WebP, 5 MiB
+  max, repeatable up to 8) to your next message; `/image clear`
+  drops pending attachments. Headless: `styx run --image PATH`.
+  Image data is not saved in the session record; a resumed
+  session shows the model a placeholder with the file name.
 - `/advisor [question]`: consult the advisor model for a second
   opinion on the work so far. The advice prints in the terminal
   (it is not injected into the conversation) and is advisory

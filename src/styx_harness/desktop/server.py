@@ -74,7 +74,7 @@ STATE: AppState | None = None
 
 def _read_json(handler) -> dict:
     length = int(handler.headers.get("Content-Length", 0) or 0)
-    if length <= 0 or length > 500000:
+    if length <= 0 or length > 12000000:  # room for image attachments
         return {}
     raw = handler.rfile.read(length)
     try:
@@ -311,7 +311,8 @@ class Handler(BaseHTTPRequestHandler):
         return True
 
     def _task_runner(self, task: str, provider_name: str, permission_mode: str, mock_script=None,
-                     continue_session_id: str = "", model_name: str = ""):
+                     continue_session_id: str = "", model_name: str = "",
+                     images=None):
         state = self._state()
         # Same session service as the CLI: config resolution and
         # make_runtime are shared, so settings scopes, trust,
@@ -479,9 +480,10 @@ class Handler(BaseHTTPRequestHandler):
         runtime.approval_callback = on_approval
         try:
             if prior_messages:
-                result = runtime.run(task=task, messages=prior_messages)
+                result = runtime.run(task=task, messages=prior_messages,
+                                     images=images)
             else:
-                result = runtime.run()
+                result = runtime.run(images=images)
         except Exception as exc:
             result = {"status": "failed", "summary": str(exc), "session_id": session["id"]}
             state.bus.emit("task.failed", session_id=session["id"], payload={"error": redact_text(str(exc))})
@@ -1056,15 +1058,36 @@ class Handler(BaseHTTPRequestHandler):
                 state.save_settings({"provider": provider,
                                      "model": model})
                 mode = data.get("permission_mode") or state.settings.get("permission_mode", "ask")
+                from styx_harness.vision import image_part_from_base64
+
+                from styx_harness.vision import MAX_IMAGES_PER_TURN
+
+                if len(data.get("images") or []) > MAX_IMAGES_PER_TURN:
+                    return _send(self, {"error": "at most %d images "
+                                        "per task"
+                                        % MAX_IMAGES_PER_TURN}, 400)
+                images = []
+                for item in data.get("images") or []:
+                    if not isinstance(item, dict):
+                        return _send(self, {"error": "images must be "
+                                            "objects with data"}, 400)
+                    try:
+                        images.append(image_part_from_base64(
+                            item.get("data", ""),
+                            item.get("media_type", ""),
+                            item.get("name", "")))
+                    except ValueError as exc:
+                        return _send(self, {"error": "invalid image: "
+                                            + str(exc)}, 400)
                 thread = threading.Thread(
                     target=self._task_runner,
                     args=(task, provider, mode, data.get("mock_script"),
-                          continue_id, model), daemon=True)
+                          continue_id, model, images), daemon=True)
                 state.task_thread = thread
                 thread.start()
                 return _send(self, {"started": True, "task": task,
                                     "provider": provider, "model": model,
-                                    "continued": bool(continue_id),
+                                    "continued": bool(continue_id), "images": len(images),
                                     "session_id": continue_id})
             if path == "/api/task/cancel":
                 if state.task_runtime is not None:

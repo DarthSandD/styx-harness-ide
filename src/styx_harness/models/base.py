@@ -299,7 +299,11 @@ def content_text(content: Any) -> str:
             if isinstance(part, str):
                 parts.append(part)
             elif isinstance(part, dict):
-                if part.get("type") in ("text", "output_text", None) and part.get("text"):
+                if part.get("type") == "image":
+                    from styx_harness.vision import image_placeholder
+
+                    parts.append(image_placeholder(part))
+                elif part.get("type") in ("text", "output_text", None) and part.get("text"):
                     parts.append(str(part["text"]))
                 elif part.get("content"):
                     parts.append(content_text(part["content"]))

@@ -798,6 +798,13 @@ def cmd_run(args) -> int:
     if args.mock_script:
         with open(args.mock_script, "r", encoding="utf-8") as handle:
             mock_script = json.load(handle)
+    from styx_harness.vision import load_image_parts
+
+    try:
+        image_parts = load_image_parts(getattr(args, "image", []))
+    except ValueError as exc:
+        print("Styx: %s" % exc, file=sys.stderr)
+        return 2
     try:
         runtime, _sessions, _memory = make_runtime(
             config, args.task, mock_script, interactive=args.interactive)
@@ -834,7 +841,7 @@ def cmd_run(args) -> int:
         runtime.stream_callback = on_delta
     result = runtime.run(
         ask_callback=_ask_user_cli
-        if args.interactive else None)
+        if args.interactive else None, images=image_parts)
     # Schema-typed headless output: validate the final answer and
     # repair with bounded retries in the same session. Invalid
     # after retries is an honest failure (exit 3), never a pass.
@@ -2998,6 +3005,8 @@ SLASH_HELP = """Slash commands:
   /plugins       list code plugins and refusals
   /mcp           list MCP servers and deferred tools
   /model [name]  show provider and model, or switch model mid-session
+  /image <path>  attach an image to your next message
+                 (repeatable; /image clear drops attachments)
   /advisor [q]   consult the advisor model for a second opinion
                  (advisory only; capped per session)
   /team [name]   agent teams: roster, unread peer messages,
@@ -3022,6 +3031,7 @@ SLASH_COMMANDS = [
     ("/help", "show slash help"), ("/commands", "slash command palette"),
     ("/status", "model, mode, context, cost"),
     ("/model", "show or switch model mid-session"),
+    ("/image", "attach image to next message"),
     ("/advisor", "consult advisor model (advisory, capped)"),
     ("/team", "agent teams: roster, inbox, shared tasks"),
     ("/workflows", "dynamic workflow runs: list or show"),
@@ -3153,6 +3163,7 @@ def cmd_repl(args) -> int:
             theme, session.writer("tool"))
     runtime.stream_callback = streamer.delta
     messages = None
+    pending_images = []
 
     def _carry_over_steers(pending):
         """Undelivered steers after a turn: never silently dropped.
@@ -3221,6 +3232,36 @@ def cmd_repl(args) -> int:
                 return 0
             if command == "/help":
                 print(SLASH_HELP)
+            elif command == "/image":
+                from styx_harness.vision import (
+                    MAX_IMAGES_PER_TURN, load_image_part)
+
+                target = rest.strip().strip('"').strip("'")
+                if target == "clear":
+                    pending_images = []
+                    print("Image attachments cleared.")
+                elif not target:
+                    if pending_images:
+                        print("Attached to next message: %s"
+                              % ", ".join(part["name"]
+                                          for part in pending_images))
+                    else:
+                        print("usage: /image <path> (repeatable), "
+                              "/image clear")
+                elif len(pending_images) >= MAX_IMAGES_PER_TURN:
+                    print("at most %d images per message"
+                          % MAX_IMAGES_PER_TURN)
+                else:
+                    try:
+                        part = load_image_part(
+                            os.path.expanduser(target))
+                    except ValueError as exc:
+                        print("image: %s" % exc)
+                    else:
+                        pending_images.append(part)
+                        print("Attached %s (%s); it goes with your "
+                              "next message." % (part["name"],
+                                                 part["media_type"]))
             elif command == "/plan":
                 if config.permission_mode == "plan":
                     config.permission_mode = "ask"
@@ -3762,7 +3803,9 @@ def cmd_repl(args) -> int:
             result = runtime.run(
                 ask_callback=session.ask if session is not None
                 else _ask_user_cli,
-                task=line, messages=messages)
+                task=line, messages=messages,
+                images=pending_images)
+            pending_images = []
         except KeyboardInterrupt:
             if spinner is not None:
                 spinner.stop()
@@ -3772,6 +3815,11 @@ def cmd_repl(args) -> int:
                 # so no late Enter queues into a dead turn.
                 session.set_busy(False)
             print(render_status(theme, "interrupted"))
+            if pending_images:
+                print(render_status(
+                    theme, "dropped %d image attachment(s); "
+                    "re-attach with /image" % len(pending_images)))
+                pending_images = []
             _carry_over_steers(runtime.take_pending_steers())
             continue
         if session is not None:
@@ -3806,6 +3854,10 @@ def build_parser() -> argparse.ArgumentParser:
     run_p = sub.add_parser("run", help="Run a task")
     _add_global_args(run_p, suppress=True)
     run_p.add_argument("--task", required=True)
+    run_p.add_argument("--image", action="append", default=[],
+                       metavar="PATH",
+                       help="attach an image (PNG/JPEG/GIF/WebP, "
+                            "repeatable) to the task for vision models")
     run_p.add_argument("--mock-script", default="")
     run_p.add_argument("--output-format", choices=["text", "json"],
                        default="text",

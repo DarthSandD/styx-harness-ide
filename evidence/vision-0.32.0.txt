@@ -1,0 +1,24 @@
+Styx: task: Describe the attached screenshot
+Workspace: /tmp/vision-ev/ws
+Provider: mock
+Model: not set
+Permission mode: ask
+Profile: default
+sandbox off: commands run directly, with no isolation
+
+
+Completed work: Mock provider received the turn with image attached.
+Files changed: none detected by workspace diff
+Commands run: none
+Tool calls: 0
+Usage: 0 input, 0 output, 0 total tokens
+Cost: unknown
+Event log: /tmp/vision-ev/data/events.sqlite3
+Tests performed: unit and integration tests are run separately, see README
+Failures: none
+Unresolved items: none
+
+Usage: 0 input, 0 output, 0 total tokens
+Cost: unknown
+Session: e870ea0622e1
+Event log: /tmp/vision-ev/data/events.sqlite3

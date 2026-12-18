@@ -71,7 +71,16 @@ def message_tokens(message: dict) -> int:
     elif content is None:
         total = 0
     else:
-        total = estimate_tokens(json.dumps(content, default=str))
+        from styx_harness.vision import IMAGE_TOKEN_ESTIMATE, strip_image_data
+
+        total = estimate_tokens(
+            json.dumps(strip_image_data(content), default=str))
+        if isinstance(content, list):
+            total += IMAGE_TOKEN_ESTIMATE * sum(
+                1 for part in content
+                if isinstance(part, dict)
+                and part.get("type") == "image"
+                and part.get("data"))
     for call in message.get("tool_calls") or []:
         total += estimate_tokens(json.dumps(call, default=str))
     return total + 4  # per-message framing
@@ -114,7 +123,9 @@ def extract_summary(messages: list[dict]) -> str:
     user_lines, assistant_lines, tool_lines = [], [], []
     for message in messages:
         role = message.get("role")
-        content = str(message.get("content") or "").strip()
+        from styx_harness.models.base import content_text
+
+        content = content_text(message.get("content")).strip()
         if role == "user" and content:
             user_lines.append(content.splitlines()[0][:300])
         elif role == "assistant" and content:
@@ -146,6 +157,11 @@ def _content_text(content) -> str:
             if isinstance(part, str):
                 parts.append(part)
             elif isinstance(part, dict):
+                if part.get("type") == "image":
+                    from styx_harness.vision import image_placeholder
+
+                    parts.append(image_placeholder(part))
+                    continue
                 text = part.get("text") or part.get("content") or ""
                 if text:
                     parts.append(str(text))

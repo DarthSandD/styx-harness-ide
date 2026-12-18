@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.32.0
+
+Vision input:
+
+- Images attach to a user turn on every surface: `styx run
+  --image PATH` (repeatable), `/image <path>` in the line REPL
+  and full-screen TUI (attaches to the next message, `/image
+  clear` drops), ACP image prompt blocks (`data` + `mimeType`,
+  capability now advertised), and the desktop composer attach
+  button with removable chips (`POST /api/task/start` `images`).
+- One canonical part shape (`vision.py`): PNG/JPEG/GIF/WebP
+  validated by magic bytes, never by extension, 5 MiB per image
+  and 8 per turn. Anthropic routes get base64 image source
+  blocks; OpenAI-compatible routes get `image_url` data URLs.
+  A model without vision will reject the request and that error
+  surfaces as-is; nothing silently drops the picture.
+- Image data is stripped before persistence: the session record
+  and event log keep only name and media type (`data_omitted`),
+  so a resumed session shows an explicit placeholder to the
+  model instead of resending megabytes or pretending the image
+  was never there. The live conversation keeps the data for the
+  current process. Context/compaction accounting charges a
+  fixed per-image estimate instead of counting base64 as text.
+
 ## 0.31.0
 
 Model-written compaction:
