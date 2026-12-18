@@ -303,10 +303,9 @@ class TestStage1Cli(unittest.TestCase):
                 ["run", "--task", "Demo task", "--workspace", ws,
                  "--provider", "mock", "--data-dir", data], tmp)
             self.assertEqual(first.returncode, 0, first.stderr)
-            session_id = ""
-            for line in first.stdout.splitlines():
-                if line.startswith("Session: "):
-                    session_id = line.split("Session: ", 1)[1].strip()
+            import re as _re
+            match = _re.search(r"session ([0-9a-f]+)", first.stdout)
+            session_id = match.group(1) if match else ""
             self.assertTrue(session_id)
             second = self.run_cli(
                 ["sessions", "resume", session_id, "--task", "Again",
