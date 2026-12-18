@@ -124,7 +124,7 @@ class TestStage0Runtime(unittest.TestCase):
                               "browser", "process",
                               "todo", "goal", "artifact", "notify",
                               "connector", "team", "ask_user", "advisor",
-                              "delegate", "code",
+                              "delegate", "code", "workflow",
                               "speak", "transcribe"})
 
     def test_multi_file_edit_and_write_flow(self):

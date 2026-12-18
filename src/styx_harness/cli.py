@@ -62,6 +62,8 @@ Usage:
   styx background list | status <id> | output <id> | cancel <id>
   styx background resume <id> [--task "continue with ..."]
   styx agents resume <child-session-id> [--task "continue"]
+  styx workflow list | show <run-id> | validate <file.py>
+  styx workflow run <file.py> [--args '{...}'] | resume <run-id>
   styx worktree list | merge <id> [--force] | discard <id>
   styx run --task "..." --output-format json
   styx run --task "..." --output-schema schema.json
@@ -480,6 +482,8 @@ _ENV_FIELDS = {
     "STYX_MAX_DELEGATION_DEPTH": "max_delegation_depth",
     "STYX_MAX_PARALLEL_CHILDREN": "max_parallel_children",
     "STYX_CODE_TOOL_ENABLED": "code_tool_enabled",
+    "STYX_WORKFLOWS_ENABLED": "workflows_enabled",
+    "STYX_WORKFLOW_MAX_AGENTS": "workflow_max_agents",
     "STYX_REFLECTION_MODE": "reflection_mode",
     "STYX_REFLECTION_MODEL": "reflection_model",
     "STYX_REFLECTION_MIN_TOOL_CALLS": "reflection_min_tool_calls",
@@ -631,6 +635,10 @@ def load_config(args) -> StyxConfig:
         config.delegation_enabled = False
     if getattr(args, "no_code_tool", False):
         config.code_tool_enabled = False
+    if getattr(args, "no_workflows", False):
+        config.workflows_enabled = False
+    if getattr(args, "workflow_max_agents", None) is not None:
+        config.workflow_max_agents = args.workflow_max_agents
     if getattr(args, "reflection_mode", ""):
         config.reflection_mode = args.reflection_mode
     if getattr(args, "terminal_backend", ""):
@@ -1295,6 +1303,13 @@ def _add_global_args(target, suppress: bool) -> None:
                         default=argparse.SUPPRESS if suppress else False)
     target.add_argument("--no-code-tool", action="store_true",
                         default=argparse.SUPPRESS if suppress else False)
+    target.add_argument("--no-workflows", action="store_true",
+                        default=argparse.SUPPRESS if suppress else False,
+                        help="disable the dynamic workflow tool")
+    target.add_argument("--workflow-max-agents", type=int,
+                        default=None if not suppress else argparse.SUPPRESS,
+                        help="agent-step cap per workflow run "
+                             "(default 32)")
     target.add_argument("--reflection-mode",
                         choices=["off", "manual", "auto"],
                         default=argparse.SUPPRESS if suppress else "",
@@ -1780,6 +1795,136 @@ def cmd_stack(args) -> int:
                                      entry.get("body", "")))
         return 0
     return 2
+
+
+def cmd_workflow(args) -> int:
+    """Dynamic workflows: list, show, validate, run, resume.
+
+    list/show/validate read persisted run records only. run/resume
+    build a normal runtime (same provider, permissions, approvals)
+    and execute the restricted script through it; the human typing
+    the command is the script approval, agents inside still pass
+    their own gates.
+    """
+    from styx_harness.workflows import (
+        WorkflowStore, public_record, summarize, validate_script)
+
+    config = load_config(args)
+    store = WorkflowStore(config.data_dir)
+    if args.action == "list":
+        runs = store.list(limit=args.limit)
+        if not runs:
+            print("no workflow runs yet; the agent runs one with "
+                  "the workflow tool, or: styx workflow run <file.py>")
+            return 0
+        for run in runs:
+            print("%s [%s] %s agents=%d ok=%d cached=%d %s" % (
+                run["id"], run["status"], run["name"],
+                run["agents"], run["agents_ok"],
+                run["agents_cached"], run["started"]))
+        return 0
+    if args.action == "show":
+        record = store.get(args.target)
+        if record is None:
+            print("unknown workflow run: %s" % args.target,
+                  file=sys.stderr)
+            return 1
+        print(json.dumps(public_record(record), indent=2,
+                         sort_keys=True))
+        return 0
+    script = ""
+    if args.target and args.action in ("validate", "run"):
+        try:
+            with open(args.target, "r", encoding="utf-8") as handle:
+                script = handle.read()
+        except OSError as exc:
+            print("cannot read workflow script: %s" % exc,
+                  file=sys.stderr)
+            return 2
+    if args.action == "validate":
+        try:
+            meta = validate_script(script)
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        print("valid workflow %s sha256:%s (%d chars)%s" % (
+            meta["name"] or "(unnamed)", meta["script_sha256"][:12],
+            meta["script_chars"],
+            (" phases: " + ", ".join(meta["phases"]))
+            if meta["phases"] else ""))
+        return 0
+    # run | resume
+    wf_args = None
+    if args.wf_args:
+        try:
+            wf_args = json.loads(args.wf_args)
+        except ValueError as exc:
+            print("--args must be a JSON object: %s" % exc,
+                  file=sys.stderr)
+            return 2
+        if not isinstance(wf_args, dict):
+            print("--args must be a JSON object", file=sys.stderr)
+            return 2
+    mock_script = None
+    if getattr(args, "mock_script", ""):
+        with open(args.mock_script, "r", encoding="utf-8") as handle:
+            mock_script = json.load(handle)
+    task = "workflow %s" % (args.name or args.target or "resume")
+    try:
+        runtime, _sessions, _memory = make_runtime(
+            config, task, mock_script, interactive=True)
+    except ValueError as exc:
+        print("Styx: %s" % exc, file=sys.stderr)
+        return 2
+
+    def on_event(entry):
+        kind = entry.get("type", "")
+        if kind == "workflow_phase":
+            print("phase: %s" % entry.get("title", ""))
+        elif kind == "workflow_log":
+            print("  %s" % entry.get("message", ""))
+        elif kind == "workflow_agent_finished":
+            print("  agent %s [%s]%s" % (
+                entry.get("label") or entry.get("index"),
+                entry.get("status", ""),
+                "" if entry.get("ok") else " (failed)"))
+        elif kind == "workflow_agent_cached":
+            print("  agent %s [cached]" % (
+                entry.get("label") or entry.get("index")))
+
+    runtime.event_callback = on_event
+    try:
+        result, _outcome = runtime.run_workflow(
+            script=script, name=args.name or "", args=wf_args,
+            timeout_seconds=args.timeout,
+            max_agents=args.max_agents,
+            resume_run_id=(args.target
+                           if args.action == "resume" else ""),
+            source="cli")
+    finally:
+        runtime.close()
+        if runtime.plugins is not None:
+            runtime.plugins.stop_all()
+        if runtime.context_engine is not None:
+            runtime.context_engine.close()
+    if not result.get("ok") and not result.get("data"):
+        print("workflow: %s" % result.get("error", "failed"),
+              file=sys.stderr)
+        return 1
+    run = result["data"]["run"]
+    print("workflow %s [%s] %s agents=%d ok=%d cached=%d" % (
+        run["id"], run["status"], run["name"], run["agents"],
+        run["agents_ok"], run["agents_cached"]))
+    if result["data"].get("stdout"):
+        print(result["data"]["stdout"].rstrip())
+    print("result: %s" % json.dumps(
+        result["data"].get("result"), indent=2, sort_keys=True,
+        default=str))
+    if not result.get("ok"):
+        print("workflow failed: %s" % result.get("error", ""),
+              file=sys.stderr)
+        return 1
+    return 0
 
 
 def cmd_doctor(args) -> int:
@@ -2842,6 +2987,9 @@ SLASH_HELP = """Slash commands:
   /team [name]   agent teams: roster, unread peer messages,
                  shared tasks (join/send via the team tool or
                  styx team)
+  /workflows [id] dynamic workflow runs: list, or show one run
+                 (run/resume via the workflow tool or
+                 styx workflow)
   /status        status line: model, mode, context, cost
   /commands      slash command palette (all commands)
   /exit          leave the REPL
@@ -2860,6 +3008,7 @@ SLASH_COMMANDS = [
     ("/model", "show or switch model mid-session"),
     ("/advisor", "consult advisor model (advisory, capped)"),
     ("/team", "agent teams: roster, inbox, shared tasks"),
+    ("/workflows", "dynamic workflow runs: list or show"),
     ("/plan", "toggle plan mode"), ("/permissions", "mode and rules"),
     ("/style", "show or switch output style"),
     ("/config", "settings scopes"), ("/checkpoints", "list checkpoints"),
@@ -3352,6 +3501,34 @@ def cmd_repl(args) -> int:
                             (" by " + task["claimed_by"])
                             if task["claimed_by"] else "",
                             task["title"]))
+            elif command == "/workflows":
+                # Shared line/full-screen handling, like /team.
+                from styx_harness.workflows import (
+                    WorkflowStore, public_record)
+
+                store = WorkflowStore(config.data_dir)
+                if rest.strip():
+                    record = store.get(rest.strip())
+                    if record is None:
+                        print("workflows: unknown run %s"
+                              % rest.strip())
+                    else:
+                        print(json.dumps(
+                            public_record(record), indent=2,
+                            sort_keys=True))
+                else:
+                    runs = store.list()
+                    if not runs:
+                        print("no workflow runs yet; the agent "
+                              "runs one with the workflow tool, "
+                              "or: styx workflow run <file.py>")
+                    for run in runs:
+                        print("%s [%s] %s agents=%d ok=%d "
+                              "cached=%d" % (
+                                  run["id"], run["status"],
+                                  run["name"], run["agents"],
+                                  run["agents_ok"],
+                                  run["agents_cached"]))
             elif command == "/advisor":
                 # Shared line/full-screen handling: both surfaces
                 # run this same loop, so /advisor exists on both.
@@ -4178,6 +4355,27 @@ def build_parser() -> argparse.ArgumentParser:
     team_p.add_argument("--text", default="")
     team_p.set_defaults(func=cmd_stack)
 
+    workflow_p = sub.add_parser(
+        "workflow", help="Dynamic workflows: restricted scripts "
+                         "orchestrating subagents (list, show, "
+                         "validate, run, resume)")
+    _add_global_args(workflow_p, suppress=True)
+    workflow_p.add_argument("action", choices=[
+        "list", "show", "validate", "run", "resume"])
+    workflow_p.add_argument(
+        "target", nargs="?", default="",
+        help="script file (validate/run) or run id (show/resume)")
+    workflow_p.add_argument("--name", default="")
+    workflow_p.add_argument("--args", dest="wf_args", default="",
+                            help="JSON object passed as script args")
+    workflow_p.add_argument("--timeout", type=float, default=600.0)
+    workflow_p.add_argument("--max-agents", type=int, default=None)
+    workflow_p.add_argument("--limit", type=int, default=20)
+    workflow_p.add_argument("--mock-script", default="",
+                            help="deterministic mock script, as in "
+                                 "run (needs --provider mock)")
+    workflow_p.set_defaults(func=cmd_workflow)
+
     notify_p = sub.add_parser(
         "notify", help="Queued notifications")
     _add_global_args(notify_p, suppress=True)
@@ -4200,7 +4398,7 @@ def _dispatch(args) -> int:
                         "search", "journey", "learn", "reflect",
                         "curator", "trajectory", "profile", "cron",
                         "gateway", "recipe", "mcp", "plugins", "marketplace", "browser", "computer", "vault", "voice", "goal",
-                        "artifact", "connector", "notify", "team"):
+                        "artifact", "connector", "notify", "team", "workflow"):
         if not hasattr(args, "task"):
             args.task = ""
         if not hasattr(args, "mock_script"):

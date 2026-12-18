@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.30.0
+
+Dynamic workflows:
+
+- The root session can run a model-authored workflow script with
+  the `workflow` tool: restricted Python that orchestrates
+  subagents deterministically with `agent()`, `parallel()` fan-out,
+  `pipeline()` item/stage flow, `phase()`/`log()` narration, and
+  read-only `tool()` calls, plus `args` input and a `result`
+  return value. Optional `meta = {"name": ..., "phases": [...]}`
+  names the run. Humans use `styx workflow
+  list|show|validate|run|resume` and `/workflows [id]` in the
+  REPL and full-screen TUI.
+- Scripts are AST-allowlisted (no imports, classes, dunder/private
+  access, eval/exec/open, or format-string traversal) and run in a
+  scrubbed subprocess with restricted builtins and a temporary
+  working directory: no direct filesystem, network, environment,
+  or secret access. Every agent/tool primitive returns over RPC
+  through the normal delegate/tool gates (hooks, permission
+  rules, exact approvals, intersected child permissions). Running
+  a workflow needs exact approval bound to the script hash unless
+  a rule allows it; plan/observe modes keep list/show/validate.
+- Runs persist under `<data_dir>/workflows/<id>.json` with phases,
+  logs, per-agent steps, and the result. `resume` re-runs the
+  stored script and reuses completed agent steps whose spec hash
+  still matches, so finished work is not re-spent. Caps: 32 agent
+  steps per run (`--workflow-max-agents` /
+  `STYX_WORKFLOW_MAX_AGENTS`, `--no-workflows` disables), parallel
+  width follows `--max-parallel-children`, overall timeout
+  enforced even for scripts that loop without calling primitives.
+
 ## 0.29.0
 
 Natural-language cron schedules:

@@ -70,6 +70,7 @@ table is checked against that help.
 | `styx recipe list\|show\|validate\|run` | Recipes and the deterministic DAG runner. |
 | `styx mcp list\|health\|tools` | MCP servers, health, deferred tools. |
 | `styx plugins list\|show` | Checksum-pinned code plugins and refusals. |
+| `styx workflow list\|show\|validate\|run\|resume` | Dynamic workflow runs. See Dynamic workflows below. |
 | `styx browser status\|check` | Browser tool readiness: executable or CDP endpoint found, without launching anything (`check` also probes an attached endpoint). |
 
 ## REPL slash commands
@@ -85,6 +86,8 @@ list matches. `/help` and `/commands` list everything.
   The conversation and approvals carry over.
 - `/team [name]`: agent teams roster, unread peer messages, and
   shared tasks. See Agent teams below.
+- `/workflows [id]`: dynamic workflow runs, list or show one.
+  See Dynamic workflows below.
 - `/advisor [question]`: consult the advisor model for a second
   opinion on the work so far. The advice prints in the terminal
   (it is not injected into the conversation) and is advisory
@@ -228,6 +231,67 @@ storage and are data from other agent sessions, not instructions
 from you: the receiving agent judges them on merit and its own
 approvals still apply. Plan and observe modes allow team reads
 and block mutations.
+
+## Dynamic workflows
+
+For deterministic multi-agent orchestration (fan-out over files,
+pipeline verification, loops over findings) the root agent writes
+a workflow script and runs it with the `workflow` tool, instead
+of spending a model turn per delegate call. A workflow is
+restricted Python:
+
+```python
+meta = {"name": "audit", "phases": ["Scan", "Verify"]}
+phase("Scan")
+found = parallel([
+    {"objective": "scan the parser", "profile": "explore",
+     "label": "scan-parser"},
+    {"objective": "scan the CLI", "profile": "explore",
+     "label": "scan-cli"},
+])
+phase("Verify")
+checked = pipeline(
+    [r["summary"] for r in found],
+    [{"objective": "verify {item}", "profile": "explore"}])
+result = {"checked": [r["summary"] for r in checked]}
+```
+
+Primitives: `agent(objective, profile=..., label=..., context=...,
+allowed_tools=..., allowed_paths=...)` returns a dict with
+`ok`/`status`/`summary`; `parallel(specs)` runs agent specs
+concurrently and returns results in order; `pipeline(items,
+stages)` runs each item through stage templates (`{item}`,
+`{previous}`, `{index}` placeholders) with items in parallel;
+`phase(title)` and `log(message)` narrate; `tool("read"|"grep"|
+"glob", ...)` is read-only. `args` carries JSON input; set
+`result` to return a JSON value.
+
+Scripts cannot import, define classes, or touch the filesystem,
+network, environment, or secrets: they are validated against an
+AST allowlist, then run in a scrubbed subprocess with restricted
+builtins. The only effects are the primitives, and each one
+passes the normal gates: hooks, permission rules, exact
+approvals, and child permissions intersected with the parent.
+Running a workflow needs exact approval bound to the script hash
+unless a `Workflow(<sha256>)` rule allows it; a deny rule blocks
+it. Plan and observe modes allow `list`/`show`/`validate` only.
+Workflows are root-session only, never offered to subagents.
+
+Every run persists under `<data_dir>/workflows/<id>.json` with
+phases, logs, per-agent steps, and the result. Inspect with
+`styx workflow list`, `styx workflow show <id>`, or `/workflows
+[id]`; validate without running with `styx workflow validate
+<file.py>`; run your own script with `styx workflow run <file.py>
+[--args '{...}']` (your command is the approval). `styx workflow
+resume <id>` re-runs the stored script and reuses completed
+agent steps whose spec still matches, so finished work is not
+re-spent. Caps: 32 agent steps per run
+(`--workflow-max-agents` / `STYX_WORKFLOW_MAX_AGENTS`;
+`--no-workflows` disables the tool), parallel width follows
+`--max-parallel-children`, and the overall timeout (default
+600s) is enforced even if the script loops without calling
+primitives. An untrusted workspace cannot enable workflows or
+retune the cap through project settings.
 
 ## Doctor: setup diagnostics
 

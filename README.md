@@ -116,6 +116,15 @@ First run is local-only: the desktop defaults to the offline mock.
   persisted across terminals, desktop, and gateway (`team` tool,
   `styx team`, `/team`). Peer messages are labelled data, never
   user instructions; names are bound to their session.
+- Dynamic workflows: the root session writes a restricted
+  Python script that orchestrates subagents deterministically
+  (`agent()`, `parallel()`, `pipeline()`, `phase()`, `log()`,
+  read-only `tool()`), AST-allowlisted and run in a scrubbed
+  subprocess with no direct file, network, or secret access;
+  every primitive passes the normal delegate/tool gates and the
+  script needs exact approval bound to its hash. Runs persist
+  with per-agent steps and resume reuses completed steps
+  (`workflow` tool, `styx workflow`, `/workflows`).
 - Skills with progressive disclosure, an MCP client (stdio and
   streamable HTTP, deferred schemas, scoped configuration), hooks
   that can deny, and an instruction hierarchy with workspace trust

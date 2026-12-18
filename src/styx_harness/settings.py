@@ -27,6 +27,9 @@ UNTRUSTED_BLOCKED_KEYS = (
     # widen how deep or wide subagents run, or switch code on.
     "max_delegation_depth", "max_parallel_children",
     "delegation_enabled", "code_tool_enabled",
+    # Stage 35 workflows: an untrusted repo must not switch the
+    # workflow tool on or widen its agent cap (token spend).
+    "workflows_enabled", "workflow_max_agents",
     # Learning plane: an untrusted repo must not switch on auto
     # reflection (token spend plus inbox proposals) or retune
     # curator aging for the user's skills.

@@ -68,6 +68,15 @@ capped per session (advisor_max_calls, 0 disables), never offered
 to subagents, and pass the same hook and permission-rule gates as
 delegate.
 
+Stage 35 dynamic workflows: the root session may run a restricted
+Python orchestration script (workflow tool) whose agent()/parallel()/
+pipeline() primitives delegate through the same gates as direct
+delegate calls and whose tool() is read-only. The script itself is
+AST-allowlisted, runs in a scrubbed subprocess with no direct file,
+network, or secret access, and needs exact approval bound to its
+hash. Runs persist under the data dir and resume reuses completed
+agent steps. Never offered to subagents.
+
 Mid-turn steering: steer() queues a user message from another
 thread (full-screen TUI) for delivery at the next turn boundary;
 a steer pending at a final answer continues the loop, and steers
@@ -106,7 +115,7 @@ from styx_harness.workspace.manager import WorkspaceManager
 READ_ONLY_TOOLS = {"read", "glob", "grep", "lsp"}
 FILE_TOOLS = {"read", "edit", "write", "glob", "grep", "lsp"}
 WEB_TOOLS = {"web_fetch", "web_search"}
-DELEGATION_TOOLS = {"delegate", "code"}
+DELEGATION_TOOLS = {"delegate", "code", "workflow"}
 COMPUTER_TOOLS = {"browser", "process", "computer"}
 STACK_TOOLS = {"todo", "goal", "artifact", "notify", "connector",
                "team"}
@@ -506,6 +515,8 @@ class AgentRuntime:
             names.append("ask_user")
             if self._advisor_max_calls() > 0:
                 names.append("advisor")
+            if getattr(self.config, "workflows_enabled", True):
+                names.append("workflow")
         if self.allowed_tools is not None:
             allowed = set(self.allowed_tools)
             names = [name for name in names if name in allowed]
@@ -554,6 +565,10 @@ class AgentRuntime:
             from styx_harness.advisor import ADVISOR_SCHEMA
 
             schemas.append(copy.deepcopy(ADVISOR_SCHEMA))
+        if "workflow" in available:
+            from styx_harness.workflows import WORKFLOW_SCHEMA
+
+            schemas.append(copy.deepcopy(WORKFLOW_SCHEMA))
         if "code" in available:
             from styx_harness.tools.rpc_code import CODE_SCHEMA
 
@@ -1509,6 +1524,8 @@ class AgentRuntime:
             return self._execute_advisor(call)
         if name == "code":
             return self._execute_code(call)
+        if name == "workflow":
+            return self._execute_workflow(call)
         if self.context_engine is not None and name in (
                 "skill", "tool_search", "mcp_call", "memory_propose",
                 "skill_propose", "session_search"):
@@ -2827,6 +2844,226 @@ class AgentRuntime:
                 or 20000))
         return self._normalize_result(result), \
             ("ok" if result.get("ok") else "error")
+
+    # -- Stage 35 dynamic workflows -----------------------------------
+
+    def run_workflow(self, script: str = "", name: str = "",
+                     args: dict | None = None,
+                     timeout_seconds: float = 600.0,
+                     max_agents: int | None = None,
+                     resume_run_id: str = "",
+                     source: str = "tool",
+                     tool_call_id: str = "") -> tuple[dict, str]:
+        """Gate and run one workflow. Never raises.
+
+        Gate order mirrors code/delegate: configuration and depth,
+        script validation, PreToolUse hook, permission rules (deny
+        blocks, ask needs exact approval), then exact approval
+        bound to the script hash unless a rule allows it or the
+        human invoked `styx workflow run` themselves (source=cli,
+        where the command is the approval). Agent and read-tool
+        primitives inside still pass their own gates per call.
+        """
+        from styx_harness.workflows import (
+            WorkflowRunner, WorkflowStore, public_record, summarize,
+            validate_script)
+
+        store = WorkflowStore(self.config.data_dir)
+        if resume_run_id:
+            prior = store.get(resume_run_id)
+            if prior is None:
+                return self._blocked_result(
+                    "unknown workflow run: %s" % resume_run_id), "error"
+            if script and hashlib.sha256(
+                    script.encode("utf-8")).hexdigest() \
+                    != prior.get("script_sha256"):
+                return self._blocked_result(
+                    "resume script does not match run %s "
+                    "(sha256 %s); resume re-runs the stored script"
+                    % (resume_run_id,
+                       str(prior.get("script_sha256"))[:12])), "blocked"
+            script = prior.get("script") or ""
+            name = name or prior.get("name") or ""
+            if args is None:
+                args = prior.get("args") or {}
+        if self.depth > 0:
+            return self._blocked_result(
+                "workflow is root-session only; subagents cannot "
+                "orchestrate workflows"), "blocked"
+        if not getattr(self.config, "workflows_enabled", True):
+            return self._blocked_result(
+                "workflows are disabled by configuration "
+                "(workflows_enabled=false)"), "blocked"
+        mode = self._permission_mode()
+        if mode in ("observe", "plan"):
+            return self._blocked_result(
+                "%s mode: workflow runs are blocked "
+                "(list/show/validate still work)" % mode), "blocked"
+        try:
+            meta = validate_script(script)
+        except ValueError as exc:
+            return self._blocked_result(str(exc)), "error"
+        digest = meta["script_sha256"]
+        hook = self._run_hooks("PreToolUse", {
+            "tool_name": "workflow",
+            "tool_input": {"script_sha256": digest,
+                           "name": name or meta["name"],
+                           "resume_run_id": resume_run_id},
+            "tool_call_id": tool_call_id})
+        if hook is not None and hook.decision == "deny":
+            reason = hook.reason or "denied by hook"
+            self._record({"type": "hook_denied", "tool": "workflow",
+                          "error": redact_text(reason)})
+            return self._blocked_result(
+                "hook denied: %s" % reason), "blocked"
+        decision, rule = self._rule_decision("workflow", digest)
+        if decision == "deny":
+            return self._blocked_result(
+                "permission rule denied: %s" % rule), "blocked"
+        if decision != "allow" and source != "cli":
+            preview = script if len(script) <= 2000 \
+                else script[:2000] + "\n[script truncated in prompt]"
+            key = "workflow %s sha256:%s (%d chars)\n%s" % (
+                name or meta["name"] or "workflow", digest,
+                len(script), preview)
+            call = {"id": tool_call_id, "name": "workflow",
+                    "arguments": {"action": "resume"
+                                  if resume_run_id else "run",
+                                  "name": name or meta["name"]}}
+            allowed, outcome = self._approve_exact(
+                call, key, "medium",
+                ["dynamic workflow script; agents inside still "
+                 "pass their own gates"],
+                force=(decision == "ask"))
+            if not allowed:
+                if outcome == "cancel":
+                    return self._blocked_result(
+                        "cancelled by user"), "cancel"
+                if outcome == "rejected":
+                    return self._blocked_result(
+                        "approval rejected for workflow sha256:%s"
+                        % digest), "rejected"
+                return self._blocked_result(
+                    "approval required for workflow execution; no "
+                    "approval callback"), "blocked"
+        cap = int(getattr(self.config, "workflow_max_agents", 32)
+                  or 32)
+        if max_agents is not None:
+            cap = min(cap, max(1, int(max_agents)))
+        counter = {"n": 0}
+
+        def execute_agent(spec):
+            counter["n"] += 1
+            call = {"id": "workflow_agent_%d" % counter["n"],
+                    "name": "delegate", "arguments": spec}
+            normalized, _outcome = self._execute_call(call, None)
+            self.tools_used["delegate"] = \
+                self.tools_used.get("delegate", 0) + 1
+            return normalized
+
+        def execute_tool(tool_name, tool_args):
+            counter["n"] += 1
+            call = {"id": "workflow_tool_%d" % counter["n"],
+                    "name": tool_name, "arguments": tool_args}
+            normalized, _outcome = self._execute_call(call, None)
+            self.tools_used[tool_name] = \
+                self.tools_used.get(tool_name, 0) + 1
+            return normalized
+
+        def on_event(kind, payload):
+            entry = {"type": kind, **payload}
+            self._append_event(kind, entry)
+            self._record(entry)
+
+        runner = WorkflowRunner(
+            store, execute_agent, execute_tool, max_agents=cap,
+            max_parallel=int(getattr(
+                self.config, "max_parallel_children", 4) or 4),
+            sandbox=getattr(self.terminal, "sandbox", None),
+            on_event=on_event)
+        record = runner.run(
+            script, name=name, args=args or {},
+            timeout_seconds=timeout_seconds,
+            resumed_from=resume_run_id)
+        summary = summarize(record)
+        ok = record.get("status") == "completed"
+        data = {
+            "run": summary,
+            "result": record.get("result"),
+            "stdout": record.get("stdout", ""),
+            "steps": [{k: step.get(k) for k in (
+                "index", "label", "profile", "ok", "status",
+                "cached", "duration_seconds", "child_session_id",
+                "summary", "error")}
+                for step in record.get("steps") or []],
+            "record": public_record(record),
+        }
+        return {"ok": ok, "data": data,
+                "error": "" if ok else str(
+                    record.get("error") or "workflow failed"),
+                "metadata": {"workflow_run_id": record.get("id", "")}}, \
+            ("ok" if ok else "error")
+
+    def _execute_workflow(self, call: dict) -> tuple[dict, str]:
+        from styx_harness.workflows import (
+            ACTIONS, WorkflowStore, public_record, validate_script)
+
+        args = call["arguments"]
+        if args is None:
+            args = {}
+        if not isinstance(args, dict):
+            return self._blocked_result(
+                "workflow arguments must be an object"), "error"
+        action = str(args.get("action") or "").strip().lower()
+        if action not in ACTIONS:
+            return self._blocked_result(
+                "workflow action must be one of %s"
+                % ", ".join(ACTIONS)), "error"
+        store = WorkflowStore(self.config.data_dir)
+        if action == "list":
+            return {"ok": True,
+                    "data": {"runs": store.list()},
+                    "error": "", "metadata": {}}, "ok"
+        if action == "show":
+            record = store.get(str(args.get("run_id") or ""))
+            if record is None:
+                return self._blocked_result(
+                    "unknown workflow run: %s"
+                    % args.get("run_id")), "error"
+            return {"ok": True,
+                    "data": {"run": public_record(record)},
+                    "error": "", "metadata": {}}, "ok"
+        if action == "validate":
+            try:
+                meta = validate_script(str(args.get("script") or ""))
+            except ValueError as exc:
+                return self._blocked_result(str(exc)), "error"
+            return {"ok": True, "data": {"valid": True, **meta},
+                    "error": "", "metadata": {}}, "ok"
+        wf_args = args.get("args")
+        if wf_args is not None and not isinstance(wf_args, dict):
+            return self._blocked_result(
+                "workflow args must be an object"), "error"
+        timeout = args.get("timeout_seconds")
+        try:
+            timeout = float(timeout) if timeout is not None else 600.0
+        except (TypeError, ValueError):
+            return self._blocked_result(
+                "timeout_seconds must be a number"), "error"
+        max_agents = args.get("max_agents")
+        if max_agents is not None and (
+                isinstance(max_agents, bool)
+                or not isinstance(max_agents, int) or max_agents < 1):
+            return self._blocked_result(
+                "max_agents must be a positive integer"), "error"
+        return self.run_workflow(
+            script=str(args.get("script") or ""),
+            name=str(args.get("name") or ""),
+            args=wf_args, timeout_seconds=timeout,
+            max_agents=max_agents,
+            resume_run_id=(str(args.get("run_id") or "")
+                           if action == "resume" else ""),
+            source="tool", tool_call_id=call.get("id", ""))
 
     def _execute_plugin_tool(self, call: dict) -> tuple[dict, str]:
         args = call["arguments"] if isinstance(

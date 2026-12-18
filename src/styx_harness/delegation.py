@@ -43,11 +43,15 @@ READ_ONLY_TOOLS = ["read", "glob", "grep", "lsp"]
 # ask_user stays parent-only: a child question would bypass the
 # delegate envelope. advisor is root-only too: second opinions
 # are for the session that owns the task, and the per-session
-# call cap lives on the root runtime. MCP tools are inherited
+# call cap lives on the root runtime. workflow is root-only too:
+# orchestration scripts belong to the session that owns the task,
+# and a child spawning workflows would nest spend past the caps.
+# MCP tools are inherited
 # when the parent has servers configured (child view, schemas
 # deferred again, exact approval routed to the parent human);
 # the runtime drops them when the parent has no MCP servers.
-NEVER_INHERITED = {"ask_user", "goal", "notify", "advisor"}
+NEVER_INHERITED = {"ask_user", "goal", "notify", "advisor",
+                   "workflow"}
 # Mutating tools removed when the effective child mode is read-only.
 READ_ONLY_MODE_REMOVED = {"edit", "write", "memory_propose",
                           "skill_propose", "code", "mcp_call"}

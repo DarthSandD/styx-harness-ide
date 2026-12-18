@@ -1,0 +1,21 @@
+$ styx workflow validate audit.py
+valid workflow audit-two sha256:6c9b46b01a29 (510 chars) phases: Scan, Verify
+
+$ styx workflow run audit.py --args {"target":"repo"}
+phase: Scan
+  starting repo
+  agent scan-parser [finished]
+  agent scan-cli [finished]
+phase: Verify
+  agent pipeline 0.0 [finished]
+  agent pipeline 1.0 [finished]
+workflow 89b468bedb1a [completed] audit-two agents=4 ok=4 cached=0
+result: {
+  "checked": [
+    "Mock script complete.",
+    "Mock script complete."
+  ]
+}
+
+$ styx workflow list
+89b468bedb1a [completed] audit-two agents=4 ok=4 cached=0 2026-12-18T05:04:19+0000

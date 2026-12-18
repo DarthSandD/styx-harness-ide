@@ -149,6 +149,11 @@ class StyxConfig:
     max_delegation_depth: int = 2
     max_parallel_children: int = 4
     code_tool_enabled: bool = True
+    # Stage 35 dynamic workflows. workflows_enabled offers the
+    # workflow tool to the root session; workflow_max_agents caps
+    # agent steps per run (hard ceiling 32 in workflows.py).
+    workflows_enabled: bool = True
+    workflow_max_agents: int = 32
     # Stage 4 learning plane. Reflection proposes memory and skill
     # updates into the approval inbox on session completion:
     # off, manual (styx reflect or REPL /reflect), or auto.
@@ -295,6 +300,11 @@ class StyxConfig:
                 "STYX_MAX_PARALLEL_CHILDREN", defaults.max_parallel_children),
             code_tool_enabled=_env_bool(
                 "STYX_CODE_TOOL_ENABLED", defaults.code_tool_enabled),
+            workflows_enabled=_env_bool(
+                "STYX_WORKFLOWS_ENABLED", defaults.workflows_enabled),
+            workflow_max_agents=_env_int(
+                "STYX_WORKFLOW_MAX_AGENTS",
+                defaults.workflow_max_agents),
             reflection_mode=os.environ.get(
                 "STYX_REFLECTION_MODE", defaults.reflection_mode),
             reflection_model=os.environ.get(
