@@ -235,7 +235,8 @@ class DesktopImageTests(unittest.TestCase):
         env = {k: v for k, v in os.environ.items()
                if not k.startswith("STYX_")}
         with mock.patch.dict(os.environ, env, clear=True), \
-                tempfile.TemporaryDirectory() as tmp:
+                tempfile.TemporaryDirectory(
+                ignore_cleanup_errors=True) as tmp:
             ws = os.path.join(tmp, "ws")
             os.makedirs(ws)
             server_module.STATE = AppState(
@@ -274,6 +275,15 @@ class DesktopImageTests(unittest.TestCase):
                                 "data": base64.b64encode(PNG).decode()}]})
                 self.assertEqual(code, 200, data)
                 self.assertEqual(data["images"], 1)
+                # Wait for the task thread so Windows can release
+                # the event DB before temp cleanup.
+                import time
+                deadline = time.time() + 30
+                while time.time() < deadline:
+                    if server_module.STATE.current_task.get(
+                            "status") != "running":
+                        break
+                    time.sleep(0.1)
             finally:
                 httpd.shutdown()
                 httpd.server_close()
