@@ -12,13 +12,18 @@ client with ``session/request_permission`` and fail closed: a
 timeout, an error response, or a malformed reply all deny.
 
 Prompt blocks: text and image (base64 ``data`` + ``mimeType``,
-validated by magic bytes; Stage 37). Honest limits: no audio or
-embedded context, no ``session/load`` (sessions live
-only for the life of this process and each prompt runs as a fresh
-Styx task in the session workspace, so conversation history is
-not carried between prompts yet), and ``mcpServers`` sent with
-``session/new`` are accepted but not wired (Styx uses its own
-MCP configuration instead).
+validated by magic bytes; Stage 37). The ACP session id is the
+persisted Styx session id: prompts in one session continue the
+same conversation (prior messages carried over, interrupted tool
+batches repaired, like CLI ``sessions resume``), and
+``session/load`` replays a stored session's user/agent text as
+``session/update`` chunks, then continues it on the next prompt.
+Honest limits: no audio or embedded context; replay is text only
+(tool calls and results are not re-emitted, images replay as a
+named placeholder); exact approvals never carry over between
+prompts or across a load; and ``mcpServers`` sent with
+``session/new``/``session/load`` are accepted but not wired
+(Styx uses its own MCP configuration instead).
 """
 from __future__ import annotations
 
@@ -203,6 +208,9 @@ class AcpServer:
         elif method == "session/new":
             if is_request:
                 self._session_new(request_id, params)
+        elif method == "session/load":
+            if is_request:
+                self._session_load(request_id, params)
         elif method == "session/prompt":
             if is_request:
                 self._session_prompt(request_id, params)
@@ -312,7 +320,7 @@ class AcpServer:
         return {
             "protocolVersion": PROTOCOL_VERSION,
             "agentCapabilities": {
-                "loadSession": False,
+                "loadSession": True,
                 "promptCapabilities": {
                     "image": True,
                     "audio": False,
@@ -341,6 +349,172 @@ class AcpServer:
         with self._sessions_lock:
             self._sessions[session.id] = session
         self._send_result(request_id, {"sessionId": session.id})
+
+    @staticmethod
+    def _valid_session_id(session_id) -> bool:
+        # SessionManager.path_for strips unsafe characters, which
+        # would alias distinct ids onto one file; require the id
+        # to already be in canonical form so load can never reach
+        # a record the client did not name exactly.
+        return (isinstance(session_id, str)
+                and 1 <= len(session_id) <= 128
+                and all(c.isalnum() or c in "-_"
+                        for c in session_id))
+
+    def _load_stored_session(self, cwd: str, session_id: str,
+                             config=None):
+        """(record, unreadable) for session_id.
+
+        (None, False) means no such session; (None, True) means a
+        record file exists but cannot be read or does not match
+        the id, which callers must not treat as a fresh session
+        (that would blank the stored history).
+        """
+        from styx_harness.sessions.manager import SessionManager
+
+        if config is None:
+            config = self._make_config(cwd)
+        try:
+            record = SessionManager(config.data_dir).load(session_id)
+        except FileNotFoundError:
+            return None, False
+        except Exception:
+            return None, True
+        if not isinstance(record, dict) \
+                or record.get("id") != session_id:
+            return None, True
+        return record, False
+
+    def _session_load(self, request_id, params: dict) -> None:
+        session_id = params.get("sessionId")
+        cwd = params.get("cwd")
+        if not self._valid_session_id(session_id):
+            self._send_error(request_id, INVALID_PARAMS,
+                             "sessionId is not a valid session id")
+            return
+        if not isinstance(cwd, str) or not cwd or \
+                not os.path.isdir(cwd):
+            self._send_error(
+                request_id, INVALID_PARAMS,
+                "cwd must be an existing directory")
+            return
+        cwd = os.path.abspath(cwd)
+        # params.get("mcpServers") accepted but not wired, as in
+        # session/new.
+        with self._sessions_lock:
+            existing = self._sessions.get(session_id)
+        if existing is not None:
+            with existing.lock:
+                busy = existing.running
+            if busy:
+                self._send_error(
+                    request_id, INTERNAL_ERROR,
+                    "a prompt is already running for this session")
+                return
+            if existing.cwd != cwd:
+                self._send_error(
+                    request_id, INVALID_PARAMS,
+                    "session is already open with a different cwd")
+                return
+        record, unreadable = self._load_stored_session(
+            cwd, session_id)
+        if record is None:
+            if unreadable:
+                self._send_error(
+                    request_id, INTERNAL_ERROR,
+                    "stored session is unreadable")
+            else:
+                self._send_error(request_id, INVALID_PARAMS,
+                                 "unknown session")
+            return
+        stored_cwd = record.get("acp_cwd")
+        if stored_cwd and os.path.abspath(str(stored_cwd)) != cwd:
+            # The conversation was built in another workspace;
+            # continuing it here would mix stale instructions and
+            # memory into a different tree. Records created
+            # outside ACP carry no acp_cwd and may load anywhere.
+            self._send_error(
+                request_id, INVALID_PARAMS,
+                "session was created in a different cwd")
+            return
+        if existing is None:
+            session = _Session(session_id, cwd)
+            with self._sessions_lock:
+                # Another load may have registered it meanwhile.
+                existing = self._sessions.setdefault(
+                    session_id, session)
+        # Replay before replying, per ACP: the client rebuilds
+        # its transcript from these updates, then the load result
+        # marks the session ready for the next prompt.
+        self._replay_history(session_id, record.get("messages"))
+        self._send_result(request_id, {})
+
+    # Replay runs on the reader thread; cap it so a long session
+    # cannot flood the client or stall cancel/permission traffic
+    # for other sessions. The stored conversation itself is
+    # untouched and still continues in full.
+    REPLAY_CHAR_CAP = 200_000
+
+    def _replay_history(self, session_id: str, messages) -> None:
+        if not isinstance(messages, list):
+            return
+        sent = 0
+        for message in messages:
+            if not isinstance(message, dict):
+                continue
+            role = message.get("role")
+            if role == "user":
+                update_type = "user_message_chunk"
+            elif role == "assistant":
+                update_type = "agent_message_chunk"
+            else:
+                # System prompts and tool results are not part of
+                # the client transcript.
+                continue
+            text = redact_text(
+                self._message_text(message.get("content")))
+            if not text:
+                continue
+            if sent + len(text) > self.REPLAY_CHAR_CAP:
+                self._notify("session/update", {
+                    "sessionId": session_id,
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {
+                            "type": "text",
+                            "text": ("[history replay truncated; "
+                                     "the full conversation "
+                                     "still continues]")},
+                    },
+                })
+                return
+            sent += len(text)
+            self._notify("session/update", {
+                "sessionId": session_id,
+                "update": {
+                    "sessionUpdate": update_type,
+                    "content": {"type": "text", "text": text},
+                },
+            })
+
+    @staticmethod
+    def _message_text(content) -> str:
+        if isinstance(content, str):
+            return content
+        if not isinstance(content, list):
+            return ""
+        parts = []
+        for part in content:
+            if not isinstance(part, dict):
+                continue
+            if part.get("type") == "text" \
+                    and isinstance(part.get("text"), str):
+                parts.append(part["text"])
+            elif part.get("type") == "image":
+                from styx_harness.vision import image_placeholder
+
+                parts.append(image_placeholder(part))
+        return "\n".join(parts)
 
     def _session_cancel(self, params: dict) -> None:
         session_id = params.get("sessionId")
@@ -440,6 +614,11 @@ class AcpServer:
             config = load_config(args)
         if hasattr(config, "workspace"):
             config.workspace = cwd
+        if getattr(config, "data_dir", ""):
+            # Pin the store to an absolute path: a relative
+            # data_dir would silently move if the server process
+            # cwd differed between restarts, splitting sessions.
+            config.data_dir = os.path.abspath(config.data_dir)
         return config
 
     def _emit_chunk(self, session_id: str, text: str) -> None:
@@ -468,20 +647,89 @@ class AcpServer:
                 detail)
 
         outcome = None  # ("result", dict) or ("error", code, msg)
+        previous = None
         try:
             from styx_harness.cli import make_runtime
 
             config = self._make_config(session.cwd)
-            runtime, _sessions, _memory = make_runtime(
-                config, task, self._mock_script, interactive=False,
-                approval_callback=approval_callback)
+            # The ACP session id is the persisted Styx session id.
+            # Continuation mirrors CLI `sessions resume` and the
+            # desktop composer: load the stored record first,
+            # repair any interrupted tool batch, and hand prior
+            # messages to run() as the conversation this prompt
+            # continues. Loaded before make_runtime so a
+            # construction failure can restore the record it
+            # blanks under the resumed id.
+            config.session_id = session.id
+            prior_messages = None
+            record, unreadable = self._load_stored_session(
+                session.cwd, session.id, config=config)
+            if unreadable:
+                raise RuntimeError(
+                    "stored session record is unreadable; "
+                    "refusing to overwrite its history")
+            if record is not None and record.get("messages"):
+                from styx_harness.sessions.manager import (
+                    repair_messages)
+
+                repaired, _repairs = repair_messages(
+                    record.get("messages"))
+                # A history that repairs to nothing, or carries no
+                # system message, cannot continue as-is (run()
+                # would skip context assembly and the system
+                # prompt); start fresh under the same id instead.
+                if repaired and any(
+                        m.get("role") == "system"
+                        for m in repaired):
+                    previous = record
+                    prior_messages = repaired
+            try:
+                runtime, _sessions, _memory = make_runtime(
+                    config, task, self._mock_script,
+                    interactive=False,
+                    approval_callback=approval_callback)
+            except Exception:
+                if previous is not None:
+                    try:
+                        from styx_harness.sessions.manager import (
+                            SessionManager)
+
+                        SessionManager(config.data_dir).save(
+                            previous)
+                    except Exception:
+                        pass
+                raise
+            if previous is not None:
+                previous["status"] = "running"
+                previous["last_task"] = task
+                previous["turns"] = int(
+                    previous.get("turns", 1) or 1) + 1
+                # Exact approvals never carry over: the client
+                # granted allow_once, and the stored set also
+                # includes auto-approved actions. Clear it so the
+                # record is not misleading during the run.
+                previous["approved_hashes"] = []
+                previous["acp_cwd"] = session.cwd
+                runtime.session = previous
+                runtime._started = True
+                from styx_harness.sessions.manager import (
+                    SessionManager)
+
+                SessionManager(config.data_dir).save(previous)
+            else:
+                runtime.session["acp_cwd"] = session.cwd
             with session.lock:
                 session.runtime = runtime
                 cancel_now = session.cancel_requested
             if cancel_now:
                 runtime.cancel()
             runtime.stream_callback = on_delta
-            result = runtime.run(images=images)
+            if prior_messages is not None:
+                result = runtime.run(task=task,
+                                     messages=prior_messages,
+                                     images=images)
+            else:
+                result = runtime.run(images=images)
             status = result.get("status", "stopped")
             summary = str(result.get("summary", "") or "")
             if not streamed["any"] and summary:

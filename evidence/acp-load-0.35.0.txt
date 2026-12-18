@@ -1,0 +1,15 @@
+Styx 0.35.0 ACP session/load evidence (real subprocess, mock provider)
+>>> {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1, "clientCapabilities": {}}}
+<<< {"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": true, "promptCapabilities": {"image": true, "audio": false, "embeddedContext": false}}, "agentInfo": {"name": "styx", "title": "Styx", "version": "0.35.0"}, "authMethods": []}}
+>>> {"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {"cwd": "/tmp/tmpf29_76cb/ws", "mcpServers": []}}
+<<< {"jsonrpc": "2.0", "id": 2, "result": {"sessionId": "8c7bc6cd12ad4eefbcd86768bd9de68b"}}
+>>> {"jsonrpc": "2.0", "id": 3, "method": "session/prompt", "params": {"sessionId": "8c7bc6cd12ad4eefbcd86768bd9de68b", "prompt": [{"type": "text", "text": "Say hello"}]}}
+<<< {"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "8c7bc6cd12ad4eefbcd86768bd9de68b", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Hello from mock."}}}}
+<<< {"jsonrpc": "2.0", "id": 3, "result": {"stopReason": "end_turn"}}
+>>> {"jsonrpc": "2.0", "id": 4, "method": "session/load", "params": {"sessionId": "8c7bc6cd12ad4eefbcd86768bd9de68b", "cwd": "/tmp/tmpf29_76cb/ws", "mcpServers": []}}
+<<< {"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "8c7bc6cd12ad4eefbcd86768bd9de68b", "update": {"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": "Say hello"}}}}
+<<< {"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "8c7bc6cd12ad4eefbcd86768bd9de68b", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Hello from mock."}}}}
+<<< {"jsonrpc": "2.0", "id": 4, "result": {}}
+>>> {"jsonrpc": "2.0", "id": 5, "method": "session/prompt", "params": {"sessionId": "8c7bc6cd12ad4eefbcd86768bd9de68b", "prompt": [{"type": "text", "text": "And again"}]}}
+<<< {"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "8c7bc6cd12ad4eefbcd86768bd9de68b", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Hello from mock."}}}}
+<<< {"jsonrpc": "2.0", "id": 5, "result": {"stopReason": "end_turn"}}

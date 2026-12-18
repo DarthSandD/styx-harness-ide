@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.35.0
+
+- ACP sessions are now real conversations: the ACP session id is
+  the persisted Styx session id, prompts in one session continue
+  the same conversation (prior messages carried over, interrupted
+  tool batches repaired, like CLI `sessions resume`), and
+  `session/load` is implemented (`loadSession: true`): it replays
+  the stored user/agent text as `session/update` chunks, then the
+  next prompt continues the conversation, so an editor restart
+  can reopen a session by id. A session created through ACP only
+  loads with the same `cwd` it was created in; unknown, malformed,
+  or aliasing ids are refused, and an unreadable record errors
+  instead of being overwritten.
+- Honest limits: replay is text only (tool calls/results are not
+  re-emitted, images replay as a named placeholder, replay is
+  capped at 200k characters), exact approvals never carry over
+  between prompts or across a load (an identical action asks
+  again), and one writer per session (concurrent processes on
+  the same id race last-writer-wins, as with CLI resume).
+
 ## 0.34.0
 
 - Desktop Teams panel: roster with roles, shared tasks with

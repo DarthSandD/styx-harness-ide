@@ -101,6 +101,23 @@ class ExplodingProvider:
         raise RuntimeError("provider route exploded")
 
 
+class RecordingProvider:
+    """Records the message list of every call; finishes at once."""
+
+    name = "mock"
+
+    def __init__(self):
+        self.calls = []
+
+    def complete(self, messages, tools=None, on_text_delta=None):
+        self.calls.append(
+            [(m.get("role"), m.get("content"))
+             for m in messages if isinstance(m, dict)])
+        return AssistantTurn(
+            text="Answer %d." % len(self.calls),
+            finish_reason="stop", model="mock")
+
+
 def selected(option_id):
     return lambda params: {"outcome": {"outcome": "selected",
                                        "optionId": option_id}}
@@ -228,7 +245,7 @@ class TestAcpProtocol(unittest.TestCase):
         result = response["result"]
         self.assertEqual(result["protocolVersion"], 1)
         self.assertEqual(result["agentCapabilities"], {
-            "loadSession": False,
+            "loadSession": True,
             "promptCapabilities": {"image": True, "audio": False,
                                    "embeddedContext": False}})
         self.assertEqual(result["agentInfo"], {
@@ -296,7 +313,7 @@ class TestAcpProtocol(unittest.TestCase):
 
     def test_unknown_method_and_notification_ignored(self):
         client = AcpClient(self, mock_script=TEXT_SCRIPT)
-        response = client.request(7, "session/load",
+        response = client.request(7, "bogus/method",
                                   {"sessionId": "x"})
         self.assertEqual(response["error"]["code"], -32601)
         client.send({"jsonrpc": "2.0", "method": "bogus/notify",
@@ -439,6 +456,151 @@ class TestAcpCancel(unittest.TestCase):
             description="first prompt response")
         self.assertEqual(response["result"]["stopReason"],
                          "cancelled")
+
+
+class TestAcpLoadSession(unittest.TestCase):
+    """Stage 40: multi-turn carry-over and session/load replay."""
+
+    def _load(self, client, request_id, session_id, cwd=None):
+        return client.request(request_id, "session/load", {
+            "sessionId": session_id,
+            "cwd": cwd or client.workspace, "mcpServers": []})
+
+    def _replayed(self, client, session_id):
+        return [(m["params"]["update"]["sessionUpdate"],
+                 m["params"]["update"]["content"]["text"])
+                for m in client.messages
+                if m.get("method") == "session/update"
+                and m["params"]["sessionId"] == session_id]
+
+    def test_second_prompt_continues_conversation(self):
+        provider = RecordingProvider()
+        client = AcpClient(self, mock_script=provider)
+        client.initialize()
+        session_id = client.new_session()
+        client.prompt(3, session_id, "first question")
+        client.prompt(4, session_id, "second question")
+        self.assertEqual(len(provider.calls), 2)
+        second = provider.calls[1]
+        texts = [content for _role, content in second
+                 if isinstance(content, str)]
+        # Prior user turn and answer are in the second call, and
+        # the new prompt appears exactly once.
+        self.assertIn("first question", texts)
+        self.assertIn("Answer 1.", texts)
+        self.assertEqual(texts.count("second question"), 1)
+        # The persisted record lives under the ACP session id.
+        record_path = os.path.join(
+            client.tmp.name, "data", "sessions",
+            session_id + ".json")
+        with open(record_path) as handle:
+            record = json.load(handle)
+        self.assertEqual(record["id"], session_id)
+        self.assertEqual(record["acp_cwd"], client.workspace)
+        self.assertEqual(record["turns"], 2)
+
+    def test_load_replays_history_then_continues(self):
+        provider = RecordingProvider()
+        client = AcpClient(self, mock_script=provider)
+        client.initialize()
+        session_id = client.new_session()
+        client.prompt(3, session_id, "remember this")
+        client.messages.clear()
+        response = self._load(client, 4, session_id)
+        self.assertEqual(response["result"], {})
+        replayed = self._replayed(client, session_id)
+        self.assertIn(("user_message_chunk", "remember this"),
+                      replayed)
+        self.assertIn(("agent_message_chunk", "Answer 1."),
+                      replayed)
+        # No system prompt leaks into the replay.
+        self.assertFalse(any("system" in kind
+                             for kind, _text in replayed))
+        # The next prompt continues the loaded conversation.
+        client.prompt(5, session_id, "follow up")
+        texts = [content for _role, content in provider.calls[-1]
+                 if isinstance(content, str)]
+        self.assertIn("remember this", texts)
+        self.assertEqual(texts.count("follow up"), 1)
+
+    def test_load_in_fresh_server_process_state(self):
+        # A new AcpServer over the same data dir (editor restart)
+        # loads the session by id alone.
+        provider = RecordingProvider()
+        client = AcpClient(self, mock_script=provider)
+        client.initialize()
+        session_id = client.new_session()
+        client.prompt(3, session_id, "before restart")
+        client.close()
+        client2 = AcpClient(self, mock_script=provider)
+        # Point the second client at the first client's store.
+        client2.tmp = client.tmp
+        client2.workspace = client.workspace
+        # Rebuild its server with the shared data dir.
+        client2.close()
+        reader, writer = QueueReader(), QueueWriter()
+        tmp = client.tmp.name
+
+        def config_factory(cwd):
+            config = StyxConfig(
+                workspace=cwd,
+                data_dir=os.path.join(tmp, "data"),
+                provider="mock", permission_mode="ask",
+                checkpoints=False, skills_enabled=False,
+                mcp_enabled=False, plugins_enabled=False)
+            config.styx_home = os.path.join(tmp, "home")
+            return config
+
+        server = AcpServer(
+            stdin=reader, stdout=writer, stderr=io.StringIO(),
+            config_factory=config_factory, mock_script=provider)
+        thread = threading.Thread(target=server.serve, daemon=True)
+        thread.start()
+        self.addCleanup(lambda: (reader.close(),
+                                 thread.join(timeout=10)))
+        client2.reader, client2.writer = reader, writer
+        client2.server, client2.thread = server, thread
+        client2.messages = []
+        client2.initialize()
+        response = self._load(client2, 4, session_id)
+        self.assertEqual(response["result"], {})
+        replayed = self._replayed(client2, session_id)
+        self.assertIn(("user_message_chunk", "before restart"),
+                      replayed)
+
+    def test_load_unknown_and_invalid_ids(self):
+        client = AcpClient(self, mock_script=TEXT_SCRIPT)
+        client.initialize()
+        response = self._load(client, 3, "0" * 32)
+        self.assertEqual(response["error"]["code"], -32602)
+        for request_id, bad in enumerate(
+                ("../escape", "a/b", "a b", "", "x" * 129), start=4):
+            response = self._load(client, request_id, bad)
+            self.assertEqual(response["error"]["code"], -32602, bad)
+
+    def test_load_rejects_different_cwd(self):
+        provider = RecordingProvider()
+        client = AcpClient(self, mock_script=provider)
+        client.initialize()
+        session_id = client.new_session()
+        client.prompt(3, session_id, "here")
+        other = os.path.join(client.tmp.name, "other")
+        os.makedirs(other)
+        response = self._load(client, 4, session_id, cwd=other)
+        self.assertEqual(response["error"]["code"], -32602)
+
+    def test_approval_reasks_on_next_turn(self):
+        # allow_once in turn 1 must not silently cover turn 2:
+        # the same write asks again.
+        client = AcpClient(
+            self, mock_script=WRITE_SCRIPT,
+            permission_responder=selected("allow_once"))
+        client.initialize()
+        session_id = client.new_session()
+        client.prompt(3, session_id, "write a.txt")
+        self.assertEqual(len(client.permission_requests), 1)
+        client.prompt(4, session_id, "write a.txt again")
+        self.assertEqual(len(client.permission_requests), 2)
 
 
 class TestAcpCli(unittest.TestCase):

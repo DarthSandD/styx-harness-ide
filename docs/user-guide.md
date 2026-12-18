@@ -648,17 +648,29 @@ denied. Permission modes still apply first: in `trusted` mode
 medium-risk actions auto-approve as usual, and in `observe` or
 `plan` mode mutations stay blocked.
 
-Honest limits: text prompt blocks only (image, audio, and
-embedded context are reported as unsupported capabilities, and
-non-text blocks in a prompt are ignored); no `session/load`, so
-sessions live only while the server process runs; each prompt
-runs as a fresh Styx task in the session workspace, so
-conversation history is not carried between prompts yet; and
-`mcpServers` sent with `session/new` are accepted but not wired,
-because Styx uses its own MCP configuration. One prompt runs at
-a time per session. A prompt that stops for a reason other than
-finishing or cancellation returns a JSON-RPC error with the
-reason instead of a fake success.
+The ACP session id is the persisted Styx session id. Prompts in
+one session continue the same conversation (prior messages
+carried over, interrupted tool batches repaired, like CLI
+`sessions resume`), and `session/load` replays a stored
+session's user/agent text as `session/update` chunks before
+replying, then continues it on the next prompt, so an editor
+restart can reopen the conversation by id. A session created
+through ACP only loads with the same `cwd` it was created in.
+
+Honest limits: text and image prompt blocks only (audio and
+embedded context are unsupported); replay is text only (tool
+calls and results are not re-emitted, images replay as a named
+placeholder, replay is capped and synthetic context messages
+such as compaction summaries replay as user text); exact
+approvals never carry over between prompts or across a load, so
+an identical action asks again; one writer per session (two
+processes continuing the same id race last-writer-wins); and
+`mcpServers` sent with `session/new`/`session/load` are
+accepted but not wired, because Styx uses its own MCP
+configuration. One prompt runs at a time per session. A prompt
+that stops for a reason other than finishing or cancellation
+returns a JSON-RPC error with the reason instead of a fake
+success.
 
 ## Desktop
 
@@ -704,9 +716,9 @@ switching, and gateway and cron status.
 
 ## Known limits
 
-- ACP (`styx acp`) is text prompts only, with no session/load,
-  no conversation history carried between prompts, and client
-  `mcpServers` accepted but not wired.
+- ACP (`styx acp`) replays text only on `session/load` (no tool
+  call/result updates), and client `mcpServers` are accepted but
+  not wired.
 - Mid-turn steering is full-screen only; the line REPL cannot
   accept input while a turn runs.
 - WhatsApp template messages (outside Meta's 24-hour window)
