@@ -84,7 +84,7 @@ jobs:
           # Replay the demo session from the event log.
           ./styx demo --workspace "$WORK/ws2" --data-dir "$WORK/data2" \
             > "$WORK/demo.txt"
-          SESSION="$(grep -o 'Session: [a-f0-9]*' "$WORK/demo.txt" | head -1 | cut -d' ' -f2)"
+          SESSION="$(grep -o 'session [a-f0-9]*' "$WORK/demo.txt" | head -1 | cut -d' ' -f2)"
           test -n "$SESSION"
           ./styx sessions replay "$SESSION" --data-dir "$WORK/data2" \
             > "$WORK/replay.txt"
