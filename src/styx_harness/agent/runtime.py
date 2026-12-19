@@ -265,6 +265,11 @@ class AgentRuntime:
         # and never propagate to child runtimes.
         self._steer_lock = threading.Lock()
         self._steer_queue: list[str] = []
+        # PreToolUse additionalContext waiting for its tool outcome,
+        # keyed by tool_call_id (every PreToolUse site supplies one).
+        # Popped in _record_tool_outcome; bounded so a call that
+        # never records an outcome cannot grow it without limit.
+        self._pending_hook_context: dict[str, list[str]] = {}
         self._legacy_call_counter = 0
         self._repeat_signature = ""
         self._repeat_count = 0
@@ -1492,13 +1497,77 @@ class AgentRuntime:
             self._record({"type": "hook_error", "event": event,
                           "error": redact_text(str(exc))})
             return None
+        contexts = list(getattr(result, "additional_context", []) or [])
+        system_messages = list(
+            getattr(result, "system_messages", []) or [])
         entry = {"type": "hook", "event": event,
                  "tool": full.get("tool_name", ""),
                  "decision": result.decision,
-                 "reason": redact_text(result.reason or "")}
+                 "reason": redact_text(result.reason or ""),
+                 # Counts only: the text itself rides in the injected
+                 # message / tool result (redacted there), so the
+                 # hook entry does not duplicate up to 30k chars.
+                 "additional_context_count": len(contexts),
+                 "additional_context_chars": sum(
+                     len(item) for item in contexts),
+                 "system_message_count": len(system_messages),
+                 "system_message_chars": sum(
+                     len(item) for item in system_messages)}
         self._append_event("hook", entry)
         self._record(entry)
+        # systemMessage is for the user, not the model: surface it
+        # through the record/emit path (history, audit, UI callback)
+        # and never inject it into the conversation.
+        for message in system_messages:
+            self._record({"type": "hook_system_message",
+                          "event": event,
+                          "text": redact_text(message)})
+        # PreToolUse context reaches the model with the tool result.
+        # Stash it here, centrally, so every PreToolUse site is
+        # covered without per-site plumbing. A denying hook's
+        # context is not stashed: the deny reason already reaches
+        # the model as the tool error.
+        if event == "PreToolUse" and contexts \
+                and result.decision != "deny":
+            call_id = str(full.get("tool_call_id") or "")
+            if call_id:
+                if len(self._pending_hook_context) >= 128 \
+                        and call_id not in self._pending_hook_context:
+                    self._pending_hook_context.pop(
+                        next(iter(self._pending_hook_context)), None)
+                self._pending_hook_context.setdefault(
+                    call_id, []).extend(contexts)
         return result
+
+    @staticmethod
+    def _hook_context_label(event: str, text: str) -> str:
+        # Same labelling grammar as peer messages: say where the
+        # text came from and that it is neither user nor model
+        # input. Hooks are user-configured deterministic code.
+        return ("[Hook additional context from %s. This comes from "
+                "a user-configured hook, not from the user or the "
+                "model.]\n%s" % (event, redact_text(text)))
+
+    def _inject_hook_context(self, messages: list[dict], event: str,
+                             result) -> int:
+        """Append a hook event's additionalContext as user messages.
+
+        Mirrors steer/peer delivery: a labelled user-role message
+        plus a user_message event, so session persistence and
+        resume replay project it exactly once. A denied event
+        injects nothing. Returns the number injected; the caller
+        syncs the session.
+        """
+        if result is None or result.decision == "deny":
+            return 0
+        contexts = list(getattr(result, "additional_context", []) or [])
+        for text in contexts:
+            labelled = self._hook_context_label(event, text)
+            messages.append({"role": "user", "content": labelled})
+            self._append_event("user_message", {
+                "content": labelled, "text": labelled,
+                "hook_event": event, "hook_context": True})
+        return len(contexts)
 
     def _rule_decision(self, tool_name: str, subject: str):
         if self.rules is None:
@@ -3664,6 +3733,27 @@ class AgentRuntime:
                 + note)
             normalized["metadata"] = dict(normalized.get("metadata") or {})
             normalized["metadata"]["post_tool_hook"] = note
+        # Hook additionalContext rides in the tool result metadata
+        # the model sees, labelled by event. PreToolUse context was
+        # stashed when the hook ran; PostToolUse context attaches
+        # even when the hook denied, because the tool already ran.
+        # Neither flips the ok/error status.
+        labelled_context = [
+            {"event": "PreToolUse",
+             "text": self._hook_context_label("PreToolUse", text)}
+            for text in self._pending_hook_context.pop(call["id"], [])]
+        if hook is not None:
+            labelled_context.extend(
+                {"event": "PostToolUse",
+                 "text": self._hook_context_label("PostToolUse", text)}
+                for text in (getattr(hook, "additional_context", [])
+                             or []))
+        if labelled_context:
+            normalized = dict(normalized)
+            normalized["metadata"] = dict(
+                normalized.get("metadata") or {})
+            normalized["metadata"]["hook_additional_context"] = \
+                labelled_context
         self.tools_used[name] = self.tools_used.get(name, 0) + 1
         content = self._result_content(normalized)
         self._append_event("tool_result", {
@@ -3903,6 +3993,7 @@ class AgentRuntime:
         # resumable session (repair_messages fills any tool
         # results the crash ate).
         self._sync_session(messages)
+        session_hook = None
         if not self._started:
             self._started = True
             self._append_event("session_started", {
@@ -3919,7 +4010,8 @@ class AgentRuntime:
             # session_started carries the task; replay projects it as
             # the first user message, so no duplicate user_message here.
             self._record({"type": "session_started", "task": task})
-            self._run_hooks("SessionStart", {"task": task})
+            session_hook = self._run_hooks("SessionStart",
+                                           {"task": task})
             # Curator telemetry: skills in this session index count
             # as loaded. Root sessions only, so children do not
             # inflate usage.
@@ -3934,10 +4026,29 @@ class AgentRuntime:
                 self._snapshot_checkpoint("session start")
         prompt_hook = self._run_hooks("UserPromptSubmit", {"prompt": task})
         if prompt_hook is not None and prompt_hook.decision == "deny":
+            # A denied prompt injects no hook context at all: not
+            # its own, and not SessionStart's either, so a blocked
+            # first prompt leaves no hook text in the session.
             return self._finish(
                 "stopped: prompt blocked by hook: %s"
                 % (prompt_hook.reason or "denied"),
                 "stopped", "session_stopped", messages)
+        # Hook additionalContext, SessionStart before
+        # UserPromptSubmit, as labelled user messages before the
+        # first provider call. Each event's own deny suppresses its
+        # context (SessionStart deny still does not stop the run,
+        # matching prior behavior). Synced now so the injected
+        # messages persist and replay exactly once on resume; a
+        # resumed runtime runs SessionStart again, as before, and
+        # may inject fresh context then.
+        injected = self._inject_hook_context(messages, "SessionStart",
+                                             session_hook)
+        injected += self._inject_hook_context(messages,
+                                              "UserPromptSubmit",
+                                              prompt_hook)
+        if injected:
+            self.state.messages = messages
+            self._sync_session(messages)
         while True:
             if self.cancelled:
                 return self._finish("cancelled by user", "stopped", "session_stopped", messages)
@@ -4120,6 +4231,10 @@ class AgentRuntime:
         self.state.messages = messages
         if self.checkpoints is not None and self.checkpoint_ids:
             self._snapshot_checkpoint("session end")
+        # Stop/SessionEnd additionalContext is collected and
+        # recorded (counts in the hook entry) but not injected:
+        # there is no next turn in this run to receive it.
+        # systemMessage from these events still surfaces to the user.
         self._run_hooks("Stop", {"status": status, "summary": summary})
         self._run_hooks("SessionEnd", {"status": status})
         self.state.status = status

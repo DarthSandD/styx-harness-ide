@@ -1,5 +1,43 @@
 # Changelog
 
+## 0.40.0
+
+- Hook `additionalContext` and `systemMessage`: a hook may now
+  return context for the model under
+  `hookSpecificOutput.additionalContext` (a top-level
+  `additionalContext` is also accepted; both are collected,
+  hook-specific first) and a top-level `systemMessage` for the
+  user. Command hooks (stdout JSON, including an exit-2 deny body)
+  and callable hooks share one parser. A `hookSpecificOutput`
+  naming a different event is ignored with a warning while
+  top-level `decision`/`reason` still apply; non-string or empty
+  values are dropped with a warning, never a crash. Context from
+  all matching hooks accumulates in hook order, terminal control
+  characters are stripped (newline and tab kept), and text is
+  capped at 10,000 chars per hook and 30,000 per event with a
+  truncation marker. Injection is labelled as user-configured
+  hook output, following the peer-message grammar:
+  `SessionStart` then `UserPromptSubmit` context arrives as
+  labelled user messages before the first provider call and
+  persists/replays like a steer; `PreToolUse` context is stashed
+  by tool call id and rides in that tool result's
+  `hook_additional_context` metadata beside `PostToolUse`
+  context, without flipping ok/error status. A denied prompt
+  injects no context (not even `SessionStart`'s); `PostToolUse`
+  context still attaches on deny because the tool already ran;
+  a denying `PreToolUse` hook's context is not attached, since
+  its reason already reaches the model as the tool error.
+  `systemMessage` surfaces through the record/emit path and is
+  never injected. The hook event entry records context and
+  system-message counts/chars, not the text. Honest limits:
+  `updatedInput` and `permissionDecision` are not implemented
+  and are ignored if present (use `decision` to deny);
+  `Stop`/`SessionEnd` context is collected and recorded but not
+  injected, as there is no next turn; a resumed runtime runs
+  `SessionStart` again and may inject fresh context; very large
+  tool results can still truncate hook context under the
+  existing output cap.
+
 ## 0.39.0
 
 - MCP prompts as skills: servers that offer MCP prompts now

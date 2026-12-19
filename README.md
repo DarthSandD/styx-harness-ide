@@ -143,8 +143,8 @@ First run is local-only: the desktop defaults to the offline mock.
   (`workflow` tool, `styx workflow`, `/workflows`).
 - Skills with progressive disclosure, an MCP client (stdio and
   streamable HTTP, deferred schemas, scoped configuration), hooks
-  that can deny, and an instruction hierarchy with workspace trust
-  gating.
+  that can deny and inject labelled `additionalContext`, and an
+  instruction hierarchy with workspace trust gating.
 - Learning that stays visible and gated: bounded MEMORY.md and
   USER.md, background reflection, and skill proposals all stage in
   one approval inbox with provenance. Learning never grants

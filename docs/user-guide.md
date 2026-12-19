@@ -216,6 +216,42 @@ sandbox dial
 `--sandbox-required` to fail closed when no sandbox backend is
 available.
 
+### Hooks
+
+Hooks are user-configured commands (settings `hooks`, per event:
+`PreToolUse`, `PostToolUse`, `UserPromptSubmit`, `SessionStart`,
+`SessionEnd`, `Stop`) that receive a JSON payload on stdin. Exit 2
+denies with the stderr text as the reason; exit 0 may print a JSON
+object with `decision` (`allow` or `deny`) and `reason`. A hook may
+also return context for the model and a message for you:
+
+```json
+{
+  "systemMessage": "shown to you, never sent to the model",
+  "hookSpecificOutput": {
+    "hookEventName": "UserPromptSubmit",
+    "additionalContext": "facts the model should see"
+  }
+}
+```
+
+A top-level `additionalContext` is accepted too; when both forms
+are present both are collected. Context from all matching hooks
+accumulates in hook order, is stripped of terminal control
+characters, and is capped at 10,000 characters per hook and 30,000
+per event. It reaches the model labelled as hook output, never as
+your words: `SessionStart` and `UserPromptSubmit` context arrives
+as labelled messages before the first model call (session context
+first), and `PreToolUse` and `PostToolUse` context rides in the
+tool result. A denied prompt injects no context at all;
+`PostToolUse` context still attaches when that hook denies,
+because the tool already ran. `Stop` and `SessionEnd` context is
+recorded but not injected, since there is no next turn; their
+`systemMessage` still reaches you. A `hookSpecificOutput` naming a
+different event is ignored with a warning. `updatedInput` and
+`permissionDecision` are not implemented: if a hook returns them
+they are ignored, so use `decision` to deny.
+
 ## Advisor consult
 
 The root session can consult a second model for advice before a
