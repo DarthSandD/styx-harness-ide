@@ -68,7 +68,7 @@ table is checked against that help.
 | `styx cron add\|parse\|list\|show\|remove\|enable\|disable\|run-now\|tick\|daemon\|history` | Durable cron jobs. |
 | `styx gateway telegram\|discord\|slack\|email\|signal\|whatsapp run\|status\|pair` | Messaging gateway. |
 | `styx recipe list\|show\|validate\|run` | Recipes and the deterministic DAG runner. |
-| `styx mcp list\|health\|tools` | MCP servers, health, deferred tools. |
+| `styx mcp list\|health\|tools` | MCP servers, health, deferred tools, and MCP prompt skills. |
 | `styx plugins list\|show` | Checksum-pinned code plugins and refusals. |
 | `styx workflow list\|show\|validate\|run\|resume` | Dynamic workflow runs. See Dynamic workflows below. |
 | `styx browser status\|check` | Browser tool readiness: executable or CDP endpoint found, without launching anything (`check` also probes an attached endpoint). |
@@ -103,7 +103,17 @@ list matches. `/help` and `/commands` list everything.
 - `/permissions`, `/config`: mode, rules, and settings provenance.
 - `/skills [name|inbox]`, `/memory`, `/inbox [show|approve|reject
   <id>]`, `/learn <src>`, `/journey`, `/search <q>`, `/reflect`:
-  the learning plane.
+  the learning plane. MCP prompts list beside local skills as
+  `mcp__<server>__<prompt>`.
+- `/mcp__<server>__<prompt> [args]`: load an MCP prompt as a
+  skill and send it as your message. Arguments are `key=value`
+  or positional in declaration order; a missing required
+  argument errors before anything is fetched. The fetched text
+  is shown first and labelled untrusted external content. The
+  model can load the same prompt through the skill tool, but
+  that path needs exact human approval before fetching, like
+  `mcp_call`, and a permission deny rule blocks both paths.
+  Servers without prompts support simply contribute none.
 - `/agents`, `/background`, `/profile`, `/cron`, `/recipes`,
   `/gateway`, `/plugins`, `/mcp`: status views.
 - `/compact`: compact the conversation now, with re-injection.

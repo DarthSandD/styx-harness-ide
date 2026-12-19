@@ -879,6 +879,10 @@ def cmd_mcp(args) -> int:
                 print("%s  [%s/%s] tools: %s" % (
                     row["name"], row["scope"], row["transport"],
                     ", ".join(row["tools"]) or "none"))
+                if row.get("prompts"):
+                    print("    prompts (skills): %s" % ", ".join(
+                        "mcp__%s__%s" % (row["name"], prompt)
+                        for prompt in row["prompts"]))
                 limits = []
                 if row["allow_tools"]:
                     limits.append("allow %s"
@@ -897,13 +901,18 @@ def cmd_mcp(args) -> int:
             return 0
         if args.action == "tools":
             index = registry.tool_index()
-            if not index:
+            prompts = registry.prompt_index()
+            if not index and not prompts:
                 print("no MCP tools available")
                 return 0
             for server, tool, description in index:
                 print("%s/%s: %s" % (server, tool, description))
+            for server, prompt, description, arguments in prompts:
+                print("mcp__%s__%s: %s (MCP prompt skill)"
+                      % (server, prompt, description))
             print("Schemas are deferred: tool_search loads one, "
-                  "mcp_call needs exact approval.")
+                  "mcp_call needs exact approval. MCP prompts "
+                  "invoke as /mcp__<server>__<prompt> in the REPL.")
             return 0
         if args.action == "health":
             rows = registry.health()

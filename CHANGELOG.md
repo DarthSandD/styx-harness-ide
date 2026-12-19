@@ -1,5 +1,37 @@
 # Changelog
 
+## 0.39.0
+
+- MCP prompts as skills: servers that offer MCP prompts now
+  surface each one beside local skills as
+  `mcp__<server>__<prompt>`. The session prompt lists names,
+  descriptions, and declared arguments only; the body is fetched
+  with `prompts/get` on invocation, never at session start.
+  Typing `/mcp__<server>__<prompt> [args]` in the line REPL or
+  full-screen TUI loads the prompt, shows it, and sends it as
+  your message; arguments parse as `key=value` or positional in
+  declaration order, and a missing required argument errors
+  before any fetch. The model can load one through the skill
+  tool with an `arguments` object, gated exactly like
+  `mcp_call`: granular permission rules by server, prompt, and
+  arguments, then exact human approval before fetching, blocked
+  in observe/plan modes. A permission deny rule also blocks the
+  slash form. Prompt content is untrusted external data: it is
+  labelled as such, terminal control characters are stripped,
+  non-text blocks become visible placeholders, the per-server
+  rate limit and output cap apply, and it is never executed.
+  Servers without prompts support (no capability, or a
+  `prompts/list` error) simply have none; their tools still
+  work, and malformed prompt entries are skipped. `prompts/list`
+  pagination cursors are followed. `/skills`, `/mcp`,
+  `styx skills list|show`, and `styx mcp list|tools` list prompt
+  skills. Honest limits: project/local servers still require a
+  trusted workspace, so their prompts never register otherwise;
+  approval covers fetching the named prompt with the shown
+  arguments, the content itself is not previewed before a
+  model-initiated load; the desktop skills panel does not list
+  MCP prompts yet.
+
 ## 0.38.0
 
 - Full-screen TUI next-prompt ghost suggestions, mirroring the

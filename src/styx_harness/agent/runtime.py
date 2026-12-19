@@ -3252,12 +3252,68 @@ class AgentRuntime:
                 "error": "", "metadata": {"plugin": plugin_name,
                                           "tool": tool_name}}, "ok"
 
+    def _execute_mcp_prompt_skill(self, call: dict,
+                                  args: dict) -> tuple[dict, str]:
+        """Model-invoked MCP prompt: the mcp_call trust gate.
+
+        Arguments validate before approval (a malformed call never
+        prompts); granular MCP permission rules apply by server,
+        prompt name, and arguments; then exact human approval
+        bound to server, prompt, and arguments precedes the fetch,
+        so refused content is never retrieved or injected. A
+        permission rule allow is the only pre-authorization.
+        """
+        engine = self.context_engine
+        mode = self._permission_mode()
+        if mode in ("observe", "plan"):
+            return self._blocked_result(
+                "%s mode: MCP prompt loading is blocked" % mode), \
+                "blocked"
+        namespaced = str(args.get("name", "")).strip()
+        arguments = args.get("arguments")
+        if arguments is None:
+            arguments = {}
+        # ValueError propagates to the caller's error handling.
+        server, prompt, values = engine.mcp.prepare_prompt(
+            namespaced, arguments=arguments)
+        decision, rule = self._mcp_rule_decision(
+            server, prompt, values)
+        if decision == "deny":
+            return self._blocked_result(
+                "permission rule denied: %s" % rule), "blocked"
+        key = "mcp_prompt %s/%s %s" % (
+            server, prompt, _canonical_json(values))
+        if decision != "allow":
+            allowed, outcome = self._approve_exact(
+                call, key, "medium",
+                ["MCP prompt load (untrusted external content)"],
+                force=True)
+            if not allowed:
+                if outcome == "cancel":
+                    return self._blocked_result(
+                        "cancelled by user"), "cancel"
+                if outcome == "rejected":
+                    return self._blocked_result(
+                        "approval rejected for %s" % key), "rejected"
+                return self._blocked_result(
+                    "approval required for MCP prompt load; no "
+                    "approval callback"), "blocked"
+        body = engine.mcp.invoke_prompt(namespaced, arguments=values)
+        self._append_event("mcp_prompt", {"server": server,
+                                          "prompt": prompt})
+        return {"ok": True, "data": {"output": body},
+                "error": "", "metadata": {}}, "ok"
+
     def _execute_context_tool(self, call: dict) -> tuple[dict, str]:
         """Context tools: skill, tool_search, mcp_call, proposals, search.
 
         Skill, tool_search, and session_search are read-only
         (progressive disclosure and FTS5 search); session_search is
-        plan-safe. memory_propose and skill_propose only stage
+        plan-safe. An MCP prompt loaded through the skill tool
+        (mcp__server__prompt) is untrusted external content, so it
+        takes the mcp_call gate instead: permission rules, then
+        exact human approval before any fetch, blocked in
+        observe/plan modes. memory_propose and skill_propose only stage
         inbox proposals with provenance; they cannot write memory
         or skills or grant authority, and plan/observe modes block
         them. mcp_call is an external action: schema must be loaded
@@ -3289,6 +3345,8 @@ class AgentRuntime:
         try:
             if name == "skill":
                 skill_name = str(args.get("name", ""))
+                if skill_name.strip().startswith("mcp__"):
+                    return self._execute_mcp_prompt_skill(call, args)
                 body = engine.skills.invoke(skill_name)
                 skill = engine.skills.skills.get(skill_name.strip())
                 declared = list(getattr(skill, "declared_tools", [])

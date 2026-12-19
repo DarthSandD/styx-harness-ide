@@ -48,7 +48,7 @@ Usage:
   styx gateway signal run | status | pair
   styx gateway whatsapp run | status | pair
   styx recipe list | show <name> | validate <name> | run <name>
-  styx mcp list | health | tools
+  styx mcp list | health | tools   (tools also lists prompt skills)
   styx plugins list | show <name>
   styx marketplace list | search <query> | install <name[@version]> | remove <name> | verify [name]
   styx context --workspace ./workspace
@@ -2377,7 +2377,9 @@ def cmd_skills(args) -> int:
             print("Warning: %s" % warning, file=sys.stderr)
         if action == "list":
             telemetry = store.telemetry()["skills"]
-            if not engine.skills.skills and not store.archived_skill_names():
+            if not engine.skills.skills \
+                    and not engine.mcp.prompt_index() \
+                    and not store.archived_skill_names():
                 print("no skills discovered")
                 return 0
             for name in engine.skills.names():
@@ -2392,14 +2394,24 @@ def cmd_skills(args) -> int:
                          int(record.get("invoked", 0)),
                          int(record.get("success", 0)),
                          int(record.get("failure", 0))))
+            for server, prompt, description, arguments in \
+                    engine.mcp.prompt_index():
+                print("mcp__%s__%s  [mcp:%s] %s (MCP prompt skill; "
+                      "invoke with /mcp__%s__%s in the REPL)"
+                      % (server, prompt, server, description[:100],
+                         server, prompt))
             for name in store.archived_skill_names():
                 print("%s  [archived] restorable with: "
                       "styx skills restore %s" % (name, name))
             return 0
         if action == "show":
             try:
-                print(engine.skills.invoke(args.name))
-            except ValueError as exc:
+                if (args.name or "").startswith("mcp__"):
+                    print(fetch_mcp_prompt(
+                        engine, _permission_rules(config), args.name))
+                else:
+                    print(engine.skills.invoke(args.name))
+            except Exception as exc:
                 print("Styx: %s" % exc, file=sys.stderr)
                 return 1
             return 0
@@ -3013,8 +3025,13 @@ SLASH_HELP = """Slash commands:
   /rewind [n] [both|code|conversation|summary]
                  picker, or restore code and/or conversation
   /context       context budget by category (estimates)
-  /skills        list skills; /skills <name> shows one body;
-                 /skills inbox lists skill proposals
+  /skills        list skills (including MCP prompts); /skills
+                 <name> shows one body; /skills inbox lists
+                 skill proposals
+  /mcp__<server>__<prompt> [args]
+                 load an MCP prompt as a skill and send it as
+                 your message (args: key=value or positional;
+                 content is untrusted external data)
   /memory        show bounded memory and pending proposals
   /inbox         learning inbox; /inbox show|approve|reject <id>
   /learn <src>   distil a file, URL, or session into a skill proposal
@@ -3030,7 +3047,7 @@ SLASH_HELP = """Slash commands:
   /gateway       gateway status (telegram, discord, slack,
                  email, signal, whatsapp)
   /plugins       list code plugins and refusals
-  /mcp           list MCP servers and deferred tools
+  /mcp           list MCP servers, deferred tools, and prompts
   /model [name]  show provider and model, or switch model mid-session
   /image <path>  attach an image to your next message
                  (repeatable; /image clear drops attachments)
@@ -3075,19 +3092,73 @@ SLASH_COMMANDS = [
     ("/agents", "subagent profiles"), ("/background", "background sessions"),
     ("/profile", "active isolated profile"), ("/cron", "cron jobs"),
     ("/recipes", "recipes"), ("/gateway", "gateway status"),
-    ("/plugins", "code plugins"), ("/mcp", "MCP servers and tools"),
+    ("/plugins", "code plugins"), ("/mcp", "MCP servers, tools, prompts"),
     ("/exit", "leave the REPL"),
 ]
 
 
-def render_slash_palette(prefix: str = "") -> str:
-    rows = [(name, desc) for name, desc in SLASH_COMMANDS
+def mcp_prompt_slash_commands(engine) -> list:
+    """Dynamic slash rows for MCP prompts, beside local skills."""
+    if engine is None:
+        return []
+    rows = []
+    for server, prompt, description, arguments in \
+            engine.mcp.prompt_index():
+        args = " ".join(
+            arg["name"] + ("" if arg.get("required") else "?")
+            for arg in arguments)
+        rows.append((
+            "/mcp__%s__%s" % (server, prompt),
+            "MCP prompt skill%s: %s" % (
+                (" [" + args + "]") if args else "",
+                description or "load and send as your message")))
+    return rows
+
+
+def slash_commands_for(engine) -> list:
+    return SLASH_COMMANDS + mcp_prompt_slash_commands(engine)
+
+
+def render_slash_palette(prefix: str = "", commands=None) -> str:
+    rows = [(name, desc) for name, desc in (commands or SLASH_COMMANDS)
             if name.startswith(prefix)]
     if not rows:
         return "no slash command matches %s; /commands lists all" % prefix
     from styx_harness.tui import Theme, render_slash
 
     return render_slash(Theme(), rows)
+
+
+def _permission_rules(config):
+    loaded = getattr(config, "loaded_settings", None)
+    if loaded is None:
+        return None
+    from styx_harness.policy.rules import PermissionRules
+
+    return PermissionRules(
+        deny=[rule for rule, _scope in loaded.permissions.get("deny", [])],
+        ask=[rule for rule, _scope in loaded.permissions.get("ask", [])],
+        allow=[rule for rule, _scope
+               in loaded.permissions.get("allow", [])])
+
+
+def fetch_mcp_prompt(engine, rules, namespaced: str,
+                     argument_text: str = "") -> str:
+    """User-initiated MCP prompt load for slash/CLI surfaces.
+
+    The user typing the command is the approval, as in Claude
+    Code; a permission deny rule still blocks the fetch, and
+    argument validation runs before any fetch. Raises ValueError
+    or McpError with a printable message.
+    """
+    server, prompt, values = engine.mcp.prepare_prompt(
+        namespaced, argument_text=argument_text)
+    if rules is not None:
+        info = rules.explain_mcp(server, prompt, values)
+        if info.get("decision") == "deny":
+            raise ValueError(
+                "permission rule denied: %s" % info.get("rule"))
+    return engine.mcp.invoke_prompt(namespaced, arguments=values)
 
 
 def cmd_repl(args) -> int:
@@ -3111,6 +3182,9 @@ def cmd_repl(args) -> int:
 
     history_path = os.path.join(
         str(getattr(config, "styx_home", "") or ""), "repl_history")
+    # MCP prompts join the palette/completion as dynamic slash
+    # commands beside the static ones, on both surfaces.
+    slash_commands = slash_commands_for(runtime.context_engine)
     # Full-screen is opt-in (`styx tui` / `repl --fullscreen`); where
     # curses or a TTY is missing (Windows, pipes) the line REPL below
     # is the fallback and says so once.
@@ -3127,7 +3201,7 @@ def cmd_repl(args) -> int:
             mouse = getattr(args, "mouse", True) and \
                 os.environ.get("STYX_TUI_MOUSE", "").strip() != "0"
             app = FullscreenApp(
-                SLASH_COMMANDS,
+                slash_commands,
                 title="✳ Styx %s · %s/%s · %s" % (
                     __version__, config.provider,
                     config.effective_model() or "not set",
@@ -3181,7 +3255,7 @@ def cmd_repl(args) -> int:
     print(render_status(theme, format_status_line(config, runtime)))
     if session is None:
         print(render_hint(theme))
-        setup_readline([name for name, _ in SLASH_COMMANDS], history_path)
+        setup_readline([name for name, _ in slash_commands], history_path)
         spinner = Spinner(theme)
         streamer = StreamPrinter(theme, spinner=spinner)
         runtime.event_callback = make_event_printer(theme, spinner=spinner)
@@ -3301,10 +3375,15 @@ def cmd_repl(args) -> int:
             continue
         if session is not None:
             session.set_busy(True)
+        task_line = line
         if line.startswith("/"):
             parts = line.split(maxsplit=1)
-            command = parts[0].lower()
+            # Builtins are case-insensitive; MCP prompt names are
+            # case-sensitive, so keep the raw token for those.
+            raw_command = parts[0]
+            command = raw_command.lower()
             rest = parts[1] if len(parts) > 1 else ""
+            handled = True
             if command in ("/exit", "/quit"):
                 _close_repl()
                 return 0
@@ -3569,11 +3648,16 @@ def cmd_repl(args) -> int:
                             row["name"], row["scope"],
                             row["transport"],
                             ", ".join(row["tools"]) or "none"))
+                        if row.get("prompts"):
+                            print("  prompts (skills): %s" % ", ".join(
+                                "/mcp__%s__%s" % (row["name"], prompt)
+                                for prompt in row["prompts"]))
             elif command == "/status":
                 print(format_status_line(config, runtime, messages))
             elif command == "/commands":
                 print("Slash commands:")
-                print(render_slash_palette(rest.strip()))
+                print(render_slash_palette(rest.strip(),
+                                           slash_commands))
             elif command == "/model":
                 if not rest.strip():
                     print("Provider: %s  Model: %s"
@@ -3691,12 +3775,22 @@ def cmd_repl(args) -> int:
                 elif rest:
                     if engine is None:
                         print("context engine disabled")
+                    elif rest.startswith("mcp__"):
+                        name_parts = rest.split(maxsplit=1)
+                        try:
+                            print(fetch_mcp_prompt(
+                                engine, runtime.rules, name_parts[0],
+                                name_parts[1]
+                                if len(name_parts) > 1 else ""))
+                        except Exception as exc:
+                            print(exc)
                     else:
                         try:
                             print(engine.skills.invoke(rest))
                         except ValueError as exc:
                             print(exc)
-                elif engine is None or not engine.skills.skills:
+                elif engine is None or (not engine.skills.skills
+                                        and not engine.mcp.prompt_index()):
                     print("no skills discovered")
                 else:
                     telemetry = store.telemetry()["skills"]
@@ -3710,6 +3804,12 @@ def cmd_repl(args) -> int:
                                  skill.description[:100], loaded,
                                  record.get("state", "active"),
                                  int(record.get("invoked", 0))))
+                    for server, prompt, description, arguments in \
+                            engine.mcp.prompt_index():
+                        print("mcp__%s__%s  [mcp:%s] %s (invoke: "
+                              "/mcp__%s__%s)"
+                              % (server, prompt, server,
+                                 description[:100], server, prompt))
                     for name in store.archived_skill_names():
                         print("%s  [archived] /skills restore via CLI: "
                               "styx skills restore %s" % (name, name))
@@ -3867,21 +3967,44 @@ def cmd_repl(args) -> int:
                     else:
                         print("conversation already small; nothing "
                               "compacted")
+            elif raw_command.startswith("/mcp__"):
+                engine = runtime.context_engine
+                if engine is None:
+                    print("context engine disabled")
+                else:
+                    try:
+                        task_line = fetch_mcp_prompt(
+                            engine, runtime.rules,
+                            raw_command[1:], rest)
+                    except Exception as exc:
+                        print("mcp prompt: %s" % exc)
+                    else:
+                        # Show exactly what will be sent, then fall
+                        # through: the fetched prompt is the user
+                        # turn, like a Claude Code slash prompt.
+                        print(task_line)
+                        print(render_status(
+                            theme,
+                            "Loaded %s (untrusted external "
+                            "content); sending as your message."
+                            % raw_command[1:]))
+                        handled = False
             else:
-                matches = render_slash_palette(command)
+                matches = render_slash_palette(command, slash_commands)
                 if "no slash command matches" not in matches:
                     print("Slash commands matching %s:" % command)
                     print(matches)
                 else:
                     print("unknown command %s; /help lists commands" % command)
-            continue
+            if handled:
+                continue
         if spinner is not None:
             spinner.start()
         try:
             result = runtime.run(
                 ask_callback=session.ask if session is not None
                 else _ask_user_cli,
-                task=line, messages=messages,
+                task=task_line, messages=messages,
                 images=pending_images)
             pending_images = []
         except KeyboardInterrupt:
@@ -4352,7 +4475,7 @@ def build_parser() -> argparse.ArgumentParser:
     recipe_p.set_defaults(func=cmd_recipe)
 
     mcp_p = sub.add_parser(
-        "mcp", help="MCP servers: list, health, tools; serve exposes read-only Styx tools over MCP stdio")
+        "mcp", help="MCP servers: list, health, tools (incl. prompt skills); serve exposes read-only Styx tools over MCP stdio")
     _add_global_args(mcp_p, suppress=True)
     mcp_p.add_argument("action", choices=["list", "health", "tools", "serve"])
     mcp_p.set_defaults(func=cmd_mcp)
