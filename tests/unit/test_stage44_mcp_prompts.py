@@ -12,6 +12,7 @@ working tools; untrusted-workspace servers never register.
 import copy
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -137,6 +138,21 @@ def _write(path, text):
         handle.write(text)
 
 
+class _TmpDir:
+    """TemporaryDirectory that never raises on cleanup: on Windows
+    the fake MCP server may still hold files in the directory when
+    the with-block exits (registry stop runs as addCleanup, after),
+    and Python 3.10's ignore_cleanup_errors does not cover that."""
+
+    def __enter__(self):
+        self.path = tempfile.mkdtemp()
+        return self.path
+
+    def __exit__(self, *exc):
+        shutil.rmtree(self.path, ignore_errors=True)
+        return False
+
+
 class _RegistryCase(unittest.TestCase):
     def make_registry(self, tmp, mode="prompts", spec_extra=None,
                       scope="user", trusted=True, server_name="fake"):
@@ -161,7 +177,7 @@ class _RegistryCase(unittest.TestCase):
 
 class TestPromptListing(_RegistryCase):
     def test_list_namespacing_and_malformed_skipped(self):
-        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        with _TmpDir() as tmp:
             registry, _log = self.make_registry(tmp)
             self.assertEqual(registry.warnings, [])
             index = registry.prompt_index()
@@ -180,7 +196,7 @@ class TestPromptListing(_RegistryCase):
             self.assertEqual(row["prompts"], ["review", "plain", "big"])
 
     def test_pagination_cursor_followed(self):
-        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        with _TmpDir() as tmp:
             registry, log = self.make_registry(tmp, mode="paged")
             self.assertEqual(
                 [prompt for _s, prompt, _d, _a
@@ -189,7 +205,7 @@ class TestPromptListing(_RegistryCase):
             self.assertEqual(self.methods(log).count("prompts/list"), 2)
 
     def test_no_prompts_capability_skips_list_tools_work(self):
-        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        with _TmpDir() as tmp:
             registry, log = self.make_registry(tmp, mode="nocap")
             self.assertEqual(registry.prompt_index(), [])
             self.assertNotIn("prompts/list", self.methods(log))
@@ -201,7 +217,7 @@ class TestPromptListing(_RegistryCase):
             self.assertIn("echoed", json.dumps(result))
 
     def test_prompts_list_error_is_graceful_tools_work(self):
-        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        with _TmpDir() as tmp:
             registry, log = self.make_registry(tmp, mode="error")
             self.assertEqual(registry.warnings, [])
             self.assertEqual(registry.prompt_index(), [])
@@ -212,7 +228,7 @@ class TestPromptListing(_RegistryCase):
             self.assertIn("echoed", json.dumps(result))
 
     def test_untrusted_workspace_server_never_registers(self):
-        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        with _TmpDir() as tmp:
             registry, _log = self.make_registry(
                 tmp, scope="project", trusted=False)
             self.assertEqual(registry.servers, {})
@@ -223,7 +239,7 @@ class TestPromptListing(_RegistryCase):
 
 class TestPromptInvoke(_RegistryCase):
     def test_get_converts_messages_and_labels_untrusted(self):
-        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        with _TmpDir() as tmp:
             registry, _log = self.make_registry(tmp)
             text = registry.invoke_prompt(
                 "mcp__fake__review", "topic=ai tone=warm")
@@ -234,7 +250,7 @@ class TestPromptInvoke(_RegistryCase):
             self.assertIn("assistant:\nReady.", text)
 
     def test_positional_and_optional_arguments(self):
-        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        with _TmpDir() as tmp:
             registry, _log = self.make_registry(tmp)
             text = registry.invoke_prompt("mcp__fake__review", "ai")
             self.assertIn("Review ai in a plain tone.", text)
@@ -244,7 +260,7 @@ class TestPromptInvoke(_RegistryCase):
             self.assertIn("Review rust in a terse tone.", text)
 
     def test_missing_required_errors_before_fetch(self):
-        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        with _TmpDir() as tmp:
             registry, log = self.make_registry(tmp)
             with self.assertRaises(ValueError) as caught:
                 registry.invoke_prompt("mcp__fake__review", "tone=warm")
@@ -258,7 +274,7 @@ class TestPromptInvoke(_RegistryCase):
             self.assertNotIn("prompts/get", self.methods(log))
 
     def test_unknown_prompt_errors_before_fetch(self):
-        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        with _TmpDir() as tmp:
             registry, log = self.make_registry(tmp)
             with self.assertRaises(ValueError) as caught:
                 registry.invoke_prompt("mcp__fake__nope")
@@ -268,7 +284,7 @@ class TestPromptInvoke(_RegistryCase):
             self.assertNotIn("prompts/get", self.methods(log))
 
     def test_control_chars_stripped_and_nontext_placeholder(self):
-        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        with _TmpDir() as tmp:
             registry, _log = self.make_registry(tmp)
             text = registry.invoke_prompt("mcp__fake__plain")
             self.assertNotIn("\x1b", text)
@@ -277,7 +293,7 @@ class TestPromptInvoke(_RegistryCase):
             self.assertNotIn("AAAA", text)
 
     def test_size_cap_truncates_with_marker(self):
-        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        with _TmpDir() as tmp:
             registry, _log = self.make_registry(
                 tmp, spec_extra={"max_output_chars": 400})
             text = registry.invoke_prompt("mcp__fake__big")
@@ -285,7 +301,7 @@ class TestPromptInvoke(_RegistryCase):
             self.assertLess(len(text), 600)
 
     def test_rate_limit_applies(self):
-        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        with _TmpDir() as tmp:
             registry, _log = self.make_registry(
                 tmp, spec_extra={"rate_limit_per_minute": 1})
             registry.invoke_prompt("mcp__fake__plain")
@@ -415,7 +431,7 @@ def _run_skill_scenario(rules, approve, arguments=None,
             else arguments)]),
         _turn("Done."),
     ])
-    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+    with _TmpDir() as tmp:
         runtime, log_path = _make_runtime(
             tmp, provider, rules, approval_callback=callback,
             permission_mode=permission_mode)
@@ -523,7 +539,7 @@ class TestSlashSurface(unittest.TestCase):
             env=dict(env, PYTHONPATH=os.path.join(REPO, "src")))
 
     def test_slash_lists_and_invokes_prompt_as_user_turn(self):
-        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        with _TmpDir() as tmp:
             result = self.run_repl(
                 tmp,
                 "/commands\n"
@@ -541,7 +557,7 @@ class TestSlashSurface(unittest.TestCase):
             self.assertIn("sending as your message", result.stdout)
 
     def test_slash_missing_required_errors_without_turn(self):
-        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        with _TmpDir() as tmp:
             result = self.run_repl(
                 tmp, "/mcp__fake__review\n/exit\n")
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -550,7 +566,7 @@ class TestSlashSurface(unittest.TestCase):
             self.assertNotIn("sending as your message", result.stdout)
 
     def test_slash_deny_rule_blocks_fetch(self):
-        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        with _TmpDir() as tmp:
             result = self.run_repl(
                 tmp, "/mcp__fake__review topic=ai\n/exit\n",
                 settings_extra={"permissions": {
