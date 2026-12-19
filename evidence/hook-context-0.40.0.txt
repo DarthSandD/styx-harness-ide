@@ -1,0 +1,7 @@
+Stage 45 hook additionalContext evidence, styx 0.40.0, 20 Dec 2026 WIB
+Real subprocess command hooks via HookRunner:
+decision: none
+additional_context: ['Branch is release/2.1; freeze in effect.']
+system_messages: ['deploy window opens at 09:00']
+mismatched hookEventName context: []
+warnings: ["hookSpecificOutput ignored: hookEventName 'Stop' does not match UserPromptSubmit"]
