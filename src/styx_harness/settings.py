@@ -78,6 +78,10 @@ UNTRUSTED_BLOCKED_KEYS = (
     # summarizing model or switch model summaries on/off (token
     # spend and what the summary may drop are operator choices).
     "compaction_summarizer", "compaction_model",
+    # Stage 43 next-prompt suggestions: an untrusted repo must
+    # not switch on a model call after every finished turn
+    # (token spend), nor switch the user's own setting off.
+    "next_prompt_suggestions",
     "sandbox", "sandbox_required", "sandboxRequired",
     "allow_network", "trust_workspace",
 )

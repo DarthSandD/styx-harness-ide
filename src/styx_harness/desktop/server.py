@@ -67,6 +67,9 @@ from styx_harness.models.openai_compatible import OpenAICompatibleProvider
 from styx_harness.policy.approvals import ApprovalManager
 from styx_harness.policy.engine import PolicyEngine
 from styx_harness.sessions.manager import SessionManager
+from styx_harness.suggest import (
+    LIVE_PROVIDERS as _LIVE_PROVIDERS, local_suggestion,
+    suggest_next_prompt)
 from styx_harness.tools.terminal import TerminalTool
 from styx_harness.workspace.manager import WorkspaceManager, WorkspaceError
 
@@ -260,9 +263,6 @@ def _model_catalog(state, provider: str) -> dict:
             "models": models, "source": source, "error": error}
 
 
-_LIVE_PROVIDERS = ("styx_router", "openai_compatible", "anthropic")
-
-
 def _message_text(content) -> str:
     """Plain text from a stored message content: a string, or a
     list of parts (strings, or dicts carrying text/content)."""
@@ -312,35 +312,6 @@ def _last_exchange(session: dict):
     return user[:1500], assistant[-1500:]
 
 
-def _local_suggestion(user_text: str, assistant_text: str) -> str:
-    """Deterministic next-prompt heuristic for the mock provider
-    and as the fallback when a live route cannot answer."""
-    assistant = assistant_text.lower()
-    user = user_text.lower()
-    if "error" in assistant or ("test" in assistant
-                                 and "fail" in assistant):
-        return "Fix the failing tests and rerun them"
-    if any(word in user for word in ("create", "write", "add")):
-        return "Run the tests and show me the result"
-    if "fix" in user:
-        return "Verify the fix and check for similar bugs nearby"
-    if any(word in user for word in ("explain", "what", "how")):
-        return "Show me the relevant code"
-    return "Continue with the next step and verify it works"
-
-
-def _sanitize_suggestion(text) -> str:
-    """One line, no surrounding quotes, at most 140 characters."""
-    if not isinstance(text, str):
-        return ""
-    lines = text.splitlines()
-    line = lines[0].strip() if lines else ""
-    while len(line) >= 2 and line[0] == line[-1] \
-            and line[0] in "\"'\u201c\u201d":
-        line = line[1:-1].strip()
-    return line[:140].rstrip()
-
-
 def _suggest(state, data: dict) -> dict:
     """Next-prompt ghost suggestion for the desktop composer.
 
@@ -370,7 +341,7 @@ def _suggest(state, data: dict) -> dict:
         return {"suggestion": "",
                 "reason": "no completed exchange yet"}
     user_text, assistant_text = exchange
-    local = _local_suggestion(user_text, assistant_text)
+    local = local_suggestion(user_text, assistant_text)
     if provider not in _LIVE_PROVIDERS:
         return {"suggestion": local, "source": "local"}
     env_config = None
@@ -386,23 +357,13 @@ def _suggest(state, data: dict) -> dict:
             or _current_model(state, provider, env_config)
         config.base_url = (state.settings.get("base_url", "")
                            or env_config.base_url or DEFAULT_BASE_URL)
-        messages = [
-            {"role": "system", "content":
-             "Predict the user's likely next prompt in this "
-             "coding session. Output ONLY that prompt: one line, "
-             "at most 140 characters, no quotes, no explanation."},
-            {"role": "user", "content":
-             "Last user prompt:\n%s\n\nLast assistant reply:\n%s"
-             % (user_text, assistant_text)},
-        ]
-        turn = build_provider(config).complete(messages, [])
-        raw = turn if isinstance(turn, str) else (
-            turn.get("text", "") if isinstance(turn, dict)
-            else getattr(turn, "text", ""))
-        suggestion = _sanitize_suggestion(raw)
-        if not suggestion:
-            raise ValueError("model returned an empty suggestion")
-        return {"suggestion": suggestion, "source": "model"}
+        failure = []
+        suggestion, source = suggest_next_prompt(
+            build_provider(config), user_text, assistant_text,
+            on_error=failure.append)
+        if failure:
+            raise failure[0]
+        return {"suggestion": suggestion, "source": source}
     except Exception as exc:
         error = redact_text(str(exc))
         if env_config is not None:

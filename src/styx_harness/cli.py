@@ -469,6 +469,7 @@ _ENV_FIELDS = {
     "STYX_ADVISOR_MAX_CALLS": "advisor_max_calls",
     "STYX_COMPACTION_SUMMARIZER": "compaction_summarizer",
     "STYX_COMPACTION_MODEL": "compaction_model",
+    "STYX_NEXT_PROMPT_SUGGESTIONS": "next_prompt_suggestions",
     "STYX_SANDBOX": "sandbox",
     "STYX_SANDBOX_REQUIRED": "sandbox_required",
     "STYX_TRUST_WORKSPACE": "trust_workspace",
@@ -3133,7 +3134,9 @@ def cmd_repl(args) -> int:
                     runtime.workspace.root),
                 status=format_status_line(config, runtime),
                 history=load_history(history_path),
-                mode=config.permission_mode)
+                mode=config.permission_mode,
+                next_prompt_suggestions=getattr(
+                    config, "next_prompt_suggestions", True))
             session = FullscreenSession(app, mouse=mouse)
             try:
                 session.start()
@@ -3213,6 +3216,55 @@ def cmd_repl(args) -> int:
         else:
             for text in pending:
                 print(text)
+
+    def _offer_next_prompt(user_line, result):
+        """Ghost-suggest the likely next prompt after a turn.
+
+        Full-screen only; the line REPL has no ghost surface and
+        is unchanged. The local heuristic shows immediately; for
+        a live provider a daemon thread then asks the session
+        route to predict and swaps the ghost in only if that
+        suggestion generation is still current and the composer
+        is still empty and idle (apply_next_prompt checks under
+        the app lock), so the REPL never blocks on the model and
+        a late prediction cannot resurrect over typing, a steer
+        prefill, a dismissal, or a newer turn. The mock provider
+        is never asked: its complete() consumes a script entry.
+        A model failure keeps the local heuristic, silently --
+        the ghost is a hint, not a status surface.
+        """
+        if session is None or result.get("status") != "finished":
+            return
+        if not getattr(config, "next_prompt_suggestions", True):
+            return
+        if session.app.editor.text:
+            # Steer prefill or a draft typed during the turn wins.
+            return
+        from styx_harness.suggest import (
+            LIVE_PROVIDERS, local_suggestion, suggest_next_prompt)
+
+        user_text = str(user_line)[:1500]
+        assistant_text = str(result.get("summary") or "")[-1500:]
+        generation = session.set_next_prompt(
+            local_suggestion(user_text, assistant_text))
+        provider_name = str(
+            getattr(config, "provider", "") or "").strip().lower()
+        if provider_name not in LIVE_PROVIDERS:
+            return
+        provider = getattr(runtime, "provider", None)
+        if provider is None:
+            return
+
+        def predict():
+            suggestion, _source = suggest_next_prompt(
+                provider, user_text, assistant_text)
+            session.apply_next_prompt(suggestion, generation)
+
+        import threading
+
+        threading.Thread(
+            target=predict, name="styx-next-prompt",
+            daemon=True).start()
 
     def _close_repl():
         if session is not None:
@@ -3869,6 +3921,7 @@ def cmd_repl(args) -> int:
             + ("" if result.get("status") == "finished"
                else " \u00b7 " + str(result.get("status")))))
         _carry_over_steers(result.get("pending_steers"))
+        _offer_next_prompt(line, result)
 
 
 

@@ -1162,7 +1162,8 @@ class FullscreenApp:
 
     def __init__(self, slash_commands=None, title="Styx", status="",
                  history=None, max_scrollback=2000, ascii=False,
-                 mode="", placeholder="Type a task, or / for commands"):
+                 mode="", placeholder="Type a task, or / for commands",
+                 next_prompt_suggestions=True):
         self.slash_commands = list(slash_commands or [])
         self.title = title
         self.status = status
@@ -1179,6 +1180,21 @@ class FullscreenApp:
         # buffer text it was shown on; any edit changes the text
         # and the suggestion recomputes from the new prefix.
         self._ghost_dismissed = None
+        # Next-prompt ghost (Stage 43): a predicted prompt shown
+        # dim in the empty composer after a finished turn. It is
+        # not buffer text and never submits itself; Tab/Right
+        # accepts it, Esc dismisses this one suggestion (a flag,
+        # not the buffer-keyed _ghost_dismissed, so the next
+        # turn's suggestion still shows), and any edit that makes
+        # the buffer non-empty clears it for good, so deleting
+        # back to empty cannot resurrect a stale ghost. The
+        # generation stamps each suggestion so a slow model
+        # prediction can only replace the local heuristic it was
+        # started for, never a newer turn's ghost.
+        self._next_prompt = ""
+        self._next_prompt_dismissed = False
+        self._next_prompt_generation = 0
+        self.next_prompt_suggestions = bool(next_prompt_suggestions)
         self.scroll_offset = 0     # wrapped rows above the bottom
         self.busy = False
         self.busy_since = None     # time.monotonic() at turn start
@@ -1341,6 +1357,60 @@ class FullscreenApp:
         self._palette_dismissed = None
         return True
 
+    # -- next-prompt ghost ------------------------------------------------
+    def set_next_prompt(self, text):
+        """Show ``text`` as the empty composer's ghost suggestion.
+
+        Returns the generation stamp for this suggestion; a model
+        prediction started now passes it to apply_next_prompt so
+        a late result cannot overwrite a newer suggestion.
+        """
+        from styx_harness.suggest import sanitize_suggestion
+
+        with self._lock:
+            self._next_prompt_generation += 1
+            self._next_prompt = sanitize_suggestion(text) \
+                if self.next_prompt_suggestions else ""
+            self._next_prompt_dismissed = False
+            return self._next_prompt_generation
+
+    def apply_next_prompt(self, text, generation):
+        """Replace the current ghost with a model prediction.
+
+        Applies only while ``generation`` is still current, the
+        composer is still empty and idle, and the user has not
+        dismissed the suggestion it would replace. Returns True
+        when applied. Safe to call from a worker thread: the
+        checks and the swap happen under the app lock, the same
+        lock key handling and rendering take.
+        """
+        from styx_harness.suggest import sanitize_suggestion
+
+        with self._lock:
+            if not self.next_prompt_suggestions \
+                    or generation != self._next_prompt_generation \
+                    or self._next_prompt_dismissed \
+                    or self.editor.text or self.busy \
+                    or self.modal is not None \
+                    or self.editor._history_index is not None:
+                return False
+            cleaned = sanitize_suggestion(text)
+            if not cleaned:
+                return False
+            self._next_prompt = cleaned
+            return True
+
+    def clear_next_prompt(self):
+        with self._lock:
+            self._next_prompt = ""
+            self._next_prompt_dismissed = False
+            self._next_prompt_generation += 1
+
+    def _next_prompt_showing(self):
+        return bool(self._next_prompt) \
+            and not self._next_prompt_dismissed \
+            and not self.editor.text
+
     # -- ghost-text autocomplete -----------------------------------------
     def ghost_text(self):
         """Dim completion suffix to render after the real text.
@@ -1361,6 +1431,12 @@ class FullscreenApp:
         editor = self.editor
         if editor._history_index is not None:
             return ""
+        if not editor.text:
+            # Empty composer: the predicted next prompt, when one
+            # is set and not dismissed. Prefix completion has
+            # nothing to complete here.
+            return self._next_prompt \
+                if self._next_prompt_showing() else ""
         if editor.text == self._ghost_dismissed:
             return ""
         if self.palette_visible():
@@ -1393,7 +1469,11 @@ class FullscreenApp:
     # -- key handling -----------------------------------------------------
     def handle_paste(self, text):
         with self._lock:
-            return self._handle_paste(text)
+            before = self.editor.text
+            result = self._handle_paste(text)
+            if before or self.editor.text:
+                self.clear_next_prompt()
+            return result
 
     def _handle_paste(self, text):
         if self.modal is not None:
@@ -1409,7 +1489,18 @@ class FullscreenApp:
         # The busy-reader thread calls this while the ticker
         # renders; serialize against render_frame.
         with self._lock:
-            return self._handle_key(key)
+            before = self.editor.text
+            result = self._handle_key(key)
+            if before or self.editor.text:
+                # Any keystroke that touches a non-empty buffer
+                # (typing, accepting the ghost, history browsing,
+                # deleting back to empty) retires the next-prompt
+                # ghost: it was predicted for the empty composer
+                # after the last turn, and must not resurrect.
+                # Keys on an empty buffer that leave it empty
+                # (Esc dismiss, Enter, scrolling) keep it.
+                self.clear_next_prompt()
+            return result
 
     def _handle_key(self, key):
         if self.modal is not None:
@@ -1450,6 +1541,10 @@ class FullscreenApp:
                 # The ghost mirrors the palette, so dismissing
                 # the palette dismisses the ghost with it.
                 self._palette_dismissed = self.palette_query()
+            elif self._next_prompt_showing() and self.ghost_text():
+                # Dismiss this suggestion only; the next turn's
+                # set_next_prompt resets the flag.
+                self._next_prompt_dismissed = True
             elif self.ghost_text():
                 self._ghost_dismissed = editor.text
             else:
@@ -1826,7 +1921,18 @@ class FullscreenApp:
                 placeholder = ("Type to queue a message for the "
                                "next turn" if self.busy
                                else self.placeholder)
-                if not self.editor.text and offset == 0 and \
+                if not self.editor.text and offset == 0 and ghost:
+                    # Predicted next prompt in the empty composer,
+                    # dim like completion ghost text, cut at the
+                    # box edge; the cursor stays at its first cell
+                    # (computed from the empty buffer alone).
+                    content = [(gutter, "prompt"),
+                               (cut_display(
+                                   ghost,
+                                   width - self.EDITOR_GUTTER
+                                   - self.EDITOR_RIGHT),
+                                "ghost")]
+                elif not self.editor.text and offset == 0 and \
                         placeholder:
                     content = [(gutter, "prompt"),
                                (truncate_display(
@@ -2528,6 +2634,24 @@ class FullscreenSession:
 
     def set_mode(self, mode):
         self.app.set_mode(mode)
+
+    def set_next_prompt(self, text):
+        generation = self.app.set_next_prompt(text)
+        self.draw()
+        return generation
+
+    def apply_next_prompt(self, text, generation):
+        # Called from the suggestion worker thread when a model
+        # prediction lands; draw() is serialized by the draw
+        # lock, the same way the busy ticker redraws.
+        applied = self.app.apply_next_prompt(text, generation)
+        if applied:
+            self.draw()
+        return applied
+
+    def clear_next_prompt(self):
+        self.app.clear_next_prompt()
+        self.draw()
 
     def set_busy(self, busy, tokens=None):
         self.app.set_busy(busy, tokens=tokens)

@@ -154,6 +154,17 @@ The suggestion is never sent unless you accept it. It stays off
 while a turn is running, while a prompt modal is open, while you
 browse history with Up/Down, and in multiline input.
 
+After a turn finishes, the empty composer instead shows a dim
+predicted next prompt. Tab or Right accepts it into the composer
+(it never sends itself), Esc dismisses it, typing clears it, and
+Enter on the empty composer never submits it. Live providers
+predict through the session route in the background (the local
+heuristic shows first and stands if the model route fails); the
+mock provider uses the local heuristic only. Set
+`next_prompt_suggestions` to false in settings, or
+`STYX_NEXT_PROMPT_SUGGESTIONS=0`, to turn it off. The line REPL
+has no ghost surface and is unchanged.
+
 ## Configuration
 
 Layers, lowest precedence first: user settings

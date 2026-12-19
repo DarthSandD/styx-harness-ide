@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.38.0
+
+- Full-screen TUI next-prompt ghost suggestions, mirroring the
+  desktop: after a finished turn the empty composer shows a dim
+  predicted next prompt instead of the placeholder. Tab or Right
+  accepts it into the composer (never auto-submitted), Escape
+  dismisses that suggestion, typing clears it, and Enter on an
+  empty composer never submits the ghost. A carried-over steer
+  prefill or a draft typed during the turn wins over the ghost.
+  The local heuristic shows immediately; for live providers a
+  background thread then asks the session route to predict and
+  swaps the ghost in only while the composer is still empty and
+  idle, so the REPL never blocks on the model. The mock provider
+  uses the local heuristic only. Turn it off with the
+  `next_prompt_suggestions` setting (or
+  `STYX_NEXT_PROMPT_SUGGESTIONS=0`); the key is blocked from
+  untrusted workspace settings because a live prediction is a
+  model call per finished turn. Honest limits: full-screen TUI
+  only, the line REPL is unchanged; a model prediction that
+  fails or arrives after typing, dismissal, or a newer turn is
+  dropped silently and the local heuristic stands.
+
 ## 0.37.0
 
 - Desktop next-prompt ghost suggestions: after a task completes,

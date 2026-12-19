@@ -48,6 +48,8 @@ advisor_max_calls: 5
 # compaction_model summarizes with the session model.
 compaction_summarizer: "model"
 compaction_model: ""
+# Stage 43 next-prompt ghost suggestions in the full-screen TUI.
+next_prompt_suggestions: true
 # Stage 3 delegation caps. Depth counts child levels below the root.
 delegation_enabled: true
 max_delegation_depth: 2

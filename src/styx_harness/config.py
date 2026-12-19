@@ -119,6 +119,13 @@ class StyxConfig:
     # provider route; empty uses the session model.
     compaction_summarizer: str = "model"
     compaction_model: str = ""
+    # Stage 43 next-prompt ghost suggestions in the full-screen
+    # TUI (desktop has its own settings toggle). On by default;
+    # live providers predict through the session route, which is
+    # a model call per finished turn, so the key is blocked from
+    # untrusted workspace settings like the advisor/compaction
+    # model choices.
+    next_prompt_suggestions: bool = True
     # Sandbox dial, separate from approvals: off, workspace-write,
     # or read-only. required makes a missing backend fail closed
     # instead of running unsandboxed with a warning label.
@@ -283,6 +290,9 @@ class StyxConfig:
                 defaults.compaction_summarizer),
             compaction_model=os.environ.get(
                 "STYX_COMPACTION_MODEL", defaults.compaction_model),
+            next_prompt_suggestions=_env_bool(
+                "STYX_NEXT_PROMPT_SUGGESTIONS",
+                defaults.next_prompt_suggestions),
             sandbox=os.environ.get("STYX_SANDBOX", defaults.sandbox),
             sandbox_required=_env_bool("STYX_SANDBOX_REQUIRED", defaults.sandbox_required),
             trust_workspace=_env_bool("STYX_TRUST_WORKSPACE", defaults.trust_workspace),
