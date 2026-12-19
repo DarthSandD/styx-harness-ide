@@ -100,6 +100,7 @@ class AppState:
             "theme": "system", "permission_mode": "ask",
             "provider": "mock", "model": "", "base_url": "",
             "max_iterations": 20, "command_timeout": 30, "max_output_chars": 20000,
+            "next_prompt_suggestions": True,
         }
         if os.path.exists(path):
             try:
@@ -116,10 +117,15 @@ class AppState:
 
     def save_settings(self, updates: dict) -> dict:
         allowed = {"theme", "permission_mode", "provider", "model", "base_url",
-                   "max_iterations", "command_timeout", "max_output_chars"}
+                   "max_iterations", "command_timeout", "max_output_chars",
+                   "next_prompt_suggestions"}
         for key, value in updates.items():
-            if key in allowed:
-                self.settings[key] = value
+            if key not in allowed:
+                continue
+            if key == "next_prompt_suggestions" \
+                    and not isinstance(value, bool):
+                continue
+            self.settings[key] = value
         path = os.path.join(self.data_dir, "settings.json")
         with open(path, "w", encoding="utf-8") as handle:
             json.dump(self.settings, handle, indent=2, sort_keys=True)

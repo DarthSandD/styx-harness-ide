@@ -336,3 +336,16 @@ li button { margin: 2px 0; }
   margin:8px 0; }
 .event.peer strong { font-family:var(--font); font-size:13px; }
 .event.peer .peer-note { color:var(--tertiary); font-size:11.5px; }
+
+/* Next-prompt ghost suggestion: dim text behind the composer
+   input, same font and padding so it aligns with typed text. */
+#task-input-wrap { position: relative; flex: 1; display: flex;
+  min-width: 0; }
+#task-input-wrap #task-input { width: 100%; padding: 0;
+  position: relative; }
+#task-ghost { position: absolute; left: 0; top: 50%;
+  transform: translateY(-50%); max-width: 100%;
+  overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+  font-family: var(--font); font-size: 14px; line-height: normal;
+  color: var(--tertiary); opacity: 0.75; pointer-events: none; }
+#task-input.ghost-active::placeholder { color: transparent; }

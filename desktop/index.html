@@ -69,7 +69,7 @@
 <button id="attach-image" aria-label="Attach image" title="Attach image (PNG, JPEG, GIF, WebP)">&#128206;</button>
 <input id="image-file" type="file" accept="image/png,image/jpeg,image/gif,image/webp" multiple hidden>
 <span id="image-chips" aria-live="polite"></span>
-<input id="task-input" placeholder="Describe a task, or type / for commands" aria-label="Task">
+<span id="task-input-wrap"><span id="task-ghost" aria-hidden="true"></span><input id="task-input" placeholder="Describe a task, or type / for commands" aria-label="Task"></span>
 <button id="start-task" class="send-btn" aria-label="Send">&#8593;</button>
 <button id="plan-toggle" class="stop-btn" aria-pressed="false">Plan</button>
 <button id="stop-task" class="stop-btn">Stop</button>
@@ -218,6 +218,7 @@
 <h2>Settings</h2>
 <label>Theme <select id="theme-select"><option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option></select></label>
 <label>Permission mode <select id="mode-select"><option value="observe">Observe</option><option value="ask" selected>Ask</option><option value="auto">Auto (classifier review)</option><option value="trusted">Trusted workspace</option><option value="plan">Plan (read-only)</option></select></label>
+<label><input type="checkbox" id="suggest-toggle" checked> Next-prompt suggestions</label>
 <button id="save-settings">Save settings</button>
 <p class="muted" id="settings-status"></p>
 <button class="close-overlay">Close (Esc)</button>

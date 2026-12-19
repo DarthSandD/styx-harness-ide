@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.37.0
+
+- Desktop next-prompt ghost suggestions: after a task completes,
+  the empty composer shows a dim predicted next prompt. Tab
+  accepts it into the composer (it is never auto-submitted),
+  Escape dismisses it, and typing clears it. A "Next-prompt
+  suggestions" checkbox in Settings turns it off. Honest limits:
+  live providers (Styx Router, OpenAI-compatible, Anthropic)
+  predict through the configured model route, while the mock
+  provider uses a small deterministic local heuristic based on
+  the last exchange; if the model route fails or returns nothing
+  usable, the local heuristic is used instead and the response
+  says so. Suggestion generation is read-only and never mutates
+  the session.
+
 ## 0.36.0
 
 - Granular MCP permission rules: settings rules can now name an

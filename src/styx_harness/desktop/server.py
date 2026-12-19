@@ -35,7 +35,7 @@ Endpoints, all JSON unless noted:
        /api/task/start, /api/task/cancel, /api/session/new,
        /api/session/open,
        /api/approvals/<id>,
-       /api/memory, /api/settings, /api/model,
+       /api/memory, /api/settings, /api/model, /api/suggest,
        /api/checkpoints/restore, /api/session/rewind,
        /api/inbox/<id>, /api/profiles/use, /api/teams/action,
        /api/terminal/create,
@@ -258,6 +258,161 @@ def _model_catalog(state, provider: str) -> dict:
         item["current"] = item["id"] == current
     return {"provider": provider, "current": current,
             "models": models, "source": source, "error": error}
+
+
+_LIVE_PROVIDERS = ("styx_router", "openai_compatible", "anthropic")
+
+
+def _message_text(content) -> str:
+    """Plain text from a stored message content: a string, or a
+    list of parts (strings, or dicts carrying text/content)."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for part in content:
+            if isinstance(part, str):
+                parts.append(part)
+            elif isinstance(part, dict):
+                text = part.get("text") or part.get("content")
+                if isinstance(text, str):
+                    parts.append(text)
+        return "\n".join(parts)
+    return ""
+
+
+def _last_exchange(session: dict):
+    """(last user text, last assistant text) for the most recent
+    completed exchange, each truncated to about 1500 characters,
+    or None when there is no completed exchange yet."""
+    messages = session.get("messages") if isinstance(session, dict) \
+        else None
+    if not isinstance(messages, list):
+        return None
+    assistant = ""
+    assistant_index = -1
+    for index, message in enumerate(messages):
+        if isinstance(message, dict) \
+                and message.get("role") == "assistant":
+            text = _message_text(message.get("content")).strip()
+            if text:
+                assistant = text
+                assistant_index = index
+    if not assistant:
+        return None
+    user = ""
+    for message in messages[:assistant_index]:
+        if isinstance(message, dict) \
+                and message.get("role") == "user":
+            text = _message_text(message.get("content")).strip()
+            if text:
+                user = text
+    if not user:
+        return None
+    return user[:1500], assistant[-1500:]
+
+
+def _local_suggestion(user_text: str, assistant_text: str) -> str:
+    """Deterministic next-prompt heuristic for the mock provider
+    and as the fallback when a live route cannot answer."""
+    assistant = assistant_text.lower()
+    user = user_text.lower()
+    if "error" in assistant or ("test" in assistant
+                                 and "fail" in assistant):
+        return "Fix the failing tests and rerun them"
+    if any(word in user for word in ("create", "write", "add")):
+        return "Run the tests and show me the result"
+    if "fix" in user:
+        return "Verify the fix and check for similar bugs nearby"
+    if any(word in user for word in ("explain", "what", "how")):
+        return "Show me the relevant code"
+    return "Continue with the next step and verify it works"
+
+
+def _sanitize_suggestion(text) -> str:
+    """One line, no surrounding quotes, at most 140 characters."""
+    if not isinstance(text, str):
+        return ""
+    lines = text.splitlines()
+    line = lines[0].strip() if lines else ""
+    while len(line) >= 2 and line[0] == line[-1] \
+            and line[0] in "\"'\u201c\u201d":
+        line = line[1:-1].strip()
+    return line[:140].rstrip()
+
+
+def _suggest(state, data: dict) -> dict:
+    """Next-prompt ghost suggestion for the desktop composer.
+
+    Read-only: the session is loaded, never mutated or saved.
+    Live providers predict through the same provider construction
+    as a task run; the mock provider (and any live-route failure)
+    uses the local heuristic, and a failure says so in "error"
+    with the message redacted. The suggestion is only ever shown
+    as ghost text; nothing here submits it.
+    """
+    if state.settings.get("next_prompt_suggestions", True) is False:
+        return {"suggestion": "", "disabled": True}
+    provider = str(data.get("provider")
+                   or state.settings.get("provider", "mock")
+                   ).strip().lower()
+    session_id = str(data.get("session_id")
+                     or state.active_session_id or "").strip()
+    exchange = None
+    if session_id:
+        try:
+            session = SessionManager(_data_dir(state)).load(session_id)
+        except Exception:
+            session = None
+        if session is not None:
+            exchange = _last_exchange(session)
+    if exchange is None:
+        return {"suggestion": "",
+                "reason": "no completed exchange yet"}
+    user_text, assistant_text = exchange
+    local = _local_suggestion(user_text, assistant_text)
+    if provider not in _LIVE_PROVIDERS:
+        return {"suggestion": local, "source": "local"}
+    env_config = None
+    try:
+        from styx_harness.cli import build_provider
+
+        env_config = StyxConfig.from_env()
+        config = env_config
+        config.workspace = state.workspace.root
+        config.data_dir = _data_dir(state)
+        config.provider = provider
+        config.model = str(data.get("model") or "").strip() \
+            or _current_model(state, provider, env_config)
+        config.base_url = (state.settings.get("base_url", "")
+                           or env_config.base_url or DEFAULT_BASE_URL)
+        messages = [
+            {"role": "system", "content":
+             "Predict the user's likely next prompt in this "
+             "coding session. Output ONLY that prompt: one line, "
+             "at most 140 characters, no quotes, no explanation."},
+            {"role": "user", "content":
+             "Last user prompt:\n%s\n\nLast assistant reply:\n%s"
+             % (user_text, assistant_text)},
+        ]
+        turn = build_provider(config).complete(messages, [])
+        raw = turn if isinstance(turn, str) else (
+            turn.get("text", "") if isinstance(turn, dict)
+            else getattr(turn, "text", ""))
+        suggestion = _sanitize_suggestion(raw)
+        if not suggestion:
+            raise ValueError("model returned an empty suggestion")
+        return {"suggestion": suggestion, "source": "model"}
+    except Exception as exc:
+        error = redact_text(str(exc))
+        if env_config is not None:
+            for key in (env_config.api_key(),
+                        env_config.anthropic_api_key()):
+                if key:
+                    error = error.replace(key, "***")
+        return {"suggestion": local, "source": "local",
+                "error": "model suggestion unavailable: "
+                         + error[:200]}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1207,6 +1362,8 @@ class Handler(BaseHTTPRequestHandler):
                                 "next task")})
             if path == "/api/settings":
                 return _send(self, state.save_settings(data))
+            if path == "/api/suggest":
+                return _send(self, _suggest(state, data))
             if path == "/api/terminal/create":
                 term = state.create_terminal()
                 return _send(self, {"id": term.id, "running": True})

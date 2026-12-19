@@ -713,6 +713,14 @@ conversation; a running task keeps its model. Routes with no
 default model (Anthropic, generic OpenAI-compatible) refuse to
 start until a model is chosen.
 
+After a task completes, the empty composer shows a dim ghost
+suggestion for your likely next prompt: Tab accepts it into the
+composer (it never sends itself), Escape dismisses it, and typing
+clears it. Live providers predict through the configured model
+route; the mock provider uses a small local heuristic, which is
+also the fallback if the model route fails. The "Next-prompt
+suggestions" checkbox in Settings turns it off.
+
 What you see: sessions sidebar, terminal-first chat with a status
 line, exact-approval cards with inline diffs, slash palette, plan
 banner, files, preview with Monaco, git review with a checkpoint

@@ -9,6 +9,42 @@ let currentApproval = "";
 let activeSessionId = "";
 let currentModel = "";
 let modelCatalog = null;
+let ghostSuggestion = "";
+let suggestEnabled = true;
+
+// Next-prompt ghost suggestion: dim text in the empty composer
+// after a task completes. Tab accepts it into the input (never
+// submits), Escape dismisses it, typing clears it.
+function clearGhost() {
+  ghostSuggestion = "";
+  const ghost = document.getElementById("task-ghost");
+  if (ghost) ghost.textContent = "";
+  const input = document.getElementById("task-input");
+  if (input) input.classList.remove("ghost-active");
+}
+function showGhost(text) {
+  ghostSuggestion = text;
+  document.getElementById("task-ghost").textContent = text;
+  document.getElementById("task-input").classList.add("ghost-active");
+}
+async function fetchGhostSuggestion() {
+  if (!suggestEnabled) return;
+  const input = document.getElementById("task-input");
+  if (!input || input.value) return;
+  try {
+    const data = await api("/suggest", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({provider: document.getElementById("provider-select").value, model: currentModel || undefined, session_id: activeSessionId})});
+    if (data && data.suggestion && suggestEnabled && !input.value) showGhost(data.suggestion);
+  } catch (e) { /* suggestions are optional: stay silent */ }
+}
+async function loadSettings() {
+  try {
+    const s = await api("/settings");
+    suggestEnabled = s.next_prompt_suggestions !== false;
+    const toggle = document.getElementById("suggest-toggle");
+    if (toggle) toggle.checked = suggestEnabled;
+    if (!suggestEnabled) clearGhost();
+  } catch (e) { /* keep the default: suggestions on */ }
+}
 
 async function api(path, options) {
   const opts = Object.assign({}, options || {});
@@ -112,6 +148,7 @@ document.querySelectorAll("[data-bot]").forEach((b) => b.addEventListener("click
 document.querySelectorAll(".tabstrip button[data-right]").forEach((b) => b.addEventListener("click", () => showRightPane(b.dataset.right)));
 
 on("new-chat", "click", async () => {
+  clearGhost();
   activeSessionId = "";
   try { await api("/session/new", {method: "POST"}); } catch (e) { /* task running: server keeps active */ }
   document.getElementById("events").innerHTML = "";
@@ -311,9 +348,15 @@ on("search-btn", "click", async () => {
     list.appendChild(li);
   });
 });
+on("suggest-toggle", "change", (e) => {
+  suggestEnabled = e.target.checked;
+  if (!suggestEnabled) clearGhost();
+});
 on("save-settings", "click", async () => {
   const theme = document.getElementById("theme-select").value;
-  await api("/settings", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({theme, permission_mode: document.getElementById("mode-select").value, provider: document.getElementById("provider-select").value, model: currentModel})});
+  suggestEnabled = document.getElementById("suggest-toggle").checked;
+  if (!suggestEnabled) clearGhost();
+  await api("/settings", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({theme, permission_mode: document.getElementById("mode-select").value, provider: document.getElementById("provider-select").value, model: currentModel, next_prompt_suggestions: suggestEnabled})});
   document.documentElement.setAttribute("data-theme", theme === "system" ? "" : theme);
   document.getElementById("settings-status").textContent = "Settings saved.";
 });
@@ -366,6 +409,11 @@ on("image-file", "change", async (e) => {
   renderImageChips();
 });
 async function startTask(task) {
+  clearGhost();
+  // Composer clears on send (the ghost suggestion needs the empty
+  // composer after completion); a failed start restores the text.
+  const input = document.getElementById("task-input");
+  if (input.value === task) input.value = "";
   document.getElementById("welcome-intro").style.display = "none";
   try {
     const started = await api("/task/start", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({task, provider: document.getElementById("provider-select").value, model: currentModel || undefined, permission_mode: document.getElementById("mode-select").value, continue: !!activeSessionId, session_id: activeSessionId || undefined, images: pendingImages.length ? pendingImages : undefined})});
@@ -373,13 +421,33 @@ async function startTask(task) {
     if (started.session_id) activeSessionId = started.session_id;
     if (started.model) currentModel = started.model;
   } catch (e) {
+    if (!input.value) input.value = task;
     document.getElementById("task-progress").textContent = "Not started: " + e.message;
     if (/choose a model/.test(e.message)) openModelPicker();
   }
   showPage("page-chat");
 }
 on("start-task", "click", () => startTask(document.getElementById("task-input").value));
-on("task-input", "keydown", (e) => { if (e.key === "Enter") startTask(document.getElementById("task-input").value); });
+on("task-input", "keydown", (e) => {
+  const input = document.getElementById("task-input");
+  if (e.key === "Tab" && ghostSuggestion) {
+    // Accept the ghost into the composer; never submit it.
+    e.preventDefault();
+    input.value = ghostSuggestion;
+    clearGhost();
+    input.focus();
+    input.setSelectionRange(input.value.length, input.value.length);
+    return;
+  }
+  if (e.key === "Escape" && ghostSuggestion) {
+    e.preventDefault();
+    e.stopPropagation();
+    clearGhost();
+    return;
+  }
+  if (e.key === "Enter") startTask(input.value);
+});
+on("task-input", "input", (e) => { if (e.target.value) clearGhost(); });
 on("demo-btn", "click", () => { const held = pendingImages; pendingImages = []; renderImageChips(); startTask("Create hello.txt, write 'Hello from Styx', list the workspace, verify the file contents, and explain the completed work."); pendingImages = held; renderImageChips(); });
 on("stop-task", "click", () => api("/task/cancel", {method: "POST"}));
 async function pollEvents() {
@@ -514,6 +582,10 @@ async function pollEvents() {
       if (ev.type === "task.completed" || ev.type === "task.failed") {
         loadStatus(); loadTree(); loadChanges(); loadSessions();
       }
+      if (ev.type === "task.completed") {
+        if (ev.session_id) activeSessionId = ev.session_id;
+        fetchGhostSuggestion();
+      }
     });
   } catch (e) { /* runtime polling will retry */ }
 }
@@ -579,7 +651,7 @@ on("terminal-input", "keydown", async (e) => {
     document.getElementById("terminal-output").textContent = t.output;
   }, 400);
 });
-loadStatus(); loadTree(); loadChanges(); loadSessions(); loadMemory(); pollEvents();
+loadStatus(); loadSettings(); loadTree(); loadChanges(); loadSessions(); loadMemory(); pollEvents();
 
 // Learning plane, context, checkpoints, profiles, ops: the visible
 // half of the harness. All data comes from the local session
