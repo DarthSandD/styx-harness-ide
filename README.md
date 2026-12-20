@@ -142,7 +142,10 @@ First run is local-only: the desktop defaults to the offline mock.
   with per-agent steps and resume reuses completed steps
   (`workflow` tool, `styx workflow`, `/workflows`).
 - Skills with progressive disclosure, an MCP client (stdio and
-  streamable HTTP, deferred schemas, scoped configuration), hooks
+  streamable HTTP, deferred schemas, scoped configuration, prompt
+  skills on every surface: the desktop has an MCP page listing
+  servers, deferred tools, and prompts, and its composer accepts
+  `/mcp__<server>__<prompt>` like the REPL), hooks
   that can deny and inject labelled `additionalContext`, and an
   instruction hierarchy with workspace trust gating.
 - Learning that stays visible and gated: bounded MEMORY.md and

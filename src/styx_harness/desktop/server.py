@@ -27,7 +27,7 @@ Endpoints, all JSON unless noted:
        /api/sessions, /api/sessions/<id>, /api/memory,
        /api/memory/bounded, /api/audit, /api/settings,
        /api/checkpoints, /api/inbox, /api/journey, /api/context,
-       /api/skills, /api/profiles, /api/cron, /api/gateway,
+       /api/skills, /api/mcp, /api/profiles, /api/cron, /api/gateway,
        /api/models, /api/stack, /api/teams,
        /api/terminal/<id>
   POST /api/workspace/open, /api/workspace/create, /api/file,
@@ -114,6 +114,99 @@ def _learning_store(state):
     profile = _profile(state)
     return LearningStore(_data_dir(state), styx_home=profile.home,
                          workspace=state.workspace.root)
+
+
+def _mcp_registry(state):
+    """(registry, loaded) built exactly as the CLI builds it.
+
+    Settings scopes and workspace trust decide which servers may
+    register; an untrusted workspace's project/local servers are
+    refused by load_settings before this runs. The caller owns
+    the registry and must stop_all() it: a panel refresh spawns
+    the configured servers, lists them, and shuts them down,
+    the same contract as `styx mcp list`.
+    """
+    from styx_harness.mcp import McpRegistry
+    from styx_harness.settings import load_settings
+
+    profile = _profile(state)
+    loaded = load_settings(state.workspace.root,
+                           styx_home=profile.home)
+    registry = McpRegistry.from_scopes(
+        loaded.mcp_servers or {}, state.workspace.root,
+        trusted=bool(loaded.trusted))
+    return registry, loaded
+
+
+def _mcp_snapshot(state) -> dict:
+    """Servers, deferred tools, and prompt skills for the panel.
+
+    Metadata only: prompt bodies are fetched on invocation,
+    never for a listing, and no tool is called here.
+    """
+    from styx_harness.mcp import namespaced_prompt_name
+
+    registry, loaded = _mcp_registry(state)
+    try:
+        return {
+            "trusted": bool(loaded.trusted),
+            "servers": registry.describe(),
+            "tools": [
+                {"server": server, "name": name,
+                 "description": description}
+                for server, name, description
+                in registry.tool_index()],
+            "prompts": [
+                {"server": server, "name": name,
+                 "namespaced": namespaced_prompt_name(server, name),
+                 "slash": "/" + namespaced_prompt_name(server, name),
+                 "description": description,
+                 "arguments": [
+                     {"name": str(arg.get("name") or ""),
+                      "description": str(
+                          arg.get("description") or ""),
+                      "required": bool(arg.get("required"))}
+                     for arg in arguments
+                     if isinstance(arg, dict)]}
+                for server, name, description, arguments
+                in registry.prompt_index()],
+            "warnings": list(loaded.warnings)
+            + list(registry.warnings),
+        }
+    finally:
+        registry.stop_all()
+
+
+def _expand_mcp_prompt_task(state, task: str) -> str:
+    """Resolve a composer `/mcp__<server>__<prompt> [args]` turn.
+
+    Mirrors the REPL: the user typing the command is the
+    approval, a permission deny rule still blocks the fetch,
+    and argument validation runs before any fetch. The fetched
+    prompt text becomes the user turn. Raises ValueError with
+    a printable message; the caller starts no task then.
+    """
+    head, _sep, argument_text = task.strip().partition(" ")
+    namespaced = head[1:]  # strip the leading slash
+    from types import SimpleNamespace
+
+    from styx_harness.cli import fetch_mcp_prompt
+    from styx_harness.policy.rules import PermissionRules
+
+    registry, loaded = _mcp_registry(state)
+    try:
+        rules = PermissionRules(
+            deny=[rule for rule, _scope
+                  in loaded.permissions.get("deny", [])],
+            ask=[rule for rule, _scope
+                 in loaded.permissions.get("ask", [])],
+            allow=[rule for rule, _scope
+                   in loaded.permissions.get("allow", [])])
+        return fetch_mcp_prompt(
+            SimpleNamespace(mcp=registry), rules, namespaced,
+            argument_text=argument_text.strip())
+    finally:
+        registry.stop_all()
 
 
 def _desktop_dir() -> str:
@@ -534,8 +627,26 @@ class Handler(BaseHTTPRequestHandler):
             etype = entry.get("type", "history")
             # Approval cards are emitted by on_approval below with the
             # approval id the renderer resolves; the runtime history
-            # copies would duplicate them without that id.
-            if etype in ("approval_requested", "approval_resolved", "session_started"):
+            # copies would duplicate them without that id. The same
+            # holds for approval_rejected: on_approval already sent
+            # the resolved verdict the renderer acted on.
+            if etype in ("approval_requested", "approval_resolved",
+                         "approval_rejected", "session_started"):
+                return
+            # The runtime emits a bare tool_result (ok/error only)
+            # and then records the full outcome, which re-emits
+            # through here with a result dict. Forwarding both
+            # rendered every tool result twice, and the bare copy
+            # (no result) always read as a failure. The recorded
+            # copy is the one transcript row.
+            if etype == "tool_result" and not isinstance(
+                    entry.get("result"), dict):
+                return
+            # The runner emits the terminal task/session events
+            # itself after run() returns; the runtime's copies
+            # would double them.
+            if etype in ("session_finished", "session_stopped",
+                         "session_failed"):
                 return
             result = entry.get("result", {}) if isinstance(entry.get("result"), dict) else {}
             if etype == "terminal":
@@ -550,12 +661,6 @@ class Handler(BaseHTTPRequestHandler):
                 bus_type = "team.peer"
             elif etype in ("policy_blocked", "provider_error"):
                 bus_type = "agent.error"
-            elif etype == "approval_rejected":
-                bus_type = "approval.resolved"
-            elif etype in ("session_finished",):
-                bus_type = "session.completed"
-            elif etype in ("session_stopped", "session_failed"):
-                bus_type = "session.failed"
             else:
                 bus_type = "agent.message"
             state.bus.emit(bus_type, session_id=session["id"], payload=entry)
@@ -604,8 +709,11 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 result = runtime.run(images=images)
         except Exception as exc:
-            result = {"status": "failed", "summary": str(exc), "session_id": session["id"]}
-            state.bus.emit("task.failed", session_id=session["id"], payload={"error": redact_text(str(exc))})
+            # No task.failed here: the terminal emit below is the
+            # one row the transcript renders for this run.
+            result = {"status": "failed",
+                      "summary": redact_text(str(exc)),
+                      "session_id": session["id"]}
         state.current_task = {"status": result.get("status", "finished"), "session_id": session["id"], "task": task,
                               "continued": previous is not None,
                               "report": result.get("report", ""), "summary": result.get("summary", ""),
@@ -737,6 +845,7 @@ class Handler(BaseHTTPRequestHandler):
                                             "provider", "mock")),
                                     "permission_mode": state.settings.get("permission_mode"),
                                     "active_session_id": state.active_session_id,
+                                    "event_cursor": state.bus.cursor(),
                                     "task": state.current_task})
             if path == "/api/overview":
                 return _send(self, self._overview(state))
@@ -789,6 +898,8 @@ class Handler(BaseHTTPRequestHandler):
                                     "pending": inbox.pending()})
             if path == "/api/skills":
                 return _send(self, self._skills(state))
+            if path == "/api/mcp":
+                return _send(self, _mcp_snapshot(state))
             if path == "/api/profiles":
                 from styx_harness.profiles import ProfileStore
 
@@ -874,7 +985,12 @@ class Handler(BaseHTTPRequestHandler):
                 return _send(self, {"sessions": sessions.list_sessions()})
             if path.startswith("/api/sessions/"):
                 sessions = SessionManager(_data_dir(state))
-                return _send(self, sessions.load(path.rsplit("/", 1)[-1]))
+                detail = sessions.load(path.rsplit("/", 1)[-1])
+                # The renderer replays these messages itself;
+                # the cursor keeps the poll stream from rendering
+                # the same turns a second time on top.
+                detail["event_cursor"] = state.bus.cursor()
+                return _send(self, detail)
             if path == "/api/memory":
                 store = JsonMemoryStore(os.path.join(_data_dir(state), "memory.json"))
                 return _send(self, {"entries": [e.__dict__ for e in store.list_entries()]})
@@ -1184,13 +1300,29 @@ class Handler(BaseHTTPRequestHandler):
                                         "session while a task runs"}, 409)
                 state.active_session_id = ""
                 state.bus.emit("session.new", payload={})
-                return _send(self, {"active_session_id": ""})
+                return _send(self, {"active_session_id": "",
+                                    "event_cursor":
+                                        state.bus.cursor()})
             if path == "/api/task/start":
                 if state.current_task.get("status") == "running":
                     return _send(self, {"error": "a task is already running"}, 409)
                 task = data.get("task", "").strip()
                 if not task:
                     return _send(self, {"error": "task is required"}, 400)
+                # A composer MCP prompt command fetches the prompt
+                # and sends it as the user turn, exactly as the
+                # REPL slash command does. Validation and deny
+                # rules run before any fetch; a refusal starts
+                # no task and says why.
+                mcp_prompt = ""
+                if task.startswith("/mcp__"):
+                    mcp_prompt = task.split(" ", 1)[0]
+                    try:
+                        task = _expand_mcp_prompt_task(state, task)
+                    except Exception as exc:
+                        return _send(
+                            self,
+                            {"error": redact_text(str(exc))}, 400)
                 # Continue an explicit session, or the active one
                 # when the composer sends continue. A named session
                 # that does not exist is an error, never a silent
@@ -1255,6 +1387,7 @@ class Handler(BaseHTTPRequestHandler):
                 state.task_thread = thread
                 thread.start()
                 return _send(self, {"started": True, "task": task,
+                                    "mcp_prompt": mcp_prompt,
                                     "provider": provider, "model": model,
                                     "continued": bool(continue_id), "images": len(images),
                                     "session_id": continue_id})

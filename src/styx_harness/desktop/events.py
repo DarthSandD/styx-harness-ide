@@ -36,6 +36,7 @@ class EventBus:
         self._lock = threading.Lock()
         self._counter = itertools.count(1)
         self._events: list[dict] = []
+        self._last_id = 0
 
     def emit(self, event_type: str, session_id: str = "", task_id: str = "", payload: dict | None = None) -> dict:
         if event_type not in EVENT_TYPES:
@@ -51,12 +52,23 @@ class EventBus:
             "redacted": True,
         }
         with self._lock:
+            self._last_id = event["id"]
             self._events.append(event)
             # Keep the in-memory stream bounded; sessions and audit logs
             # are the durable record, not this queue.
             if len(self._events) > 2000:
                 self._events = self._events[-2000:]
         return event
+
+    def cursor(self) -> int:
+        """Id of the newest event (0 when none).
+
+        A renderer that has just replayed a stored session, or
+        just loaded, adopts this cursor so the poll stream does
+        not re-render history it already shows.
+        """
+        with self._lock:
+            return self._last_id
 
     def after(self, last_id: int) -> list[dict]:
         with self._lock:

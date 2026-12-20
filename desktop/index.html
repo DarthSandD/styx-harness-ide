@@ -34,6 +34,7 @@
 <button id="new-session-btn">New session</button>
 <button data-page="learning">Learning</button>
 <button data-page="skills">Skills</button>
+<button data-page="mcp">MCP</button>
 <button data-page="messaging">Gateway &amp; Cron</button>
 <button data-page="artifacts">Artifacts</button>
 <button data-page="teams">Teams <span id="teams-badge" class="team-badge hidden"></span></button>
@@ -84,6 +85,19 @@
 <ul id="skill-list"></ul>
 <h2>Archived</h2>
 <ul id="skill-archived"></ul>
+</div>
+</section>
+<section id="page-mcp" class="page">
+<div class="page-body">
+<h1>MCP servers</h1>
+<p class="muted">Servers come from settings scopes; project and local servers register only in a trusted workspace. Tool schemas stay deferred until tool_search loads one, and every call needs exact approval. Prompts load as skills: use one from the composer as /mcp__&lt;server&gt;__&lt;prompt&gt;, or pick it below. Prompt bodies are fetched on invocation, never for this listing.</p>
+<button id="refresh-mcp">Refresh MCP</button>
+<p class="muted small" id="mcp-status" role="status"></p>
+<div id="mcp-servers"></div>
+<h2>Prompt skills</h2>
+<ul id="mcp-prompts"></ul>
+<h2>Deferred tools</h2>
+<ul id="mcp-tools"></ul>
 </div>
 </section>
 <section id="page-learning" class="page">

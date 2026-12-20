@@ -11,6 +11,13 @@ let currentModel = "";
 let modelCatalog = null;
 let ghostSuggestion = "";
 let suggestEnabled = true;
+// Transcript integrity: one poll in flight at a time, every
+// event id rendered at most once, and no polling until the
+// boot cursor is adopted (a reload must not replay history).
+let pollInFlight = false;
+let cursorReady = false;
+const seenEventIds = new Set();
+let mcpSlashRows = [];
 
 // Next-prompt ghost suggestion: dim text in the empty composer
 // after a task completes. Tab accepts it into the input (never
@@ -94,7 +101,7 @@ on("win-maximize", "click", () => { if (window.styxWindow) window.styxWindow.max
 on("toggle-sidebar", "click", () => document.getElementById("sidebar").classList.toggle("hidden"));
 on("toggle-rightbar", "click", () => document.getElementById("rightbar").classList.toggle("hidden"));
 on("open-settings-top", "click", () => openOverlay("settings-modal"));
-document.querySelectorAll("#sidebar-nav button[data-page]").forEach((b) => b.addEventListener("click", () => showPage("page-" + b.dataset.page)));
+document.querySelectorAll("#sidebar-nav button[data-page]").forEach((b) => b.addEventListener("click", () => { showPage("page-" + b.dataset.page); if (b.dataset.page === "mcp") loadMcp(); if (b.dataset.page === "skills") loadSkills(); }));
 on("new-session-btn", "click", () => document.getElementById("new-chat").click());
 on("new-profile-btn", "click", () => openOverlay("profiles-modal"));
 document.querySelectorAll("#overlays-nav button").forEach((b) => b.addEventListener("click", () => openOverlay(b.dataset.overlay)));
@@ -150,7 +157,12 @@ document.querySelectorAll(".tabstrip button[data-right]").forEach((b) => b.addEv
 on("new-chat", "click", async () => {
   clearGhost();
   activeSessionId = "";
-  try { await api("/session/new", {method: "POST"}); } catch (e) { /* task running: server keeps active */ }
+  try {
+    const fresh = await api("/session/new", {method: "POST"});
+    // Adopt the cursor so pending events from the previous
+    // chat cannot reappear in the fresh one.
+    if (typeof fresh.event_cursor === "number") lastEventId = Math.max(lastEventId, fresh.event_cursor);
+  } catch (e) { /* task running: server keeps active */ }
   document.getElementById("events").innerHTML = "";
   document.getElementById("final-report").textContent = "";
   document.getElementById("task-input").value = "";
@@ -268,6 +280,7 @@ on("refresh-git", "click", async () => {
 });
 function renderSession(detail) {
   activeSessionId = detail.id;
+  if (typeof detail.event_cursor === "number") lastEventId = Math.max(lastEventId, detail.event_cursor);
   document.getElementById("events").innerHTML = "";
   document.getElementById("welcome-intro").style.display = "none";
   const box = document.getElementById("events");
@@ -289,7 +302,9 @@ function renderSession(detail) {
     row.appendChild(document.createTextNode(" " + text));
     box.appendChild(row);
   });
-  document.getElementById("final-report").textContent = detail.summary || "";
+  // The summary is the final assistant message, already in the
+  // replay above; repeating it under the transcript duplicates it.
+  document.getElementById("final-report").textContent = "";
   document.getElementById("detail-box").textContent = "Session: " + detail.id + "\nStatus: " + detail.status + "\nTask: " + detail.task + "\nSummary: " + (detail.summary || "") + "\nCommands: " + (detail.commands_run || []).join(", ") + "\nHistory entries: " + (detail.history || []).length;
   showPage("page-chat");
 }
@@ -414,6 +429,7 @@ async function startTask(task) {
   // composer after completion); a failed start restores the text.
   const input = document.getElementById("task-input");
   if (input.value === task) input.value = "";
+  document.getElementById("final-report").textContent = "";
   document.getElementById("welcome-intro").style.display = "none";
   try {
     const started = await api("/task/start", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({task, provider: document.getElementById("provider-select").value, model: currentModel || undefined, permission_mode: document.getElementById("mode-select").value, continue: !!activeSessionId, session_id: activeSessionId || undefined, images: pendingImages.length ? pendingImages : undefined})});
@@ -451,10 +467,23 @@ on("task-input", "input", (e) => { if (e.target.value) clearGhost(); });
 on("demo-btn", "click", () => { const held = pendingImages; pendingImages = []; renderImageChips(); startTask("Create hello.txt, write 'Hello from Styx', list the workspace, verify the file contents, and explain the completed work."); pendingImages = held; renderImageChips(); });
 on("stop-task", "click", () => api("/task/cancel", {method: "POST"}));
 async function pollEvents() {
+  if (!cursorReady || pollInFlight) return;
+  pollInFlight = true;
   try {
     const data = await api("/events?since=" + lastEventId);
     data.events.forEach((ev) => {
+      if (seenEventIds.has(ev.id)) return;
+      seenEventIds.add(ev.id);
+      if (seenEventIds.size > 4000) seenEventIds.clear();
       lastEventId = Math.max(lastEventId, ev.id);
+      // Another session's events never render into the chat on
+      // screen, and never hijack the active session. Peer
+      // messages are addressed to the running session, so
+      // they pass.
+      if (ev.session_id && activeSessionId
+          && ev.session_id !== activeSessionId
+          && ev.type !== "team.peer"
+          && ev.type !== "team.updated") return;
       if (ev.type === "runtime.ready" || ev.type === "session.new" || ev.type === "model.switched") return;
       if (ev.type === "task.started" && ev.session_id) activeSessionId = ev.session_id;
       document.getElementById("welcome-intro").style.display = "none";
@@ -525,11 +554,28 @@ async function pollEvents() {
       // tool cards, one done line. Plumbing events stay hidden;
       // full payload remains under Details for audit.
       const pl = ev.payload || {};
+      // Plumbing and state already shown in its own panel or
+      // modal never becomes a transcript row. session.completed
+      // repeats the task.completed summary verbatim; approval
+      // events drive the modal above; file/memory/profile/
+      // workspace/inbox/checkpoint events duplicate their
+      // panels. command.completed/failed DO render: they are
+      // the bash tool's one result row.
       if (ev.type === "session.started" || ev.type === "agent.message"
           || ev.type === "agent.action_summary"
-          || ev.type === "command.completed"
-          || ev.type === "command.failed"
-          || ev.type === "checkpoint.created") return;
+          || ev.type === "session.completed"
+          || ev.type === "session.failed"
+          || ev.type === "session.rewound"
+          || ev.type === "task.cancelled"
+          || ev.type === "approval.requested"
+          || ev.type === "approval.resolved"
+          || ev.type === "checkpoint.created"
+          || ev.type === "checkpoint.restored"
+          || ev.type.startsWith("file.")
+          || ev.type.startsWith("memory.")
+          || ev.type.startsWith("workspace.")
+          || ev.type.startsWith("inbox.")
+          || ev.type === "profile.switched") return;
       const box = document.getElementById("events");
       const div = document.createElement("div");
       div.className = "event";
@@ -547,12 +593,16 @@ async function pollEvents() {
         summary = "\u25cf " + (toolName || "Tool")
           + (subject ? "(" + subject + ")" : "");
       } else if (ev.type === "tool.completed" || ev.type === "tool.failed"
-                 || ev.type === "command.completed") {
-        div.className = "event tool-result"
-          + (ev.type === "tool.failed" ? " danger" : "");
+                 || ev.type === "command.completed"
+                 || ev.type === "command.failed") {
         const res = pl.result || {};
+        const failed = ev.type === "tool.failed"
+          || ev.type === "command.failed";
+        div.className = "event tool-result" + (failed ? " danger" : "");
         summary = "\u2514  " + (pl.summary || res.summary || pl.error
-          || res.error || "done");
+          || res.error
+          || (res.exit_code != null ? "exit " + res.exit_code : "")
+          || "done");
       } else if (ev.type === "task.completed") {
         div.className = "event done";
         summary = "\u2713 Done";
@@ -561,7 +611,7 @@ async function pollEvents() {
         summary = "\u2717 " + (pl.summary || pl.error || "Failed");
       } else {
         summary = ev.type.replace(/\./g, " ");
-        if (pl.summary) summary += " - " + pl.summary;
+        if (pl.summary || pl.error) summary += " - " + (pl.summary || pl.error);
       }
       const strong = document.createElement("strong");
       strong.textContent = summary;
@@ -588,6 +638,7 @@ async function pollEvents() {
       }
     });
   } catch (e) { /* runtime polling will retry */ }
+  pollInFlight = false;
 }
 setInterval(pollEvents, 1000);
 on("approve-btn", "click", async () => { await api("/approvals/" + currentApproval, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({decision: "approve"})}); document.getElementById("approval-modal").classList.add("hidden"); });
@@ -603,6 +654,7 @@ const STYX_COMMANDS = [
   ["Open settings", () => openOverlay("settings-modal")],
   ["Open sessions", () => showPage("page-chat")],
   ["Open skills page", () => showPage("page-skills")],
+  ["Open MCP page", () => { showPage("page-mcp"); loadMcp(); }],
   ["Open artifacts page", () => showPage("page-artifacts")],
   ["Open messaging page", () => showPage("page-messaging")],
   ["Open git review pane", () => showRightPane("review")],
@@ -651,7 +703,24 @@ on("terminal-input", "keydown", async (e) => {
     document.getElementById("terminal-output").textContent = t.output;
   }, 400);
 });
-loadStatus(); loadSettings(); loadTree(); loadChanges(); loadSessions(); loadMemory(); pollEvents();
+loadStatus(); loadSettings(); loadTree(); loadChanges(); loadSessions(); loadMemory();
+// Boot cursor: adopt the newest event id before the first poll
+// so a reload does not replay every stored transcript (or
+// reopen a stale approval modal). The active session, when
+// there is one, is restored from its stored messages instead,
+// and live events continue from the cursor.
+(async () => {
+  try {
+    const status = await api("/status");
+    if (typeof status.event_cursor === "number") lastEventId = Math.max(lastEventId, status.event_cursor);
+    if (status.active_session_id) {
+      const detail = await api("/sessions/" + status.active_session_id);
+      renderSession(detail);
+    }
+  } catch (e) { /* fresh start: welcome page, cursor stays */ }
+  cursorReady = true;
+  pollEvents();
+})();
 
 // Learning plane, context, checkpoints, profiles, ops: the visible
 // half of the harness. All data comes from the local session
@@ -729,6 +798,77 @@ async function loadSkills() {
     if (!data.archived.length) archived.appendChild(el("li", "None archived.", "muted"));
   } catch (e) { /* keep last good state */ }
 }
+async function loadMcp() {
+  try {
+    const data = await api("/mcp");
+    const status = document.getElementById("mcp-status");
+    status.textContent = (data.servers.length
+      ? data.servers.length + " server(s) registered"
+      : "No MCP servers configured for this profile.")
+      + (data.trusted ? " Workspace trusted."
+                      : " Workspace not trusted: project/local servers do not register.")
+      + ((data.warnings || []).length
+         ? " Warnings: " + data.warnings.join("; ") : "");
+    const servers = document.getElementById("mcp-servers");
+    servers.innerHTML = "";
+    data.servers.forEach((server) => {
+      const box = el("div", "", "event");
+      box.appendChild(el("strong", server.name
+        + "  [" + server.scope + "/" + server.transport + "]"));
+      box.appendChild(el("div", "tools: "
+        + (server.tools.join(", ") || "none")
+        + " · prompts: " + (server.prompts.join(", ") || "none")
+        + " · timeout " + server.timeout_seconds + "s"
+        + " · output cap " + server.max_output_chars
+        + (server.rate_limit_per_minute
+           ? " · rate " + server.rate_limit_per_minute + "/min" : "")
+        + (server.allow_tools.length
+           ? " · allow " + server.allow_tools.join(",") : "")
+        + (server.deny_tools.length
+           ? " · deny " + server.deny_tools.join(",") : ""),
+        "muted small"));
+      servers.appendChild(box);
+    });
+    const prompts = document.getElementById("mcp-prompts");
+    prompts.innerHTML = "";
+    if (!data.prompts.length) prompts.appendChild(el("li", "No prompt skills. Servers without prompts support still provide tools.", "muted"));
+    mcpSlashRows = data.prompts.map((prompt) => [
+      prompt.slash,
+      "MCP prompt skill" + (prompt.arguments.length
+        ? " [" + prompt.arguments.map((a) => a.name + (a.required ? "" : "?")).join(" ") + "]"
+        : "") + ": " + (prompt.description || "load and send as your message"),
+    ]);
+    data.prompts.forEach((prompt) => {
+      const li = el("li");
+      li.appendChild(el("strong", prompt.slash + " "));
+      li.appendChild(el("span", "[mcp:" + prompt.server + "] "
+        + prompt.description
+        + (prompt.arguments.length
+           ? " (" + prompt.arguments.map((a) => a.name + (a.required ? ", required" : ", optional")).join("; ") + ")"
+           : "")));
+      const use = el("button", "Use in composer");
+      use.addEventListener("click", () => {
+        showPage("page-chat");
+        const input = document.getElementById("task-input");
+        input.value = prompt.slash + " ";
+        input.focus();
+      });
+      li.appendChild(use);
+      prompts.appendChild(li);
+    });
+    const tools = document.getElementById("mcp-tools");
+    tools.innerHTML = "";
+    if (!data.tools.length) tools.appendChild(el("li", "No deferred tools.", "muted"));
+    data.tools.forEach((tool) => {
+      tools.appendChild(el("li", tool.server + "/" + tool.name
+        + (tool.description ? ": " + tool.description : "")));
+    });
+  } catch (e) {
+    document.getElementById("mcp-status").textContent =
+      "MCP status unavailable: " + e.message;
+  }
+}
+on("refresh-mcp", "click", loadMcp);
 async function loadOps() {
   try {
     const gateway = await api("/gateway");
@@ -1021,7 +1161,8 @@ const SLASH = [
   ["/model", "show or switch model"], ["/plan", "toggle plan mode"],
   ["/context", "context breakdown"], ["/checkpoints", "rewind picker"],
   ["/inbox", "learning inbox"], ["/memory", "bounded memory"],
-  ["/skills", "skill library"], ["/team", "team panel"], ["/journey", "learning timeline"],
+  ["/skills", "skill library"], ["/mcp", "MCP servers, tools, prompts"],
+  ["/team", "team panel"], ["/journey", "learning timeline"],
   ["/cron", "cron status"], ["/gateway", "gateway status"],
   ["/profile", "profiles"], ["/exit", "new chat"],
 ];
@@ -1036,6 +1177,7 @@ function runSlash(command) {
     "/inbox": () => { showPage("page-learning"); loadLearning(); },
     "/memory": () => { showPage("page-learning"); loadLearning(); },
     "/skills": () => { showPage("page-skills"); loadSkills(); },
+    "/mcp": () => { showPage("page-mcp"); loadMcp(); },
     "/team": () => { showPage("page-teams"); loadTeams(); },
     "/journey": () => { showPage("page-learning"); loadLearning(); },
     "/cron": () => { showPage("page-messaging"); loadOps(); },
@@ -1050,10 +1192,21 @@ on("task-input", "input", (e) => {
   const value = e.target.value.trim();
   if (!value.startsWith("/")) { palette.classList.add("hidden"); return; }
   palette.innerHTML = "";
-  SLASH.filter(([name]) => name.startsWith(value)).forEach(([name, desc]) => {
+  // MCP prompt skills join the palette beside the static rows,
+  // as in the REPL. Picking one inserts the command so its
+  // arguments can be typed; Enter fetches and sends it.
+  if (!mcpSlashRows.length && value.startsWith("/m")) loadMcp();
+  SLASH.concat(mcpSlashRows)
+    .filter(([name]) => name.startsWith(value))
+    .forEach(([name, desc]) => {
     const b = el("button", name + "  " + desc);
     b.addEventListener("click", () => {
       palette.classList.add("hidden");
+      if (name.startsWith("/mcp__")) {
+        e.target.value = name + " ";
+        e.target.focus();
+        return;
+      }
       e.target.value = "";
       runSlash(name);
     });

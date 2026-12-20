@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.43.0
+
+- Desktop MCP page and prompt invocation, plus transcript
+  deduplication. `GET /api/mcp` lists registered servers
+  (scope, transport, limits), deferred tools, and prompt
+  skills with their arguments, built from the same settings
+  scopes and workspace trust as the CLI; listing fetches no
+  prompt body and calls no tool. The composer slash palette
+  carries `/mcp` and the dynamic `/mcp__<server>__<prompt>`
+  rows; sending one fetches the prompt as the user turn with
+  the REPL's gates (typing is the approval, a deny rule still
+  blocks, arguments validate before any fetch, a refusal
+  starts no task). Transcript rows no longer duplicate: the
+  bare runtime tool outcome is not forwarded beside the
+  recorded one (it also always read as a failure), bash gets
+  its one command result row, terminal session events emit
+  once, approval and panel plumbing events stay out of the
+  transcript, and the renderer polls with an in-flight guard,
+  per-id dedupe, a session filter, and a boot cursor that
+  restores the active session instead of replaying history.
+  Honest limits: a panel refresh spawns the configured
+  servers to list them, like `styx mcp list`; prompt
+  invocation spawns them again for the fetch.
+
 ## 0.42.0
 
 - Hook lifecycle events `PreCompact`, `PostCompact`,
