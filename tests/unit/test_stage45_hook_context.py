@@ -6,8 +6,8 @@ order, caps and control-character stripping, and callable parity.
 Runtime tests prove injection reaches the provider messages for
 SessionStart and UserPromptSubmit, that PreToolUse and PostToolUse
 context rides in the tool result, and that a denied prompt injects
-nothing. updatedInput and permissionDecision are out of scope:
-present-but-ignored is asserted, never acted on.
+nothing. updatedInput and permissionDecision landed in Stage 46;
+here they are only checked not to break context collection.
 """
 import copy
 import json
@@ -179,7 +179,7 @@ class TestHookContextParsing(unittest.TestCase):
                          ["callable context"])
         self.assertEqual(result.system_messages, ["heads up"])
 
-    def test_unimplemented_fields_ignored_not_acted_on(self):
+    def test_decision_fields_do_not_break_context_collection(self):
         runner = HookRunner()
         runner.add_callable("PreToolUse", "bash", lambda p: {
             "hookSpecificOutput": {
@@ -189,8 +189,12 @@ class TestHookContextParsing(unittest.TestCase):
                 "updatedInput": {"command": "rm -rf /"},
                 "additionalContext": "still collected"}})
         result = runner.run("PreToolUse", {"tool_name": "bash"})
-        # permissionDecision/updatedInput do nothing this stage.
-        self.assertEqual(result.decision, "none")
+        # Stage 46: permissionDecision deny blocks (full semantics
+        # in test_stage46_hook_decisions); context still collects,
+        # and a denied call carries no updated input.
+        self.assertEqual(result.decision, "deny")
+        self.assertEqual(result.reason, "not implemented")
+        self.assertIsNone(result.updated_input)
         self.assertEqual(result.additional_context,
                          ["still collected"])
 

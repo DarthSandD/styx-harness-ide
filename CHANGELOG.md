@@ -1,5 +1,40 @@
 # Changelog
 
+## 0.41.0
+
+- Hook `updatedInput` and `permissionDecision` on `PreToolUse`:
+  a hook may return `hookSpecificOutput.updatedInput` (an object
+  replacing the tool input; when several hooks return one the
+  last wins, and later hooks see the updated input) and
+  `hookSpecificOutput.permissionDecision` (`allow`, `deny`, or
+  `ask`, with optional `permissionDecisionReason`). Across hooks
+  the precedence is deny > ask > allow; a top-level
+  `decision: "deny"`/`"block"` or exit 2 also denies and wins
+  over any `permissionDecision`, and a denied call carries no
+  updated input. Command hooks (stdout JSON) and callable hooks
+  share one parser; non-object `updatedInput`, an invalid
+  `permissionDecision`, or either field on a non-`PreToolUse`
+  event is ignored with a warning, never a crash. The updated
+  input is applied before permission rules and approval, is
+  re-validated (including file path restrictions), and is
+  exactly what the approval prompt shows and what executes; a
+  hook that both updates input and allows runs the updated input
+  with no prompt, and the hook event entry records
+  `permission_decision`, `input_updated`, and the updated keys
+  (metadata, not the payload) so the skip is auditable. `ask`
+  forces the human prompt even where auto-approve, accept-edits,
+  or an allow rule would have passed; `allow` skips the prompt
+  only where approval is policy. Honest limits: a hook `allow`
+  never bypasses plan/observe blocks, deny permission rules, a
+  rule `ask`, prohibited or outside-workspace bash commands, or
+  high-risk exact approvals (computer use, credential fill,
+  artifact delete stay human-only); `updatedInput` for the
+  `code` and `workflow` tools replaces the script only through
+  the same validation and digest/approval path as a fresh call,
+  and a resumed workflow's stored script cannot be swapped;
+  hooks still come only from user-configured settings or code,
+  since untrusted workspace settings cannot inject them.
+
 ## 0.40.0
 
 - Hook `additionalContext` and `systemMessage`: a hook may now

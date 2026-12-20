@@ -270,6 +270,10 @@ class AgentRuntime:
         # Popped in _record_tool_outcome; bounded so a call that
         # never records an outcome cannot grow it without limit.
         self._pending_hook_context: dict[str, list[str]] = {}
+        # PreToolUse permissionDecision ("allow"/"ask") waiting
+        # for that call's approval flow, keyed by tool_call_id.
+        # Deny never lands here: it blocks at the hook site.
+        self._pending_hook_permission: dict[str, str] = {}
         self._legacy_call_counter = 0
         self._repeat_signature = ""
         self._repeat_count = 0
@@ -1293,6 +1297,14 @@ class AgentRuntime:
                           "error": redact_text(reason)})
             return self._blocked_result(
                 "hook denied: %s" % reason), "blocked"
+        if hook is not None and isinstance(
+                getattr(hook, "updated_input", None), dict):
+            question = hook.updated_input.get("question", "")
+            if question is None:
+                question = ""
+            if not isinstance(question, str):
+                return self._blocked_result(
+                    "advisor question must be a string"), "error"
         model_name = str(getattr(
             self.config, "advisor_model", "") or "").strip() or str(
             getattr(self.config, "model", "") or "")
@@ -1301,15 +1313,18 @@ class AgentRuntime:
         if decision == "deny":
             return self._blocked_result(
                 "permission rule denied: %s" % rule), "blocked"
-        if decision == "ask":
+        if decision == "ask" or self._pending_hook_permission.get(
+                tool_call_id) == "ask":
             key = "advisor (%s): %s" % (
                 model_name or "session model",
                 question[:200] or "general review")
             call = {"id": tool_call_id, "name": "advisor",
                     "arguments": {"question": question}}
             allowed, outcome = self._approve_exact(
-                call, key, "medium", ["permission rule ask"],
-                force=True)
+                call, key, "medium",
+                ["permission rule ask" if decision == "ask"
+                 else "hook permissionDecision ask"],
+                force=True, hook_may_allow=(decision != "ask"))
             if not allowed:
                 if outcome == "cancel":
                     return self._blocked_result(
@@ -1361,13 +1376,34 @@ class AgentRuntime:
                 "error": "", "metadata": {}}, "ok"
 
     def _approve_exact(self, call: dict, key: str, risk: str, reasons: list[str],
-                       force: bool = False):
+                       force: bool = False, hook_may_allow: bool = True):
         """Exact-approval gate for edit and write.
 
         Returns (allowed, outcome) where outcome is one of approved,
         rejected, blocked, cancel. force=True is a permission rule
         ask: approval is required even when auto-approve would pass.
+
+        A PreToolUse hook permissionDecision rides along by call
+        id: "ask" forces the human prompt (even over auto-approve
+        and accept-edits); "allow" skips the prompt where approval
+        is policy, but never a high-risk exact approval (computer
+        use, credential fill, deletes stay human-only) and never
+        when hook_may_allow is False, which callers pass when a
+        permission rule ask is what forced this prompt. Deny rules
+        and plan/observe blocks are checked by callers before
+        this gate, so a hook allow cannot bypass them.
         """
+        hook_permission = self._hook_permission(call)
+        if hook_permission == "ask":
+            force = True
+            reasons = list(reasons) + ["hook permissionDecision ask"]
+        elif hook_permission == "allow" and hook_may_allow \
+                and risk != "high":
+            self._record({"type": "hook_permission_allow",
+                          "tool": call.get("name", ""),
+                          "command": redact_text(key),
+                          "risk_level": risk})
+            return True, "approved"
         if not force:
             try:
                 self.policy.approvals.require(key, self.terminal.current_dir, risk, reasons)
@@ -1470,6 +1506,49 @@ class AgentRuntime:
 
     # -- Stage 1 control plane helpers --------------------------------
 
+    def _hook_permission(self, call: dict) -> str:
+        """Stashed PreToolUse permissionDecision for one call."""
+        return self._pending_hook_permission.get(
+            str((call or {}).get("id") or ""), "")
+
+    @staticmethod
+    def _apply_updated_input(call: dict, hook) -> dict | None:
+        """Replace a call's arguments with a hook updatedInput.
+
+        Returns the new arguments, or None when the hook did not
+        replace the input. Callers apply this immediately after
+        the deny check and before any approval or rule subject is
+        derived, so the human approves exactly what executes and
+        permission rules judge the updated input, never the
+        original.
+        """
+        updated = getattr(hook, "updated_input", None) \
+            if hook is not None else None
+        if not isinstance(updated, dict):
+            return None
+        args = dict(updated)
+        call["arguments"] = args
+        return args
+
+    def _hook_rule_decision(self, call: dict, rule_decision):
+        """Merge a hook permissionDecision into a rule decision.
+
+        For bash/process, where policy.evaluate takes the rule
+        decision directly: a deny rule always wins, a hook ask
+        forces approval, a hook allow skips the prompt unless a
+        rule ask already forced it. Prohibited commands and
+        outside-workspace paths are hard blocks inside evaluate
+        and apply either way.
+        """
+        if rule_decision == "deny":
+            return rule_decision
+        hook_permission = self._hook_permission(call)
+        if hook_permission == "ask":
+            return "ask"
+        if hook_permission == "allow" and rule_decision != "ask":
+            return "allow"
+        return rule_decision
+
     def _run_hooks(self, event: str, payload: dict):
         """Run hooks for one event. Returns HookResult or None.
 
@@ -1512,7 +1591,21 @@ class AgentRuntime:
                      len(item) for item in contexts),
                  "system_message_count": len(system_messages),
                  "system_message_chars": sum(
-                     len(item) for item in system_messages)}
+                     len(item) for item in system_messages),
+                 # Decision metadata only, never the updated
+                 # input payload: whether a hook replaced the
+                 # input, its keys, and the winning
+                 # permissionDecision, so an allow that skipped
+                 # a prompt is auditable after the fact.
+                 "permission_decision": getattr(
+                     result, "permission_decision", "") or "",
+                 "input_updated": isinstance(
+                     getattr(result, "updated_input", None), dict),
+                 "updated_input_keys": sorted(
+                     str(key) for key in result.updated_input)
+                 if isinstance(
+                     getattr(result, "updated_input", None), dict)
+                 else []}
         self._append_event("hook", entry)
         self._record(entry)
         # systemMessage is for the user, not the model: surface it
@@ -1527,6 +1620,17 @@ class AgentRuntime:
         # covered without per-site plumbing. A denying hook's
         # context is not stashed: the deny reason already reaches
         # the model as the tool error.
+        if event == "PreToolUse" and result.decision != "deny":
+            permission = getattr(result, "permission_decision", "")
+            call_id = str(full.get("tool_call_id") or "")
+            if permission in ("allow", "ask") and call_id:
+                if len(self._pending_hook_permission) >= 128 \
+                        and call_id not in \
+                        self._pending_hook_permission:
+                    self._pending_hook_permission.pop(
+                        next(iter(self._pending_hook_permission)),
+                        None)
+                self._pending_hook_permission[call_id] = permission
         if event == "PreToolUse" and contexts \
                 and result.decision != "deny":
             call_id = str(full.get("tool_call_id") or "")
@@ -1756,6 +1860,21 @@ class AgentRuntime:
             self._record({"type": "hook_denied", "tool": name,
                           "error": redact_text(reason)})
             return self._blocked_result("hook denied: %s" % reason), "blocked"
+        updated = self._apply_updated_input(call, hook)
+        if updated is not None:
+            # The updated input is what approval shows and what
+            # executes; it must pass the same validation and
+            # path restrictions as model-supplied arguments.
+            args = updated
+            if name in FILE_TOOLS:
+                path_error = self._path_restriction_error(name, args)
+                if path_error:
+                    return self._blocked_result(path_error), "blocked"
+            try:
+                tool.validate(args)
+            except Exception as exc:
+                return self._blocked_result(
+                    "invalid arguments for %s: %s" % (name, exc)), "error"
 
         if name == "computer":
             return self._execute_computer(call, tool, args)
@@ -1790,10 +1909,14 @@ class AgentRuntime:
                               "error": "permission rule denied: %s" % rule})
                 return self._blocked_result(
                     "permission rule denied: %s" % rule), "blocked"
-            if decision == "allow":
+            if decision == "allow" \
+                    and self._hook_permission(call) != "ask":
                 return self._run_tool(tool, args), "ok"
             allowed, outcome = self._approve_exact(
-                call, key, "medium", reasons, force=(decision == "ask"))
+                call, key, "medium", reasons,
+                force=(decision == "ask"
+                       or self._hook_permission(call) == "ask"),
+                hook_may_allow=(decision != "ask"))
             if not allowed:
                 if outcome == "cancel":
                     return self._blocked_result("cancelled by user"), "cancel"
@@ -1824,10 +1947,13 @@ class AgentRuntime:
                           "error": "permission rule denied: %s" % rule})
             return self._blocked_result(
                 "permission rule denied: %s" % rule), "blocked"
-        if decision == "ask":
+        if decision == "ask" or self._hook_permission(call) == "ask":
             key = "%s %s" % (name, subject)
             allowed, outcome = self._approve_exact(
-                call, key, "low", ["permission rule ask"], force=True)
+                call, key, "low",
+                ["permission rule ask" if decision == "ask"
+                 else "hook permissionDecision ask"],
+                force=True, hook_may_allow=(decision != "ask"))
             if not allowed:
                 if outcome == "cancel":
                     return self._blocked_result("cancelled by user"), "cancel"
@@ -1866,9 +1992,10 @@ class AgentRuntime:
                           "risk_level": "medium", "reasons": reasons,
                           "error": blocked_reason})
             return self._blocked_result(blocked_reason), "blocked"
-        if decision != "allow":
+        if decision != "allow" or self._hook_permission(call) == "ask":
             allowed, outcome = self._approve_exact(
-                call, key, "medium", reasons, force=True)
+                call, key, "medium", reasons, force=True,
+                hook_may_allow=(decision != "ask"))
             if not allowed:
                 if outcome == "cancel":
                     return self._blocked_result("cancelled by user"), "cancel"
@@ -1947,9 +2074,13 @@ class AgentRuntime:
         elif decision == "ask" and not is_read:
             key = "%s %s %s" % (name, action, subject)
             reasons = ["permission rule ask"]
+        if not key and self._hook_permission(call) == "ask":
+            key = "%s %s %s" % (name, action, subject)
+            reasons = ["hook permissionDecision ask"]
         if key:
             allowed, outcome = self._approve_exact(
-                call, key, risk, reasons, force=True)
+                call, key, risk, reasons, force=True,
+                hook_may_allow=(decision != "ask"))
             if not allowed:
                 if outcome == "cancel":
                     return self._blocked_result("cancelled by user"), "cancel"
@@ -1994,6 +2125,14 @@ class AgentRuntime:
             return self._blocked_result(
                 "permission rule denied: %s" % rule), "blocked"
         if action == "status" or is_dry_run(tool.options, args):
+            if self._hook_permission(call) == "ask":
+                allowed, outcome = self._approve_exact(
+                    call, "computer %s" % action, "low",
+                    ["hook permissionDecision ask"], force=True)
+                if not allowed:
+                    return self._blocked_result(
+                        "approval required for computer %s"
+                        % action), outcome
             result = self._run_tool(tool, args)
             return result, "ok" if result["ok"] else "error"
         mode = self._permission_mode()
@@ -2068,7 +2207,8 @@ class AgentRuntime:
             return self._blocked_result(
                 "permission rule denied: %s" % rule), "blocked"
         allowed, outcome = self._approve_exact(
-            call, key, "medium", reasons, force=True)
+            call, key, "medium", reasons, force=True,
+            hook_may_allow=(decision != "ask"))
         if not allowed:
             if outcome == "cancel":
                 return self._blocked_result("cancelled by user"), "cancel"
@@ -2125,10 +2265,13 @@ class AgentRuntime:
             if decision == "deny":
                 return self._blocked_result(
                     "permission rule denied: %s" % rule), "blocked"
-            if decision == "ask":
+            if decision == "ask" \
+                    or self._hook_permission(call) == "ask":
                 allowed, outcome = self._approve_exact(
                     call, "browser %s %s" % (action, subject), "low",
-                    ["permission rule ask"], force=True)
+                    ["permission rule ask" if decision == "ask"
+                     else "hook permissionDecision ask"],
+                    force=True, hook_may_allow=(decision != "ask"))
                 if not allowed:
                     return self._blocked_result(
                         "approval rejected for browser %s" % action), outcome
@@ -2181,11 +2324,14 @@ class AgentRuntime:
             if decision == "deny":
                 return self._blocked_result(
                     "permission rule denied: %s" % rule), "blocked"
-            if decision != "allow":
+            if decision != "allow" \
+                    or self._hook_permission(call) == "ask":
                 allowed, outcome = self._approve_exact(
                     call, key, "high",
                     ["run JavaScript in the page"],
-                    force=(decision == "ask"))
+                    force=(decision == "ask"
+                           or self._hook_permission(call) == "ask"),
+                    hook_may_allow=(decision != "ask"))
                 if not allowed:
                     return self._blocked_result(
                         "approval required for %s" % key), outcome
@@ -2214,10 +2360,12 @@ class AgentRuntime:
                           "error": "permission rule denied: %s" % rule})
             return self._blocked_result(
                 "permission rule denied: %s" % rule), "blocked"
-        if decision != "allow":
+        if decision != "allow" or self._hook_permission(call) == "ask":
             allowed, outcome = self._approve_exact(
                 call, key, "medium", reasons,
-                force=(decision == "ask"))
+                force=(decision == "ask"
+                       or self._hook_permission(call) == "ask"),
+                hook_may_allow=(decision != "ask"))
             if not allowed:
                 if outcome == "cancel":
                     return self._blocked_result("cancelled by user"), "cancel"
@@ -2253,6 +2401,16 @@ class AgentRuntime:
             if decision == "deny":
                 return self._blocked_result(
                     "permission rule denied: %s" % rule), "blocked"
+            if self._hook_permission(call) == "ask":
+                allowed, outcome = self._approve_exact(
+                    call, "process %s %s" % (
+                        action, args.get("session_id") or ""),
+                    "low", ["hook permissionDecision ask"],
+                    force=True)
+                if not allowed:
+                    return self._blocked_result(
+                        "approval required for process %s"
+                        % action), outcome
             result = self._run_tool(tool, args)
             return result, "ok" if result["ok"] else "error"
         if mode == "plan" and action in ("start", "write", "kill"):
@@ -2275,9 +2433,10 @@ class AgentRuntime:
                               "error": "permission rule denied: %s" % rule})
                 return self._blocked_result(
                     "permission rule denied: %s" % rule), "blocked"
+            effective = self._hook_rule_decision(call, rule_decision)
             decision = self.policy.evaluate(
                 command, self.terminal.current_dir,
-                rule_decision=rule_decision)
+                rule_decision=effective)
             if not decision.allowed:
                 error = decision.error or ""
                 if "approval required" in error \
@@ -2294,7 +2453,7 @@ class AgentRuntime:
                             decision.risk_level)
                         decision = self.policy.evaluate(
                             command, self.terminal.current_dir,
-                            rule_decision=rule_decision)
+                            rule_decision=effective)
                     else:
                         self._record({"type": "approval_rejected",
                                       "command": command,
@@ -2326,10 +2485,12 @@ class AgentRuntime:
         if decision == "deny":
             return self._blocked_result(
                 "permission rule denied: %s" % rule), "blocked"
-        if decision != "allow":
+        if decision != "allow" or self._hook_permission(call) == "ask":
             allowed, outcome = self._approve_exact(
                 call, key, "medium", ["process %s" % action],
-                force=(decision == "ask"))
+                force=(decision == "ask"
+                       or self._hook_permission(call) == "ask"),
+                hook_may_allow=(decision != "ask"))
             if not allowed:
                 return self._blocked_result(
                     "approval required for %s" % key), outcome
@@ -2353,6 +2514,18 @@ class AgentRuntime:
                 "delegation depth cap reached (depth %d, cap %d); "
                 "this subagent cannot delegate further"
                 % (self.depth, self._max_depth())), "blocked"
+        hook = self._run_hooks("PreToolUse", {
+            "tool_name": "delegate", "tool_input": args,
+            "tool_call_id": call["id"]})
+        if hook is not None and hook.decision == "deny":
+            reason = hook.reason or "denied by hook"
+            self._record({"type": "hook_denied", "tool": "delegate",
+                          "error": redact_text(reason)})
+            return self._blocked_result(
+                "hook denied: %s" % reason), "blocked"
+        updated = self._apply_updated_input(call, hook)
+        if updated is not None:
+            args = updated
         try:
             envelope = normalize_envelope(args)
         except ValueError as exc:
@@ -2394,23 +2567,18 @@ class AgentRuntime:
                             "restriction (%s); a child cannot exceed "
                             "its parent"
                             % (path, ", ".join(self.allowed_paths))), "blocked"
-        hook = self._run_hooks("PreToolUse", {
-            "tool_name": "delegate", "tool_input": args,
-            "tool_call_id": call["id"]})
-        if hook is not None and hook.decision == "deny":
-            reason = hook.reason or "denied by hook"
-            self._record({"type": "hook_denied", "tool": "delegate",
-                          "error": redact_text(reason)})
-            return self._blocked_result("hook denied: %s" % reason), "blocked"
         decision, rule = self._rule_decision("delegate", profile.name)
         if decision == "deny":
             return self._blocked_result(
                 "permission rule denied: %s" % rule), "blocked"
-        if decision == "ask":
+        if decision == "ask" or self._hook_permission(call) == "ask":
             key = "delegate %s: %s" % (
                 profile.name, envelope["objective"][:200])
             allowed, outcome = self._approve_exact(
-                call, key, "medium", ["permission rule ask"], force=True)
+                call, key, "medium",
+                ["permission rule ask" if decision == "ask"
+                 else "hook permissionDecision ask"],
+                force=True, hook_may_allow=(decision != "ask"))
             if not allowed:
                 if outcome == "cancel":
                     return self._blocked_result("cancelled by user"), "cancel"
@@ -2989,19 +3157,28 @@ class AgentRuntime:
             self._record({"type": "hook_denied", "tool": "code",
                           "error": redact_text(reason)})
             return self._blocked_result("hook denied: %s" % reason), "blocked"
+        updated = self._apply_updated_input(call, hook)
+        if updated is not None:
+            args = updated
+            script = str(args.get("script") or "")
+            if not script.strip():
+                return self._blocked_result(
+                    "code needs a non-empty script"), "error"
         digest = hashlib.sha256(script.encode("utf-8")).hexdigest()
         decision, rule = self._rule_decision("code", digest)
         if decision == "deny":
             return self._blocked_result(
                 "permission rule denied: %s" % rule), "blocked"
-        if decision != "allow":
+        if decision != "allow" or self._hook_permission(call) == "ask":
             preview = script if len(script) <= 2000 \
                 else script[:2000] + "\n[script truncated in prompt]"
             key = "code sha256:%s (%d chars)\n%s" % (
                 digest, len(script), preview)
             allowed, outcome = self._approve_exact(
                 call, key, "medium", ["code execution with tool RPC"],
-                force=(decision == "ask"))
+                force=(decision == "ask"
+                       or self._hook_permission(call) == "ask"),
+                hook_may_allow=(decision != "ask"))
             if not allowed:
                 if outcome == "cancel":
                     return self._blocked_result("cancelled by user"), "cancel"
@@ -3118,11 +3295,36 @@ class AgentRuntime:
                           "error": redact_text(reason)})
             return self._blocked_result(
                 "hook denied: %s" % reason), "blocked"
+        if hook is not None and isinstance(
+                getattr(hook, "updated_input", None), dict):
+            # A replaced script is re-validated and re-digested
+            # before rules/approval, exactly like a fresh call;
+            # a resume still may not swap its stored script.
+            updated = hook.updated_input
+            if isinstance(updated.get("script"), str) \
+                    and updated["script"] != script:
+                if resume_run_id:
+                    return self._blocked_result(
+                        "hook updatedInput may not replace a "
+                        "resumed workflow script"), "blocked"
+                script = updated["script"]
+                try:
+                    meta = validate_script(script)
+                except ValueError as exc:
+                    return self._blocked_result(str(exc)), "error"
+                digest = meta["script_sha256"]
+            if isinstance(updated.get("name"), str) \
+                    and updated["name"]:
+                name = updated["name"]
+            if isinstance(updated.get("args"), dict):
+                args = updated["args"]
         decision, rule = self._rule_decision("workflow", digest)
         if decision == "deny":
             return self._blocked_result(
                 "permission rule denied: %s" % rule), "blocked"
-        if decision != "allow" and source != "cli":
+        if (decision != "allow"
+                or self._pending_hook_permission.get(
+                    tool_call_id) == "ask") and source != "cli":
             preview = script if len(script) <= 2000 \
                 else script[:2000] + "\n[script truncated in prompt]"
             key = "workflow %s sha256:%s (%d chars)\n%s" % (
@@ -3136,7 +3338,9 @@ class AgentRuntime:
                 call, key, "medium",
                 ["dynamic workflow script; agents inside still "
                  "pass their own gates"],
-                force=(decision == "ask"))
+                force=(decision == "ask"
+                       or self._hook_permission(call) == "ask"),
+                hook_may_allow=(decision != "ask"))
             if not allowed:
                 if outcome == "cancel":
                     return self._blocked_result(
@@ -3270,9 +3474,6 @@ class AgentRuntime:
     def _execute_plugin_tool(self, call: dict) -> tuple[dict, str]:
         args = call["arguments"] if isinstance(
             call["arguments"], dict) else {}
-        plugin_name = str(args.get("plugin", "") or "")
-        tool_name = str(args.get("tool", "") or "")
-        arguments = args.get("arguments") or {}
         if self.plugins is None:
             return self._blocked_result(
                 "no code plugins are loaded"), "blocked"
@@ -3286,6 +3487,12 @@ class AgentRuntime:
                           "error": redact_text(reason)})
             return self._blocked_result(
                 "hook denied: %s" % reason), "blocked"
+        updated = self._apply_updated_input(call, hook)
+        if updated is not None:
+            args = updated
+        plugin_name = str(args.get("plugin", "") or "")
+        tool_name = str(args.get("tool", "") or "")
+        arguments = args.get("arguments") or {}
         mode = self._permission_mode()
         if mode in ("observe", "plan"):
             return self._blocked_result(
@@ -3300,12 +3507,13 @@ class AgentRuntime:
                                    % rule})
             return self._blocked_result(
                 "permission rule denied: %s" % rule), "blocked"
-        if decision != "allow":
+        if decision != "allow" or self._hook_permission(call) == "ask":
             key = "plugin_tool %s %s" % (
                 subject, _canonical_json(arguments)[:300])
             allowed, outcome = self._approve_exact(
                 call, key, "medium",
-                ["plugin tool call: %s" % subject], force=True)
+                ["plugin tool call: %s" % subject], force=True,
+                hook_may_allow=(decision != "ask"))
             if not allowed:
                 if outcome == "cancel":
                     return self._blocked_result(
@@ -3352,11 +3560,11 @@ class AgentRuntime:
                 "permission rule denied: %s" % rule), "blocked"
         key = "mcp_prompt %s/%s %s" % (
             server, prompt, _canonical_json(values))
-        if decision != "allow":
+        if decision != "allow" or self._hook_permission(call) == "ask":
             allowed, outcome = self._approve_exact(
                 call, key, "medium",
                 ["MCP prompt load (untrusted external content)"],
-                force=True)
+                force=True, hook_may_allow=(decision != "ask"))
             if not allowed:
                 if outcome == "cancel":
                     return self._blocked_result(
@@ -3402,6 +3610,9 @@ class AgentRuntime:
             self._record({"type": "hook_denied", "tool": name,
                           "error": redact_text(reason)})
             return self._blocked_result("hook denied: %s" % reason), "blocked"
+        updated = self._apply_updated_input(call, hook)
+        if updated is not None:
+            args = updated
         subject = str(args.get("name") or args.get("tool")
                       or args.get("query") or args.get("kind")
                       or args.get("session_id") or "")
@@ -3411,6 +3622,17 @@ class AgentRuntime:
                 "permission rule denied: %s" % rule), "blocked"
         engine = self.context_engine
         mode = self._permission_mode()
+        if self._hook_permission(call) == "ask" and (
+                name in ("tool_search", "session_search")
+                or (name == "skill" and not str(
+                    args.get("name", "")).strip().startswith("mcp__"))):
+            allowed, outcome = self._approve_exact(
+                call, "%s %s" % (name, subject), "low",
+                ["hook permissionDecision ask"], force=True,
+                hook_may_allow=(decision != "ask"))
+            if not allowed:
+                return self._blocked_result(
+                    "approval required for %s" % name), outcome
         try:
             if name == "skill":
                 skill_name = str(args.get("name", ""))
@@ -3464,6 +3686,14 @@ class AgentRuntime:
                 if mode in ("observe", "plan"):
                     return self._blocked_result(
                         "%s mode: memory proposals are blocked" % mode), "blocked"
+                if self._hook_permission(call) == "ask":
+                    allowed, outcome = self._approve_exact(
+                        call, "%s %s" % (name, subject), "low",
+                        ["hook permissionDecision ask"], force=True,
+                        hook_may_allow=(decision != "ask"))
+                    if not allowed:
+                        return self._blocked_result(
+                            "approval required for %s" % name), outcome
                 evidence = [str(item) for item in
                             (args.get("evidence_event_ids") or [])]
                 entry = self.learning_store().propose_memory(
@@ -3490,6 +3720,14 @@ class AgentRuntime:
                 if mode in ("observe", "plan"):
                     return self._blocked_result(
                         "%s mode: skill proposals are blocked" % mode), "blocked"
+                if self._hook_permission(call) == "ask":
+                    allowed, outcome = self._approve_exact(
+                        call, "%s %s" % (name, subject), "low",
+                        ["hook permissionDecision ask"], force=True,
+                        hook_may_allow=(decision != "ask"))
+                    if not allowed:
+                        return self._blocked_result(
+                            "approval required for %s" % name), outcome
                 evidence = [str(item) for item in
                             (args.get("evidence_event_ids") or [])]
                 entry = self.learning_store().propose_skill(
@@ -3585,13 +3823,15 @@ class AgentRuntime:
                     "tool_search first" % (server, tool)), "blocked"
             key = "mcp_call %s/%s %s" % (
                 server, tool, _canonical_json(arguments))
-            if decision != "allow":
+            if decision != "allow" \
+                    or self._hook_permission(call) == "ask":
                 # External calls always need exact approval; the
                 # auto-approve-medium convenience for file edits must
                 # not wave an MCP call through. A permission rule
                 # allow is the only pre-authorization.
                 allowed, outcome = self._approve_exact(
-                    call, key, "medium", ["MCP tool call"], force=True)
+                    call, key, "medium", ["MCP tool call"], force=True,
+                    hook_may_allow=(decision != "ask"))
                 if not allowed:
                     if outcome == "cancel":
                         return self._blocked_result("cancelled by user"), "cancel"
@@ -3656,8 +3896,13 @@ class AgentRuntime:
                           "error": "permission rule denied: %s" % rule})
             return self._blocked_result(
                 "permission rule denied: %s" % rule), "blocked"
+        # Hook permissionDecision merges here: allow skips the
+        # prompt, ask forces it, deny rules already blocked
+        # above, and evaluate's hard floor (prohibited,
+        # outside-workspace) applies either way.
+        effective = self._hook_rule_decision(call, rule_decision)
         decision = self.policy.evaluate(
-            command, self.terminal.current_dir, rule_decision=rule_decision)
+            command, self.terminal.current_dir, rule_decision=effective)
         if not decision.allowed:
             error = decision.error or ""
             if "declined" in error:
@@ -3665,7 +3910,7 @@ class AgentRuntime:
                               "risk_level": decision.risk_level,
                               "reasons": decision.reasons})
                 return self._blocked_result("approval rejected: %s" % command), "rejected"
-            if "approval required" in error and rule_decision != "ask" \
+            if "approval required" in error and effective != "ask" \
                     and self._auto_review(
                         call, command, decision.risk_level,
                         decision.reasons):
@@ -3677,7 +3922,7 @@ class AgentRuntime:
                     decision.risk_level)
                 decision = self.policy.evaluate(
                     command, self.terminal.current_dir,
-                    rule_decision=rule_decision)
+                    rule_decision=effective)
             if not decision.allowed and "approval required" in error \
                     and mode != "dont-ask" \
                     and self.approval_callback is not None:
@@ -3690,7 +3935,7 @@ class AgentRuntime:
                         command, self.terminal.current_dir, decision.risk_level)
                     decision = self.policy.evaluate(
                         command, self.terminal.current_dir,
-                        rule_decision=rule_decision)
+                        rule_decision=effective)
                 else:
                     self._record({"type": "approval_rejected", "command": command,
                                   "risk_level": decision.risk_level,
@@ -3738,6 +3983,7 @@ class AgentRuntime:
         # stashed when the hook ran; PostToolUse context attaches
         # even when the hook denied, because the tool already ran.
         # Neither flips the ok/error status.
+        self._pending_hook_permission.pop(call["id"], None)
         labelled_context = [
             {"event": "PreToolUse",
              "text": self._hook_context_label("PreToolUse", text)}
