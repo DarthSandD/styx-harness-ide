@@ -225,7 +225,9 @@ class TestHooks(unittest.TestCase):
     def test_events_constant(self):
         self.assertEqual(EVENTS, ("PreToolUse", "PostToolUse",
                                   "UserPromptSubmit", "SessionStart",
-                                  "SessionEnd", "Stop"))
+                                  "SessionEnd", "Stop",
+                                  "PreCompact", "PostCompact",
+                                  "SubagentStart", "SubagentStop"))
 
     def test_exit_2_denies_with_stderr_reason(self):
         runner = HookRunner({"PreToolUse": [

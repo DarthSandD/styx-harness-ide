@@ -729,7 +729,34 @@ class AgentRuntime:
                        force: bool = False) -> list[dict]:
         if self.context_engine is None or self._in_compaction:
             return messages
-        from styx_harness.compaction import maybe_compact, reinjection_block
+        from styx_harness.compaction import (
+            PRUNE_THRESHOLD, maybe_compact, messages_tokens,
+            reinjection_block)
+
+        window = int(getattr(self.config,
+                             "context_window_tokens", 0) or 0)
+        trigger = "manual" if force else "auto"
+        # PreCompact fires only when compaction would actually be
+        # attempted (window set and pressure past the prune
+        # threshold, or forced), never on every turn check. A
+        # deny blocks this compaction; the conversation continues
+        # uncompacted and the block is recorded.
+        pre_hook = None
+        if window > 0 and (force or messages_tokens(messages)
+                           / window >= PRUNE_THRESHOLD):
+            pre_hook = self._run_hooks("PreCompact", {
+                "matcher_value": trigger, "trigger": trigger,
+                "message_count": len(messages),
+                "tokens_before": messages_tokens(messages),
+                "window_tokens": window})
+            if pre_hook is not None and pre_hook.decision == "deny":
+                entry = {"type": "compaction_blocked",
+                         "trigger": trigger,
+                         "reason": redact_text(
+                             pre_hook.reason or "denied by hook")}
+                self._append_event("compaction_blocked", entry)
+                self._record(entry)
+                return messages
 
         reinjection = reinjection_block(
             task=self.state.task,
@@ -761,6 +788,24 @@ class AgentRuntime:
             self.compactions.append(report)
             self._append_event("compaction", report)
             self._record({"type": "compaction", **report})
+            # PreCompact context survives compaction by riding
+            # after it, labelled as hook output; PostCompact then
+            # sees the report and may add context the same way.
+            # A PostCompact deny is recorded by _run_hooks but
+            # cannot undo a compaction that already happened.
+            self._inject_hook_context(compacted, "PreCompact",
+                                      pre_hook)
+            post_hook = self._run_hooks("PostCompact", {
+                "matcher_value": trigger, "trigger": trigger,
+                **{key: report.get(key) for key in (
+                    "stage", "pruned_tool_results",
+                    "compacted_messages", "tokens_before",
+                    "tokens_after", "window_tokens",
+                    "summary_source")}})
+            if post_hook is not None \
+                    and post_hook.decision != "deny":
+                self._inject_hook_context(compacted, "PostCompact",
+                                          post_hook)
             self.state.messages = compacted
         return compacted
 
@@ -2865,6 +2910,49 @@ class AgentRuntime:
         except Exception:
             pass
 
+        # SubagentStart: matcher is the profile name. A deny
+        # prevents the child starting at all (session marked
+        # stopped, never "running" forever); additionalContext
+        # joins the child's instructions labelled as hook output
+        # and is persisted with the contract for crash resume.
+        start_hook = self._run_hooks("SubagentStart", {
+            "matcher_value": profile.name,
+            "agent_type": profile.name,
+            "child_session_id": child_id,
+            "depth": self.depth + 1,
+            "objective": envelope["objective"][:2000],
+            "permission_mode": effective_mode,
+            "tools": list(child_tools)})
+        if start_hook is not None and start_hook.decision == "deny":
+            reason = start_hook.reason or "denied by hook"
+            self._record({"type": "hook_denied",
+                          "tool": "SubagentStart",
+                          "profile": profile.name,
+                          "error": redact_text(reason)})
+            try:
+                child_session["delegate_state"]["status"] = "stopped"
+                self.sessions.save(child_session)
+            except Exception:
+                pass
+            if worktree_record is not None:
+                # The child never ran: do not leak its isolation
+                # worktree.
+                from styx_harness.worktree import cleanup
+                cleanup(self.config.data_dir, worktree_record)
+            return self._blocked_result(
+                "SubagentStart hook denied: %s" % reason), "blocked"
+        if start_hook is not None:
+            for text in (getattr(start_hook,
+                                 "additional_context", []) or []):
+                system_extra += "\n\n" + self._hook_context_label(
+                    "SubagentStart", text)
+            try:
+                child_session["delegate_state"]["system_extra"] = \
+                    system_extra
+                self.sessions.save(child_session)
+            except Exception:
+                pass
+
         task_parts = ["Objective: %s" % envelope["objective"]]
         if envelope["context"]:
             task_parts.append("Context from parent:\n%s"
@@ -2940,6 +3028,59 @@ class AgentRuntime:
                     resume_messages = None
             result, timed_out = self._run_child_once(
                 child, child_task, resume_messages, deadline)
+            # SubagentStop: matcher is the profile name. A deny
+            # (decision block/deny or exit 2) sends the reason
+            # back to the child as a continuation instead of
+            # accepting the stop, at most twice, so a hook cannot
+            # loop a child forever; stop_hook_active tells the
+            # hook it is seeing a continuation. Only a finished
+            # child can be sent back: stopped/cancelled/timed-out
+            # children report as-is. additionalContext from the
+            # final SubagentStop is appended to the summary the
+            # parent reads, labelled as hook output.
+            stop_contexts = []
+            stop_attempts = 0
+            while result is not None \
+                    and result.get("status") == "finished" \
+                    and not child.cancelled:
+                stop_hook = self._run_hooks("SubagentStop", {
+                    "matcher_value": profile.name,
+                    "agent_type": profile.name,
+                    "child_session_id": child_id,
+                    "depth": self.depth + 1,
+                    "status": result.get("status", ""),
+                    "summary": str(
+                        result.get("summary", ""))[:4000],
+                    "stop_hook_active": stop_attempts > 0})
+                if stop_hook is None:
+                    break
+                if stop_hook.decision != "deny":
+                    stop_contexts = list(getattr(
+                        stop_hook, "additional_context", []) or [])
+                    break
+                if stop_attempts >= 2:
+                    self._record({
+                        "type": "subagent_stop_hook_exhausted",
+                        "profile": profile.name,
+                        "child_session_id": child_id,
+                        "reason": redact_text(
+                            stop_hook.reason or "denied by hook")})
+                    break
+                stop_attempts += 1
+                reason = stop_hook.reason or "denied by hook"
+                result, timed_out = self._run_child_once(
+                    child,
+                    "A SubagentStop hook blocked stopping: %s\n"
+                    "Address this, then finish." % reason,
+                    result.get("messages"), deadline)
+            if stop_contexts and result is not None:
+                result = dict(result)
+                result["summary"] = (
+                    str(result.get("summary", "")) + "\n\n"
+                    + "\n\n".join(
+                        self._hook_context_label(
+                            "SubagentStop", text)
+                        for text in stop_contexts))
             if envelope["output_schema"] is not None \
                     and result is not None \
                     and result.get("status") == "finished":

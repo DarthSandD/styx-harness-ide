@@ -220,7 +220,11 @@ available.
 
 Hooks are user-configured commands (settings `hooks`, per event:
 `PreToolUse`, `PostToolUse`, `UserPromptSubmit`, `SessionStart`,
-`SessionEnd`, `Stop`) that receive a JSON payload on stdin. Exit 2
+`SessionEnd`, `Stop`, `PreCompact`, `PostCompact`,
+`SubagentStart`, `SubagentStop`) that receive a JSON payload on
+stdin. Matchers select by tool name for tool events, by trigger
+(`manual`/`auto`) for compaction events, and by agent profile
+name for subagent events. Exit 2
 denies with the stderr text as the reason; exit 0 may print a JSON
 object with `decision` (`allow` or `deny`) and `reason`. A hook may
 also return context for the model and a message for you:
@@ -248,9 +252,20 @@ tool result. A denied prompt injects no context at all;
 because the tool already ran. `Stop` and `SessionEnd` context is
 recorded but not injected, since there is no next turn; their
 `systemMessage` still reaches you. A `hookSpecificOutput` naming a
-different event is ignored with a warning. `updatedInput` and
-`permissionDecision` are not implemented: if a hook returns them
-they are ignored, so use `decision` to deny.
+different event is ignored with a warning. On `PreToolUse`, a hook
+may also return `hookSpecificOutput.updatedInput` (replaces the
+tool input before approval; last hook wins) and
+`hookSpecificOutput.permissionDecision` (`allow`, `deny`, or
+`ask`; precedence deny > ask > allow, and an allow only skips the
+approval prompt, never hard blocks). `PreCompact` fires only when
+compaction would actually run; denying it blocks that compaction,
+and its context rides after the compaction. `PostCompact` sees
+the compaction report; denying it is recorded but cannot undo
+the compaction. `SubagentStart` can deny a child from starting
+and add context to its instructions. `SubagentStop` can deny a
+finished child stopping, sending the reason back as a
+continuation at most twice; its final context is appended to the
+summary the parent reads.
 
 ## Advisor consult
 

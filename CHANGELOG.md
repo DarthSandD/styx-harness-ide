@@ -1,5 +1,39 @@
 # Changelog
 
+## 0.42.0
+
+- Hook lifecycle events `PreCompact`, `PostCompact`,
+  `SubagentStart`, and `SubagentStop`, joining the existing six.
+  Compaction hooks match on the trigger (`manual` or `auto`) and
+  subagent hooks on the agent profile name, using the same matcher
+  grammar as tool hooks. `PreCompact` fires only when compaction
+  would actually be attempted (window pressure past the prune
+  threshold, or forced), never on every turn check; a deny
+  (decision `deny`/`block` or exit 2) blocks that compaction, the
+  conversation continues uncompacted, and the block is recorded.
+  `PreCompact` additionalContext survives compaction by riding
+  after it, labelled as hook output. `PostCompact` receives the
+  compaction report (stage, counts, tokens before/after) and may
+  add context the same way; its deny is recorded but cannot undo
+  a compaction that already happened, and its context is then not
+  injected. `SubagentStart` fires in the parent before the child
+  runs: a deny prevents the child starting (its session is marked
+  stopped, not left running), and additionalContext joins the
+  child's instructions labelled as hook output and persists with
+  the delegation contract for crash resume. `SubagentStop` fires
+  when a child finishes: a deny sends the reason back to the
+  child as a continuation instead of accepting the stop, at most
+  twice (`stop_hook_active` tells the hook it is seeing a
+  continuation), so a hook cannot loop a child forever; only a
+  finished child can be sent back, and the final hook's
+  additionalContext is appended to the summary the parent reads.
+  Plugin manifests may declare the new events. Honest limits:
+  workflow/code agent steps reach these events through the same
+  delegate path; a `PreCompact` deny on every attempt leaves the
+  context uncompacted until the hook changes; `SubagentStop`
+  continuations run before output-schema repair, so a schema
+  repair turn does not re-fire the stop hook.
+
 ## 0.41.0
 
 - Hook `updatedInput` and `permissionDecision` on `PreToolUse`:

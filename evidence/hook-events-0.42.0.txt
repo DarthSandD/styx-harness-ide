@@ -1,0 +1,16 @@
+Styx 0.42.0 hook lifecycle events evidence
+Callable hooks through AgentRuntime (fake provider, no model).
+
+== PreCompact deny (matcher manual)
+compactions recorded: 0 messages unchanged: 49
+
+== PreCompact context + PostCompact report
+report: {'stage': 'summarize', 'pruned_tool_results': 10, 'compacted_messages': 40, 'tokens_before': 6596, 'tokens_after': 1320, 'window_tokens': 4000, 'summary_source': 'extractive', 'summary_model': 'fake', 'summary_fallback_reason': 'provider_unsupported'}
+postcompact payload trigger/tokens: manual 6596 -> 1320
+context in compacted: True True
+
+== SubagentStart deny (matcher explore)
+child provider calls: 0 tool ok: False error: SubagentStart hook denied: no exploring today
+
+== SubagentStop deny sends child back once
+child provider calls: 2 summary: 'second with evidence\n\n[Hook additional context from SubagentStop. This comes from a user-configured hook, not from the user or the model.]\nstop note'

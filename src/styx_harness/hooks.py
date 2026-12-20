@@ -37,7 +37,9 @@ import subprocess
 from dataclasses import dataclass, field
 
 EVENTS = ("PreToolUse", "PostToolUse", "UserPromptSubmit",
-          "SessionStart", "SessionEnd", "Stop")
+          "SessionStart", "SessionEnd", "Stop",
+          "PreCompact", "PostCompact",
+          "SubagentStart", "SubagentStop")
 
 # Caps for hook-supplied text (additionalContext, systemMessage).
 # A hook is user-configured code, but its output still lands in the
@@ -255,7 +257,11 @@ class HookRunner:
     def run(self, event, payload):
         payload = dict(payload or {})
         payload.setdefault("event", event)
-        tool_name = payload.get("tool_name")
+        # Matcher subject: tool name for tool events, trigger for
+        # compaction, profile name for subagents. matcher_value is
+        # an internal routing field, not part of the hook payload.
+        tool_name = payload.pop("matcher_value", None) \
+            or payload.get("tool_name")
         result = HookResult()
         saw_allow = False
         allow_reason = ""

@@ -54,7 +54,9 @@ import threading
 PLUGIN_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 CAPABILITIES = ("hooks", "tools")
 HOOK_EVENTS = ("PreToolUse", "PostToolUse", "UserPromptSubmit",
-               "SessionStart", "SessionEnd", "Stop")
+               "SessionStart", "SessionEnd", "Stop",
+               "PreCompact", "PostCompact",
+               "SubagentStart", "SubagentStop")
 
 
 def sha256_file(path: str) -> str:
