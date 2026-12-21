@@ -63,19 +63,22 @@ class GatewayQueueTests(unittest.TestCase):
                 self._message("first", mid="1"))))
         leader.start()
         self.assertTrue(started.wait(5))
-        waiters = [
-            threading.Thread(target=lambda t=t, m=m: results.update(
-                {t: core.handle_message(
-                    self._message(t, mid=m))}))
-            for t, m in (("second", "2"), ("third", "3"))]
-        for waiter in waiters:
+        waiters = []
+        # Start waiters one at a time, waiting for each to
+        # enqueue: thread scheduling must not decide batch order.
+        for index, (text, mid) in enumerate(
+                (("second", "2"), ("third", "3")), 1):
+            waiter = threading.Thread(
+                target=lambda t=text, m=mid: results.update(
+                    {t: core.handle_message(
+                        self._message(t, mid=m))}))
             waiter.start()
-        # Both queue behind the active run; nothing runs yet.
-        for _ in range(100):
-            if core.queue_status().get(
-                    "telegram:100", {}).get("queued") == 2:
-                break
-            threading.Event().wait(0.02)
+            waiters.append(waiter)
+            for _ in range(100):
+                if core.queue_status().get(
+                        "telegram:100", {}).get("queued") == index:
+                    break
+                threading.Event().wait(0.02)
         self.assertEqual(
             core.queue_status()["telegram:100"],
             {"running": True, "queued": 2})
