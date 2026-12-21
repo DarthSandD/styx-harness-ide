@@ -173,7 +173,9 @@ First run is local-only: the desktop defaults to the offline mock.
   polling a mailbox over IMAP, Signal by polling a local
   signal-cli-rest-api instance, WhatsApp over Meta's official
   Cloud API with a signed webhook behind the operator's
-  public HTTPS URL),
+  public HTTPS URL; one run at a time per chat, with distinct
+  messages arriving during a run queued into a single follow-up
+  run and redelivered message ids dropped),
   recipes with a deterministic DAG runner and verifier retries,
   checksum-pinned subprocess plugins, and local, Docker, and SSH
   terminal backends behind the same policy gates.

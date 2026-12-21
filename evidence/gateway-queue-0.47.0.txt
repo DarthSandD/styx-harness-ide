@@ -1,0 +1,15 @@
+Stage 52 gateway event queue evidence (0.47.0)
+Hermes v1.0.8 delta: webhooks can queue distinct events for a single run.
+
+while first run active, queue_status = {'telegram:100': {'running': True, 'queued': 2}}
+duplicate redelivery of msg 1 -> duplicate_dropped
+runs executed: 2
+run 1 text:
+fix the build
+run 2 text:
+2 messages arrived while the previous run was active. Handle all of them, in order:
+1. also update the changelog
+2. then run the tests
+replies sent: 2
+queued results: {'leader': ('finished', False, 1), '2': ('finished', True, 2), '3': ('finished', True, 2)}
+queue_status after drain = {}

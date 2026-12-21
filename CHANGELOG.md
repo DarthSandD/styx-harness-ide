@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.47.0
+
+- Gateway event queue: one run at a time per chat. Task
+  messages arriving while a chat's run is active (a webhook
+  burst, a second message during a long task) no longer race
+  the same session; distinct queued events from the same
+  principal combine into a single follow-up run, in arrival
+  order, with one reply. A redelivered event (same sender and
+  platform message id, while queued, running, or recently
+  finished) is dropped and never runs twice; the same text
+  under a new id, or the same timestamp id from another
+  sender, is a distinct event. Two principals in one chat
+  never merge under one profile. Pairing and approval replies
+  bypass the queue so an approval always reaches the waiting
+  run, different chats still run concurrently, the queue is
+  capped at 20 per chat with a plain refusal past it, and a
+  failed run releases its waiters and lets the queue drain.
+- Desktop looks: the shell now fills the window height on
+  every page (the sidebar background no longer ends partway
+  down non-chat pages), and sidebar project paths show their
+  last segments instead of truncating away the part that
+  distinguishes them; the full path is in the tooltip. The
+  chat status bar stays on one line, version included.
+
 ## 0.46.0
 
 - Shared projects across profiles. `styx project add <name>

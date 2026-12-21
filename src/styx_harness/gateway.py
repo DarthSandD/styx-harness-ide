@@ -55,6 +55,19 @@ service window, outside it an approved template is required
 and templates are not implemented; no unofficial linked-device
 bridge is bundled, so a personal number cannot be driven.
 
+One run at a time per chat. Task messages that arrive while a
+chat's run is active (a webhook burst, a second message during a
+long task) queue instead of racing the same session: distinct
+queued events from the same principal combine into a single
+follow-up run, in arrival order, with one reply. A redelivered
+event (same platform message id, while queued, running, or
+recently finished) is dropped as a duplicate and never runs
+twice. Pairing and approval replies bypass the queue, so an
+approval can always reach the run waiting for it. Different
+chats still run concurrently, and the per-chat queue is capped:
+past the cap the sender is told plainly instead of the message
+vanishing.
+
 Approvals in chat are exact approvals, same as the terminal: the
 approval prompt shows the exact command or key and a short hash
 bound to it. The reply must be `approve <hash>` or `deny <hash>`
@@ -102,6 +115,12 @@ DEFAULT_WHATSAPP_WEBHOOK_HOST = "127.0.0.1"
 DEFAULT_WHATSAPP_WEBHOOK_PORT = 18767
 APPROVAL_TIMEOUT_SECONDS = 300.0
 PAIRING_CODE_TTL_SECONDS = 600.0
+# Per-chat task queue: distinct events waiting behind the active
+# run combine into one follow-up run. The cap is a flood guard,
+# not a workflow limit; past it the sender gets a plain refusal.
+MAX_QUEUED_PER_CHAT = 20
+# Finished message ids remembered per chat for duplicate drops.
+RECENT_MESSAGE_IDS_PER_CHAT = 100
 
 
 def _now_iso() -> str:
@@ -330,6 +349,27 @@ class PendingApproval:
         return redact_text("\n".join(lines))
 
 
+@dataclass
+class _QueuedTask:
+    principal: Principal
+    message: InboundMessage
+    text: str
+    event: threading.Event = field(
+        default_factory=threading.Event)
+    result: dict | None = None
+
+    @property
+    def principal_key(self) -> tuple:
+        # Only one principal's queued events may combine into a
+        # single run: a shared chat must never merge two users'
+        # tasks under one profile or permission set.
+        return (self.principal.channel,
+                self.principal.platform_user_id,
+                self.principal.profile,
+                self.principal.permission_mode,
+                tuple(self.principal.allowed_tools or ()))
+
+
 class GatewayCore:
     """Channel-neutral routing and approval logic.
 
@@ -337,6 +377,13 @@ class GatewayCore:
     with summary, session_id, status, denied_actions. send_fn(
     channel, chat_id, text) delivers a reply. The core never talks
     to a network itself.
+
+    Task messages serialize per (channel, chat): one active run,
+    distinct events arriving during it queue and combine into a
+    single follow-up run per principal. handle_message blocks
+    until the caller's batch finishes, which matches the adapter
+    contract (one thread per inbound message); pairing and
+    approval replies never queue.
     """
 
     def __init__(self, store: GatewayStore, runner, send_fn,
@@ -351,6 +398,9 @@ class GatewayCore:
         self.channel_tools = channel_tools or {}
         self._pending: dict[tuple, PendingApproval] = {}
         self._lock = threading.Lock()
+        # (channel, chat_id) -> {"running": bool, "pending": [...],
+        # "active_ids": set, "recent_ids": [oldest..newest]}
+        self._chat_state: dict[tuple, dict] = {}
 
     def effective_tools(self, principal: Principal):
         lists = []
@@ -403,20 +453,193 @@ class GatewayCore:
         if approval_reply is not None:
             return approval_reply
 
+        return self._dispatch_task(principal, message, text)
+
+    def queue_status(self) -> dict:
+        """Per-chat run/queue depth, for status surfaces."""
+        with self._lock:
+            return {
+                "%s:%s" % key: {
+                    "running": bool(state["running"]),
+                    "queued": len(state["pending"]),
+                }
+                for key, state in sorted(self._chat_state.items())
+                if state["running"] or state["pending"]
+            }
+
+    @staticmethod
+    def _event_id(message) -> str:
+        # Duplicate identity is sender + platform id: some
+        # adapters (Signal) only carry a timestamp, which two
+        # senders in one group chat can share.
+        message_id = str(message.message_id or "")
+        if not message_id:
+            return ""
+        return "%s:%s" % (message.platform_user_id, message_id)
+
+    def _dispatch_task(self, principal, message, text) -> dict:
+        key = (message.channel, str(message.chat_id))
+        entry = _QueuedTask(principal, message, text)
+        message_id = self._event_id(message)
+        with self._lock:
+            state = self._chat_state.setdefault(key, {
+                "running": False, "pending": [],
+                "active_ids": set(), "recent_ids": []})
+            if message_id and (
+                    message_id in state["active_ids"]
+                    or message_id in state["recent_ids"]
+                    or any(self._event_id(e.message) == message_id
+                           for e in state["pending"])):
+                # Redelivery of an event already queued, running,
+                # or recently finished: never run it twice, and
+                # send no second reply.
+                return {"status": "duplicate_dropped", "reply": "",
+                        "profile": principal.profile,
+                        "session_id": "", "denied_actions": [],
+                        "duplicate": True, "queued": False,
+                        "batch_size": 0}
+            if state["running"]:
+                if len(state["pending"]) >= MAX_QUEUED_PER_CHAT:
+                    reply = (
+                        "Queue full for this chat (%d tasks already "
+                        "waiting behind the active run). Nothing "
+                        "was queued; send it again when the current "
+                        "run finishes." % MAX_QUEUED_PER_CHAT)
+                    result = {"status": "queue_full",
+                              "reply": reply,
+                              "profile": principal.profile,
+                              "session_id": "",
+                              "denied_actions": [],
+                              "queued": False, "batch_size": 0}
+                    entry.result = result
+                else:
+                    state["pending"].append(entry)
+                queued = entry.result is None
+            else:
+                state["running"] = True
+                state["active_ids"] = (
+                    {message_id} if message_id else set())
+                queued = False
+        if entry.result is not None:
+            self._send(message, entry.result["reply"])
+            return entry.result
+        if queued:
+            entry.event.wait()
+            return entry.result
+        # Leader: run this batch, then keep draining queued
+        # distinct events into single follow-up runs until the
+        # chat is idle. Every waiter is released exactly once,
+        # even when a run or a reply send fails.
+        try:
+            result = self._run_batch([entry])
+            while True:
+                with self._lock:
+                    state = self._chat_state[key]
+                    if not state["pending"]:
+                        state["running"] = False
+                        state["active_ids"] = set()
+                        break
+                    first = state["pending"][0]
+                    batch = [first]
+                    rest = []
+                    for other in state["pending"][1:]:
+                        if (not rest and other.principal_key
+                                == first.principal_key):
+                            batch.append(other)
+                        else:
+                            rest.append(other)
+                    state["pending"] = rest
+                    state["active_ids"] = {
+                        self._event_id(e.message)
+                        for e in batch} - {""}
+                try:
+                    batch_result = self._run_batch(batch)
+                except BaseException:
+                    # Waiters already popped from pending must
+                    # still be released, whatever failed.
+                    for queued_entry in batch:
+                        queued_entry.result = {
+                            "status": "error",
+                            "reply": "The queued run failed "
+                                     "before it finished; send "
+                                     "the task again.",
+                            "profile":
+                                queued_entry.principal.profile,
+                            "session_id": "",
+                            "denied_actions": [],
+                            "queued": True,
+                            "batch_size": len(batch)}
+                        queued_entry.event.set()
+                    raise
+                for queued_entry in batch:
+                    queued_entry.result = dict(
+                        batch_result, queued=True)
+                    queued_entry.event.set()
+            return result
+        except BaseException:
+            with self._lock:
+                state = self._chat_state.get(key)
+                stranded = []
+                if state is not None:
+                    stranded = state["pending"]
+                    state["pending"] = []
+                    state["running"] = False
+                    state["active_ids"] = set()
+            for queued_entry in stranded:
+                queued_entry.result = {
+                    "status": "error",
+                    "reply": "The queued run was interrupted "
+                             "before it started; send the task "
+                             "again.",
+                    "profile": queued_entry.principal.profile,
+                    "session_id": "", "denied_actions": [],
+                    "queued": True, "batch_size": 0}
+                queued_entry.event.set()
+            raise
+
+    def _run_batch(self, entries) -> dict:
+        first = entries[0]
+        principal, message = first.principal, first.message
+        if len(entries) == 1:
+            text = first.text
+        else:
+            lines = [
+                "%d messages arrived while the previous run was "
+                "active. Handle all of them, in order:"
+                % len(entries)]
+            for index, entry in enumerate(entries, 1):
+                lines.append("%d. %s" % (index, entry.text))
+            text = "\n".join(lines)
+
         def approval_callback(key, cwd, risk, reasons):
             return self._request_approval(
                 principal, message, key, cwd, risk, reasons)
 
-        result = self.runner(
-            principal, str(message.chat_id), text,
-            approval_callback, self.effective_tools(principal)) or {}
+        try:
+            result = self.runner(
+                principal, str(message.chat_id), text,
+                approval_callback,
+                self.effective_tools(principal)) or {}
+        except Exception as exc:  # queue must never wedge
+            result = {"status": "error",
+                      "summary": "Run failed: %s"
+                                 % redact_text(str(exc))}
+        if not isinstance(result, dict):
+            result = {"status": "error",
+                      "summary": "Run failed: runner returned "
+                                 "no result."}
         session_id = str(result.get("session_id", "") or "")
         if session_id:
-            self.store.bind_chat_session(
-                message.channel, str(message.chat_id), session_id,
-                principal.profile)
+            try:
+                self.store.bind_chat_session(
+                    message.channel, str(message.chat_id),
+                    session_id, principal.profile)
+            except Exception:
+                pass  # binding is bookkeeping, never fatal
         summary = str(result.get("summary", "") or "").strip()
-        denied = list(result.get("denied_actions") or [])
+        raw_denied = result.get("denied_actions") or []
+        denied = [str(item) for item in raw_denied] \
+            if isinstance(raw_denied, (list, tuple)) else []
         reply_lines = []
         if summary:
             reply_lines.append(summary)
@@ -426,11 +649,34 @@ class GatewayCore:
                                      "; ".join(denied)))
         reply = redact_text("\n".join(reply_lines)
                             or "(no summary)")
-        self._send(message, reply)
-        return {"status": str(result.get("status", "finished")),
-                "reply": reply, "profile": principal.profile,
-                "session_id": session_id,
-                "denied_actions": denied}
+        reply_error = ""
+        try:
+            self._send(message, reply)
+        except Exception as exc:
+            reply_error = redact_text(str(exc))
+        # Remember finished ids so a late redelivery drops
+        # instead of re-running.
+        key = (message.channel, str(message.chat_id))
+        with self._lock:
+            state = self._chat_state.get(key)
+            if state is not None:
+                for entry in entries:
+                    message_id = self._event_id(entry.message)
+                    if message_id:
+                        state["recent_ids"].append(message_id)
+                del state["recent_ids"][
+                    :-RECENT_MESSAGE_IDS_PER_CHAT]
+        outcome = {"status": str(result.get("status", "finished")),
+                   "reply": reply, "profile": principal.profile,
+                   "session_id": session_id,
+                   "denied_actions": denied,
+                   "queued": False, "batch_size": len(entries),
+                   "message_ids": [
+                       str(e.message.message_id or "")
+                       for e in entries]}
+        if reply_error:
+            outcome["reply_error"] = reply_error
+        return outcome
 
     def _send(self, message: InboundMessage, text: str) -> None:
         self.send_fn(message.channel, str(message.chat_id),

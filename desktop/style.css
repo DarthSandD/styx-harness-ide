@@ -66,7 +66,7 @@ h3 { font-size: 12px; }
 .title-center { flex: 1; text-align: center; }
 .brand { font-weight: 700; font-size: 14px; }
 #workspace-name { color: var(--secondary); margin-left: 8px; }
-#shell { display: flex; min-height: 520px; }
+#shell { display: flex; height: calc(100vh - 41px); min-height: 520px; }
 #sidebar { width: 237px; min-width: 237px; box-sizing: border-box; background: var(--sidebar-bg); border-right: 1px solid var(--stroke); padding: 12px; overflow: auto; }
 #rightbar { width: 237px; min-width: 237px; box-sizing: border-box; background: var(--sidebar-bg); border-left: 1px solid var(--stroke); padding: 12px; overflow: auto; }
 #rightbar.wide { width: 420px; min-width: 420px; }
@@ -154,9 +154,10 @@ li button { margin: 2px 0; }
 #task-input { border: none; background: transparent; flex: 1; font-size: 14px; outline: none; min-width: 0; }
 .send-btn { width: auto; height: 28px; border-radius: 14px; background: #111; color: #fff; border: none; font-size: 12px; padding: 0 12px; flex-shrink: 0; }
 .stop-btn { border: none; background: transparent; color: var(--tertiary); font-size: 12px; flex-shrink: 0; }
-#chat-statusbar { display: flex; gap: 12px; align-items: center; font-size: 11px; color: var(--tertiary); border-top: 1px solid var(--stroke); padding: 6px 4px 12px; max-width: 720px; margin: 0 auto; width: 100%; box-sizing: border-box; }
-#chat-statusbar .status-spacer { flex: 1; }
-#chat-statusbar select { border: none; background: transparent; font-size: 11px; color: var(--tertiary); }
+#chat-statusbar { display: flex; flex-wrap: nowrap; white-space: nowrap; overflow: hidden; gap: 8px; align-items: center; font-size: 11px; color: var(--tertiary); border-top: 1px solid var(--stroke); padding: 6px 4px 12px; max-width: 720px; margin: 0 auto; width: 100%; box-sizing: border-box; }
+#chat-statusbar .status-spacer { flex: 1; min-width: 0; }
+#chat-statusbar > span, #chat-statusbar > label, #model-btn { flex-shrink: 0; }
+#chat-statusbar select { border: none; background: transparent; font-size: 11px; color: var(--tertiary); width: 104px; }
 
 /* v6 pass 2: traffic dots, empty states, session markers, statusbar label, send circle. */
 #titlebar button:not(.dot) { border: none; background: transparent; color: var(--tertiary); font-size: 12px; }

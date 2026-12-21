@@ -1121,11 +1121,20 @@ async function loadProjects() {
         : "shared by " + project.owner;
       b.appendChild(el("span", project.name + " ", "project-name"));
       b.appendChild(el("span", badge, "project-badge"));
+      // Show the tail of the path: the last segments are what
+      // distinguish projects, and right-truncation ate exactly
+      // those. The full path stays in the tooltip.
+      const segments = String(project.path).split(/[\\/]+/)
+        .filter(Boolean);
+      const tail2 = segments.slice(-2).join("/");
+      const shownPath = segments.length > 2
+        ? "…/" + (tail2.length <= 28 ? tail2 : segments.at(-1))
+        : project.path;
       b.appendChild(el("span",
-        project.path + (project.path_exists ? "" : " [missing path]"),
+        shownPath + (project.path_exists ? "" : " [missing path]"),
         "project-path"));
-      b.title = project.description
-        ? project.name + ": " + project.description : project.path;
+      b.title = project.path + (project.description
+        ? "\n" + project.name + ": " + project.description : "");
       if (!project.path_exists) {
         b.disabled = true;
       } else {
