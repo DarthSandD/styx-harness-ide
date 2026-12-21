@@ -4417,6 +4417,9 @@ def build_parser() -> argparse.ArgumentParser:
                         choices=["skip", "queue"])
     cron_p.add_argument("--missed", default="skip",
                         choices=["skip", "run_once"])
+    cron_p.add_argument("--jitter-seconds", type=int, default=0,
+                        help="delay each fire by a deterministic "
+                             "0..N seconds (0-3600, default 0)")
     cron_p.add_argument("--disabled", action="store_true")
     cron_p.add_argument("--param", action="append", default=[],
                         help="recipe param key=value")

@@ -404,6 +404,8 @@ def cmd_cron(args) -> int:
                 "overlap": getattr(args, "overlap", "skip")
                            or "skip",
                 "missed": getattr(args, "missed", "skip") or "skip",
+                "jitter_seconds": getattr(
+                    args, "jitter_seconds", 0) or 0,
                 "enabled": not bool(
                     getattr(args, "disabled", False)),
                 "params": _parse_params(
@@ -419,6 +421,9 @@ def cmd_cron(args) -> int:
             if saved.get("schedule_text"):
                 print('Schedule text: "%s"'
                       % saved["schedule_text"])
+            if saved.get("jitter_seconds"):
+                print("Jitter: each fire delayed a deterministic "
+                      "0-%ds" % saved["jitter_seconds"])
             print("Next fire: %s" % schedule.next_fire(
                 datetime.now().astimezone()).isoformat())
             print("Unattended policy: exact approvals deny and are "
@@ -448,10 +453,13 @@ def cmd_cron(args) -> int:
                     schedule = CronSchedule(job["schedule"])
                     text = ('  "%s"' % job["schedule_text"]
                             if job.get("schedule_text") else "")
-                    print("%s  [%s] %s  %s%s  next %s" % (
+                    jitter = ("  jitter %ds"
+                              % job["jitter_seconds"]
+                              if job.get("jitter_seconds") else "")
+                    print("%s  [%s] %s  %s%s%s  next %s" % (
                         job["id"], profile_name,
                         "enabled" if job["enabled"] else "disabled",
-                        job["schedule"], text,
+                        job["schedule"], text, jitter,
                         schedule.next_fire(
                             datetime.now().astimezone()
                         ).strftime("%Y-%m-%d %H:%M")))
@@ -565,6 +573,11 @@ def _print_cron_record(record: dict) -> None:
         record.get("job_id", ""), record.get("status", ""),
         record.get("profile", ""),
         record.get("scheduled_for", "")))
+    if record.get("jitter_seconds"):
+        print("  jitter: offset %ss (window %ss, effective %s)"
+              % (record.get("jitter_offset_seconds", 0),
+                 record["jitter_seconds"],
+                 record.get("effective_at", "")))
     if record.get("summary"):
         print("  %s" % str(record["summary"])[:300])
     for denied in record.get("denied_actions") or []:

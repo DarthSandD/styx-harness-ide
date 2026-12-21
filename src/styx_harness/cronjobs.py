@@ -50,6 +50,25 @@ minute). A tick that repeats, a daemon restarted mid-minute, or a
 system cron overlap cannot execute the same fire twice: the key is
 claimed in the history before the run starts.
 
+Per-job jitter (Stage 49): jitter_seconds (0-3600, default 0)
+delays each fire by a deterministic offset in [0, jitter_seconds],
+hashed from the job id and scheduled minute, so many jobs sharing
+a minute spread out instead of stampeding, and the same fire
+always gets the same offset across ticks and restarts. Jitter
+only ever delays, never advances, a fire. Missed/overlap
+determination is unchanged: missed is judged when the fire is
+first seen due, overlap when it actually runs. A due fire whose
+effective time (scheduled minute plus offset) is still ahead is
+recorded in the job's persisted pending_fires list, so advancing
+last_tick_at cannot lose it; the first tick at or after the
+effective time runs it exactly once (the idempotency key still
+guards duplicates) and clears it. A pending fire whose minute no
+longer matches an edited schedule is dropped, and a disabled job's
+pending fires simply wait: disabling pauses them, re-enabling
+lets a still-valid pending fire run. The daemon tick interval is
+the granularity floor: an offset of 30s with a 60s tick still
+starts on a tick boundary, never mid-interval.
+
 Supervision has two shapes: `styx cron daemon` (foreground loop
 with a lock file and heartbeat) and `styx cron tick` (one shot,
 for system cron or a systemd timer). Both call the same tick.
@@ -69,6 +88,7 @@ JOB_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 OVERLAP_POLICIES = ("skip", "queue")
 MISSED_POLICIES = ("skip", "run_once")
 DELIVERY_TARGETS = ("file", "log", "gateway", "none")
+MAX_JITTER_SECONDS = 3600
 
 
 def _now_iso(moment: datetime | None = None) -> str:
@@ -536,6 +556,31 @@ def validate_job(job: dict) -> dict:
         raise ValueError(
             "cron job %s missed must be skip or run_once" % job_id)
     job["missed"] = missed
+    jitter = job.get("jitter_seconds", 0)
+    if isinstance(jitter, bool) or not isinstance(jitter, int) \
+            or not 0 <= jitter <= MAX_JITTER_SECONDS:
+        raise ValueError(
+            "cron job %s jitter_seconds must be an integer "
+            "between 0 and %d (got %r)"
+            % (job_id, MAX_JITTER_SECONDS, jitter))
+    job["jitter_seconds"] = jitter
+    # Pending jittered fires are internal state, not user input:
+    # sanitize rather than reject, so a hand-edited jobs.json
+    # cannot make the whole job vanish on load. The singular
+    # pending_fire spelling is accepted and folded into the list.
+    raw_pending = job.get("pending_fires")
+    entries = list(raw_pending) if isinstance(raw_pending, list) \
+        else []
+    if job.get("pending_fire"):
+        entries.append(job["pending_fire"])
+    pending = set()
+    for entry in entries:
+        parsed = _parse_iso(entry)
+        if parsed is not None:
+            pending.add(_now_iso(
+                parsed.replace(second=0, microsecond=0)))
+    job["pending_fires"] = sorted(pending)
+    job.pop("pending_fire", None)
     job["enabled"] = bool(job.get("enabled", True))
     job["params"] = job.get("params") or {}
     if not isinstance(job["params"], dict):
@@ -767,12 +812,51 @@ def idempotency_key(job_id: str, scheduled_for: datetime) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
 
 
+def jitter_offset_seconds(job_id: str, scheduled_for: datetime,
+                          jitter_seconds: int) -> int:
+    """Deterministic delay in [0, jitter_seconds] for one fire.
+
+    Hashed from the job id and scheduled minute only, so the same
+    fire gets the same offset on every tick and after a restart,
+    while different jobs (or minutes) spread across the window.
+    An aware scheduled_for is normalized to UTC first, so the
+    offset does not depend on which timezone representation the
+    caller happened to hold.
+    """
+    if isinstance(jitter_seconds, bool) \
+            or not isinstance(jitter_seconds, int) \
+            or jitter_seconds <= 0:
+        return 0
+    moment = scheduled_for
+    if moment.tzinfo is not None:
+        moment = moment.astimezone(timezone.utc)
+    raw = "jitter|%s|%s" % (
+        job_id, moment.strftime("%Y-%m-%dT%H:%M"))
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+    return int(digest[:16], 16) % (jitter_seconds + 1)
+
+
+def _jitter_fields(job: dict, scheduled_for: datetime,
+                   offset: int) -> dict:
+    """Audit fields for a jittered fire; empty when no jitter."""
+    configured = job.get("jitter_seconds", 0) or 0
+    if not configured and not offset:
+        return {}
+    return {
+        "jitter_seconds": configured,
+        "jitter_offset_seconds": offset,
+        "effective_at": _now_iso(
+            scheduled_for + timedelta(seconds=offset)),
+    }
+
+
 # -- tick and daemon --------------------------------------------------------
 
 
 def run_job_once(store: CronStore, job: dict, runner,
                  scheduled_for: datetime, deliver_fn=None,
-                 trigger: str = "schedule") -> dict:
+                 trigger: str = "schedule",
+                 jitter_offset_seconds: int | None = None) -> dict:
     """Execute one fire through runner(job) -> result dict.
 
     The runner owns the agent execution and the unattended policy;
@@ -780,11 +864,19 @@ def run_job_once(store: CronStore, job: dict, runner,
     dict keys: status, summary, session_id, denied_actions, error.
     """
     key = idempotency_key(job["id"], scheduled_for)
+    # Jitter audit fields only for a scheduled fire that went
+    # through tick's jitter path; a manual run-now of a jittered
+    # job was not delayed and must not claim it was.
+    jitter_fields = _jitter_fields(
+        job, scheduled_for, jitter_offset_seconds) \
+        if trigger == "schedule" \
+        and jitter_offset_seconds is not None else {}
     if trigger == "schedule" and key in store.claimed_keys():
         return {"job_id": job["id"], "status": "duplicate",
                 "idempotency_key": key,
                 "scheduled_for": _now_iso(scheduled_for),
-                "profile": job.get("profile", "default")}
+                "profile": job.get("profile", "default"),
+                **jitter_fields}
     started = datetime.now(timezone.utc)
     base = {
         "job_id": job["id"],
@@ -794,6 +886,7 @@ def run_job_once(store: CronStore, job: dict, runner,
         "idempotency_key": key if trigger == "schedule" else
             "%s-%s" % (key, trigger),
         "started_at": _now_iso(started),
+        **jitter_fields,
     }
     store._append_history({**base, "status": "running"})
     try:
@@ -829,15 +922,21 @@ def tick(store: CronStore, runner, now: datetime | None = None,
     (last_tick, now]; a job seen for the first time only records
     its baseline, so adding a job never fires it retroactively,
     unless its missed policy is run_once and a fire is already due
-    this minute.
+    this minute. A jittered due fire whose effective time is
+    still ahead is persisted as pending instead of running, and
+    runs on the first tick at or after its effective time.
     """
     now = now or datetime.now().astimezone()
     if now.tzinfo is None:
         now = now.astimezone()
     results: list[dict] = []
     running = store.running_job_ids()
+    claimed = None  # loaded lazily, only if a job has pending
     for job in store.load_jobs():
         if not job.get("enabled", True):
+            # Disabled pauses everything, pending jittered fires
+            # included: they stay persisted and do not run until
+            # the job is re-enabled (then still schedule-checked).
             continue
         schedule = CronSchedule(job["schedule"])
         last_tick = _parse_iso(job.get("last_tick_at", ""))
@@ -861,32 +960,88 @@ def tick(store: CronStore, runner, now: datetime | None = None,
                     # minute is on time; older ones are dropped.
                     current = now.replace(second=0, microsecond=0)
                     due = [f for f in fires if f == current]
+        # Pending jittered fires from earlier ticks, revalidated:
+        # a minute that no longer matches an edited schedule, or
+        # one already claimed in history, is dropped rather than
+        # fired wrongly. A removed job never reaches here at all.
+        pending: list[datetime] = []
+        if job.get("pending_fires") and claimed is None:
+            claimed = store.claimed_keys()
+        for raw in job.get("pending_fires", []):
+            parsed = _parse_iso(raw)
+            if parsed is None:
+                continue
+            fire = parsed.astimezone(now.tzinfo).replace(
+                second=0, microsecond=0)
+            if not schedule.matches(fire):
+                continue
+            if idempotency_key(job["id"], fire) in claimed:
+                continue
+            if fire not in pending:
+                pending.append(fire)
+        # Fresh due fires and pending fires are one candidate set
+        # (a fire can be both if last_tick_at never advanced past
+        # it); jitter then splits ready from still-deferred.
+        candidates = {}
+        for fire in pending + due:
+            offset = jitter_offset_seconds(
+                job["id"], fire, job.get("jitter_seconds", 0))
+            candidates[fire] = (offset,
+                                fire + timedelta(seconds=offset))
+        ready = []
+        deferred = []
+        for fire in sorted(candidates,
+                           key=lambda f: (candidates[f][1], f)):
+            offset, effective = candidates[fire]
+            entry = (fire, offset, effective)
+            if effective <= now:
+                ready.append(entry)
+            else:
+                deferred.append(entry)
         queued = bool(job.get("queued"))
         if dry_run:
-            for fire in due:
-                results.append({
+            # Report every candidate with its jitter/effective
+            # time, deferred ones included; persist nothing: no
+            # pending write, no last_tick_at advance.
+            for fire, offset, effective in ready + deferred:
+                record = {
                     "job_id": job["id"], "status": "would_run",
                     "profile": job["profile"],
                     "scheduled_for": _now_iso(fire),
                     "idempotency_key": idempotency_key(
                         job["id"], fire),
-                })
-            if queued and not due:
+                    **_jitter_fields(job, fire, offset),
+                }
+                if effective > now:
+                    record["deferred"] = True
+                results.append(record)
+            if queued and not ready:
                 results.append({
                     "job_id": job["id"], "status": "would_run",
                     "profile": job["profile"],
                     "scheduled_for": _now_iso(now),
                     "trigger": "queued"})
             continue
-        store._update_job(job["id"], last_tick_at=_now_iso(now))
-        if not due and queued and job["id"] not in running:
+        # Advance last_tick_at and persist the deferred set in
+        # one write, before any run: ready fires leave pending
+        # here, and run_job_once claims their idempotency key in
+        # history before the runner starts, so a crash mid-run
+        # cannot re-fire them either.
+        store._update_job(
+            job["id"], last_tick_at=_now_iso(now),
+            pending_fires=[_now_iso(fire)
+                           for fire, _offset, _eff in deferred])
+        if not ready and queued and job["id"] not in running:
             store._update_job(job["id"], queued=False)
             results.append(run_job_once(
                 store, job, runner, now, deliver_fn=deliver_fn,
                 trigger="queued"))
             continue
-        for fire in due:
+        for fire, offset, _effective in ready:
+            jitter_fields = _jitter_fields(job, fire, offset)
             if job["id"] in running:
+                # Overlap is judged now, at actual run time, not
+                # when the fire was first seen due.
                 if job["overlap"] == "queue":
                     store._update_job(job["id"], queued=True)
                     record = {
@@ -897,6 +1052,7 @@ def tick(store: CronStore, runner, now: datetime | None = None,
                         "summary": "queued behind a running "
                                    "instance (overlap policy)",
                         "denied_actions": [],
+                        **jitter_fields,
                     }
                     store._append_history(record)
                     results.append(record)
@@ -911,12 +1067,14 @@ def tick(store: CronStore, runner, now: datetime | None = None,
                         "denied_actions": [],
                         "idempotency_key": idempotency_key(
                             job["id"], fire),
+                        **jitter_fields,
                     }
                     store._append_history(record)
                     results.append(record)
                 continue
             results.append(run_job_once(
-                store, job, runner, fire, deliver_fn=deliver_fn))
+                store, job, runner, fire, deliver_fn=deliver_fn,
+                jitter_offset_seconds=offset))
             running.discard(job["id"])
     return results
 

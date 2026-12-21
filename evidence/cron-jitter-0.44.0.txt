@@ -1,0 +1,12 @@
+Stage 49 evidence: per-job cron jitter (0.44.0), 2026-12-21
+alpha offset in 0..600: 553
+beta offset in 0..600: 480
+gamma offset in 0..600: 23
+delta offset in 0..600: 274
+deterministic: True
+spread offset: 532
+tick at fire minute: []
+pending persisted: ['2026-12-21T09:00:00Z'] runs: []
+tick at effective: [{'job_id': 'spread', 'status': 'finished', 'jitter_offset_seconds': 532, 'effective_at': '2026-12-21T09:08:52Z'}]
+runs: ['spread'] pending after: []
+repeat tick: [] runs: ['spread']

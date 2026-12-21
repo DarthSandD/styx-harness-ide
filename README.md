@@ -156,7 +156,9 @@ First run is local-only: the desktop defaults to the offline mock.
 - Isolated profiles, durable cron jobs (five-field cron or
   natural language such as `every weekday at 9am`, canonicalized
   deterministically with no model call; `styx cron parse`
-  previews the expression), a messaging gateway
+  previews the expression; optional per-job `--jitter-seconds`
+  spreads fires sharing a minute by a deterministic delay),
+  a messaging gateway
   (Telegram, Discord, Slack, Email, Signal, and WhatsApp with
   allowlist pairing and in-chat exact approvals; Discord and
   Slack receive by polling configured channels, Email by

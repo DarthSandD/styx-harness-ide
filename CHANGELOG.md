@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.44.0
+
+- Per-job cron jitter. `styx cron add --jitter-seconds N`
+  (0-3600, default 0) delays each fire by a deterministic
+  offset in [0, N] hashed from the job id and scheduled
+  minute, so jobs sharing a minute spread out instead of
+  stampeding and the same fire always gets the same offset
+  across ticks and restarts. Jitter only delays, never
+  advances. A due fire whose effective time is still ahead
+  is persisted in the job's `pending_fires` list, so
+  advancing `last_tick_at` cannot lose it; the first tick at
+  or after the effective time runs it exactly once (the
+  existing idempotency key still guards duplicates).
+  Missed policy is judged when the fire is first seen due,
+  overlap policy when it actually runs; a pending minute
+  that no longer matches an edited schedule, or is already
+  claimed, is dropped, and a disabled job's pending fires
+  wait until re-enable. Run history records the window,
+  applied offset, and effective time; dry-run ticks report
+  deferred fires and persist nothing. Desktop `/api/cron`
+  exposes the fields read-only with the rest of the job.
+  Honest limits: the daemon tick interval is the granularity
+  floor (an offset below one tick still starts on a tick
+  boundary), and multiple pending fires hitting
+  overlap=queue coalesce into the existing single queued
+  execution.
+
 ## 0.43.0
 
 - Desktop MCP page and prompt invocation, plus transcript
