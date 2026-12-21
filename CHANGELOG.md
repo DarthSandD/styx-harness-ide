@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.45.0
+
+- Desktop custom accent colour with live preview. Settings
+  carries a colour picker plus a `#rrggbb` hex field and a
+  Reset to the theme default; previewing applies immediately
+  to the accent and focus colours and to everything derived
+  from them (message bubbles, hover/active rows, selection,
+  and a tint over the page, sidebar, and titlebar
+  backgrounds). Save settings persists the colour; closing
+  Settings without saving (Close or Escape) reverts the
+  preview to the saved value. Only a strict six-digit hex
+  colour, or empty for the theme default, may persist:
+  invalid values posted to `/api/settings` are refused and
+  the previous value stands, and a hand-edited
+  `settings.json` is sanitised on load, so arbitrary CSS
+  cannot reach the accent custom property.
+
 ## 0.44.0
 
 - Per-job cron jitter. `styx cron add --jitter-seconds N`

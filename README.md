@@ -158,6 +158,9 @@ First run is local-only: the desktop defaults to the offline mock.
   deterministically with no model call; `styx cron parse`
   previews the expression; optional per-job `--jitter-seconds`
   spreads fires sharing a minute by a deterministic delay),
+  a desktop custom accent colour with live preview that tints
+  the desktop backgrounds (persisted only on Save; closing
+  Settings without saving reverts),
   a messaging gateway
   (Telegram, Discord, Slack, Email, Signal, and WhatsApp with
   allowlist pairing and in-chat exact approvals; Discord and

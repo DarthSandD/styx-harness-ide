@@ -349,3 +349,26 @@ li button { margin: 2px 0; }
   font-family: var(--font); font-size: 14px; line-height: normal;
   color: var(--tertiary); opacity: 0.75; pointer-events: none; }
 #task-input.ghost-active::placeholder { color: transparent; }
+
+/* Custom accent (Stage 50): one --accent drives the derived tints,
+   so a previewed colour tints bubbles, hover/active rows, selection,
+   and the desktop backgrounds themselves. Percentages are small
+   enough to stay readable on both light and dark bases. */
+:root {
+  --bubble: color-mix(in srgb, var(--accent) 14%, var(--surface));
+  --hover: color-mix(in srgb, var(--accent) 8%, transparent);
+  --active: color-mix(in srgb, var(--accent) 16%, transparent);
+  --selection: color-mix(in srgb, var(--accent) 26%, var(--surface));
+}
+body { background: color-mix(in srgb, var(--accent) 4%, var(--bg)); }
+#sidebar, #titlebar {
+  background: color-mix(in srgb, var(--accent) 7%, var(--sidebar-bg));
+}
+.accent-row { display: flex; gap: 8px; align-items: center; }
+.accent-row input[type="color"] {
+  width: 44px; height: 32px; padding: 2px; flex-shrink: 0;
+}
+.accent-row input[type="text"] { flex: 1; font-family: var(--mono); }
+.accent-row button { flex-shrink: 0; }
+#settings-modal label { display: block; margin: 10px 0; }
+#settings-modal input[type="checkbox"] { width: auto; margin: 0 6px 0 0; }

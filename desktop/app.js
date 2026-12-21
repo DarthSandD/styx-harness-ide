@@ -11,6 +11,30 @@ let currentModel = "";
 let modelCatalog = null;
 let ghostSuggestion = "";
 let suggestEnabled = true;
+// Custom accent: "" means the theme default. Previewing in Settings
+// applies live but persists only on Save; closing reverts to this.
+let savedAccent = "";
+const ACCENT_RE = /^#[0-9a-fA-F]{6}$/;
+function applyAccent(hex) {
+  const root = document.documentElement;
+  if (hex && ACCENT_RE.test(hex)) {
+    root.style.setProperty("--accent", hex.toLowerCase());
+    root.style.setProperty("--focus", hex.toLowerCase());
+  } else {
+    root.style.removeProperty("--accent");
+    root.style.removeProperty("--focus");
+  }
+}
+function syncAccentControls(hex) {
+  const picker = document.getElementById("accent-input");
+  const text = document.getElementById("accent-hex");
+  if (text) text.value = hex || "";
+  if (picker && hex && ACCENT_RE.test(hex)) picker.value = hex.toLowerCase();
+}
+function revertAccentPreview() {
+  applyAccent(savedAccent);
+  syncAccentControls(savedAccent);
+}
 // Transcript integrity: one poll in flight at a time, every
 // event id rendered at most once, and no polling until the
 // boot cursor is adopted (a reload must not replay history).
@@ -50,6 +74,8 @@ async function loadSettings() {
     const toggle = document.getElementById("suggest-toggle");
     if (toggle) toggle.checked = suggestEnabled;
     if (!suggestEnabled) clearGhost();
+    savedAccent = ACCENT_RE.test(s.accent_color || "") ? s.accent_color.toLowerCase() : "";
+    revertAccentPreview();
   } catch (e) { /* keep the default: suggestions on */ }
 }
 
@@ -86,6 +112,7 @@ function openOverlay(id) {
 }
 function closeOverlays() {
   document.querySelectorAll(".modal").forEach((m) => m.classList.add("hidden"));
+  revertAccentPreview();
 }
 
 // Platform window controls follow the platform. On Windows the
@@ -367,11 +394,34 @@ on("suggest-toggle", "change", (e) => {
   suggestEnabled = e.target.checked;
   if (!suggestEnabled) clearGhost();
 });
+on("accent-input", "input", (e) => {
+  syncAccentControls(e.target.value);
+  applyAccent(e.target.value);
+});
+on("accent-hex", "input", (e) => {
+  const value = e.target.value.trim();
+  if (value === "") { applyAccent(""); return; }
+  if (ACCENT_RE.test(value)) {
+    document.getElementById("accent-input").value = value.toLowerCase();
+    applyAccent(value);
+  }
+});
+on("accent-reset", "click", () => {
+  syncAccentControls("");
+  applyAccent("");
+});
 on("save-settings", "click", async () => {
   const theme = document.getElementById("theme-select").value;
   suggestEnabled = document.getElementById("suggest-toggle").checked;
   if (!suggestEnabled) clearGhost();
-  await api("/settings", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({theme, permission_mode: document.getElementById("mode-select").value, provider: document.getElementById("provider-select").value, model: currentModel, next_prompt_suggestions: suggestEnabled})});
+  const accentText = document.getElementById("accent-hex").value.trim();
+  if (accentText !== "" && !ACCENT_RE.test(accentText)) {
+    document.getElementById("settings-status").textContent = "Accent color must be a #rrggbb hex value, or empty for the theme default.";
+    return;
+  }
+  const saved = await api("/settings", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({theme, permission_mode: document.getElementById("mode-select").value, provider: document.getElementById("provider-select").value, model: currentModel, next_prompt_suggestions: suggestEnabled, accent_color: accentText.toLowerCase()})});
+  savedAccent = ACCENT_RE.test(saved.accent_color || "") ? saved.accent_color.toLowerCase() : "";
+  revertAccentPreview();
   document.documentElement.setAttribute("data-theme", theme === "system" ? "" : theme);
   document.getElementById("settings-status").textContent = "Settings saved.";
 });

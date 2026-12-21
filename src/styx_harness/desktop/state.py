@@ -11,6 +11,7 @@ from __future__ import annotations
 import difflib
 import json
 import os
+import re
 import subprocess
 import threading
 
@@ -19,6 +20,23 @@ from styx_harness.logging.audit import redact_text
 from styx_harness.workspace.manager import WorkspaceManager
 
 TEXT_EXTENSIONS = {".txt", ".md", ".py", ".js", ".ts", ".json", ".yaml", ".yml", ".toml", ".html", ".css", ".sh"}
+
+_ACCENT_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+
+
+def normalize_accent_color(value) -> str | None:
+    """Return '' (theme default) or a lowercase #rrggbb, else None.
+
+    The accent is interpolated into CSS custom properties on the
+    desktop, so only a strict six-digit hex colour may persist;
+    anything else (named colours, rgb(), url(), injection attempts)
+    is rejected rather than sanitised into a different colour.
+    """
+    if value == "":
+        return ""
+    if isinstance(value, str) and _ACCENT_RE.match(value.strip()):
+        return value.strip().lower()
+    return None
 
 
 class UserTerminal:
@@ -100,7 +118,7 @@ class AppState:
             "theme": "system", "permission_mode": "ask",
             "provider": "mock", "model": "", "base_url": "",
             "max_iterations": 20, "command_timeout": 30, "max_output_chars": 20000,
-            "next_prompt_suggestions": True,
+            "next_prompt_suggestions": True, "accent_color": "",
         }
         if os.path.exists(path):
             try:
@@ -113,18 +131,26 @@ class AppState:
                                  and "secret" not in k.lower()})
             except Exception:
                 pass
+        # A hand-edited settings file must not smuggle arbitrary CSS
+        # into the accent custom property.
+        accent = normalize_accent_color(defaults.get("accent_color", ""))
+        defaults["accent_color"] = accent if accent is not None else ""
         return defaults
 
     def save_settings(self, updates: dict) -> dict:
         allowed = {"theme", "permission_mode", "provider", "model", "base_url",
                    "max_iterations", "command_timeout", "max_output_chars",
-                   "next_prompt_suggestions"}
+                   "next_prompt_suggestions", "accent_color"}
         for key, value in updates.items():
             if key not in allowed:
                 continue
             if key == "next_prompt_suggestions" \
                     and not isinstance(value, bool):
                 continue
+            if key == "accent_color":
+                value = normalize_accent_color(value)
+                if value is None:
+                    continue
             self.settings[key] = value
         path = os.path.join(self.data_dir, "settings.json")
         with open(path, "w", encoding="utf-8") as handle:
