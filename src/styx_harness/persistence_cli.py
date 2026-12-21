@@ -1,5 +1,5 @@
 """Stage 5 CLI commands: profile, cron, gateway, recipe, mcp,
-plugins.
+plugins, plus Stage 51 shared projects.
 
 Kept beside cli.py so the parser stays readable. Every command
 resolves its profile explicitly and prints it where it matters:
@@ -145,6 +145,121 @@ def cmd_profile(args) -> int:
         print("Styx: %s" % exc, file=sys.stderr)
         return 1
     print("unknown profile action", file=sys.stderr)
+    return 2
+
+
+# -- project (Stage 51: shared across profiles) -------------------------------
+
+
+def _shared_with_text(shared_with) -> str:
+    if shared_with == ["*"]:
+        return "* (all profiles)"
+    return ", ".join(shared_with) if shared_with else "-"
+
+
+def _print_project(project: dict) -> None:
+    print("name: %s" % project["name"])
+    print("path: %s%s" % (project["path"],
+                          "" if project["path_exists"]
+                          else "  [missing path]"))
+    print("description: %s" % (project["description"] or "-"))
+    print("owner: %s" % project["owner"])
+    print("access: %s" % project["access"])
+    print("shared_with: %s"
+          % _shared_with_text(project["shared_with"]))
+    print("created_at: %s" % project["created_at"])
+    print("updated_at: %s" % project["updated_at"])
+
+
+def cmd_project(args) -> int:
+    from styx_harness.profiles import ProfileStore
+    from styx_harness.projects import ProjectStore
+
+    store = ProjectStore()
+    action = args.action
+    name = getattr(args, "name", "") or ""
+    rest = list(getattr(args, "rest", None) or [])
+    try:
+        profile = ProfileStore().selected_name(
+            getattr(args, "profile", "") or "")
+        if action == "list":
+            projects = store.list_for(profile)
+            if not projects:
+                print("no projects visible to profile %s" % profile)
+                return 0
+            for project in projects:
+                print("%s  %s  owner %s  access %s  shared_with %s%s"
+                      % (project["name"], project["path"],
+                         project["owner"], project["access"],
+                         _shared_with_text(project["shared_with"]),
+                         "" if project["path_exists"]
+                         else "  [missing path]"))
+            return 0
+        if not name:
+            print("usage: styx project %s <name> ..." % action,
+                  file=sys.stderr)
+            return 2
+        if action == "add":
+            if len(rest) != 1:
+                print("usage: styx project add <name> <path> "
+                      "[--description TEXT] [--share a,b] [--all]",
+                      file=sys.stderr)
+                return 2
+            shared = []
+            for chunk in getattr(args, "share", None) or []:
+                shared.extend(part.strip()
+                              for part in chunk.split(",")
+                              if part.strip())
+            if getattr(args, "share_all", False):
+                shared = ["*"]
+            project = store.add(
+                name, rest[0], owner=profile,
+                description=getattr(args, "description", "") or "",
+                shared_with=shared)
+            print("Added project %s" % project["name"])
+            _print_project(project)
+            return 0
+        if action == "show":
+            _print_project(store.get(name, profile))
+            return 0
+        if action in ("share", "unshare"):
+            if getattr(args, "share_all", False) and rest:
+                print("styx project %s: give profile names or "
+                      "--all, not both" % action, file=sys.stderr)
+                return 2
+            if not rest and not getattr(args, "share_all", False):
+                print("usage: styx project %s <name> <profile>... "
+                      "| --all" % action, file=sys.stderr)
+                return 2
+            targets = ["*"] if getattr(args, "share_all", False) \
+                else rest
+            if action == "share":
+                project = store.share(name, profile, targets)
+            else:
+                project = store.unshare(name, profile, targets)
+            print("Project %s shared_with: %s"
+                  % (project["name"],
+                     _shared_with_text(project["shared_with"])))
+            return 0
+        if action == "remove":
+            project = store.get(name, profile)
+            if not getattr(args, "yes", False):
+                print("Removing project %s only unregisters it "
+                      "(owner %s, path %s); the directory itself "
+                      "is not touched. Re-run with --yes to "
+                      "confirm; nothing was removed."
+                      % (project["name"], project["owner"],
+                         project["path"]), file=sys.stderr)
+                return 1
+            removed = store.remove(name, profile)
+            print("Removed project %s (%s); the directory itself "
+                  "was not touched."
+                  % (removed["name"], removed["path"]))
+            return 0
+    except ValueError as exc:
+        print("Styx: %s" % exc, file=sys.stderr)
+        return 1
+    print("unknown project action", file=sys.stderr)
     return 2
 
 

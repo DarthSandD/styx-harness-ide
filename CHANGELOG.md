@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.46.0
+
+- Shared projects across profiles. `styx project add <name>
+  <path>` registers an existing directory owned by the selected
+  profile in `<base>/projects.json` (beside the profiles, since
+  the registry spans them; atomic writes, and a corrupt registry
+  is a clear error naming the file, never a silent reset). The
+  owner may share with named profiles (`styx project share
+  <name> <profile>...`, or `--share a,b` at add time) or with
+  every profile (`--all`); `unshare` revokes, and unsharing one
+  profile while shared with all is refused with the reason.
+  Only the owner can share, unshare, or remove (`remove` needs
+  `--yes` and never touches the directory). A profile sees only
+  projects it owns or that are shared with it: `list`/`show`
+  mark access (`owner`/`shared`/`all`) and a missing path, and
+  an unshared project is indistinguishable from a nonexistent
+  one. Sharing is visibility only: opening the directory still
+  goes through workspace trust and exact approvals, exactly as
+  for any other folder. The desktop sidebar lists the selected
+  profile's visible projects from `GET /api/projects` (name,
+  owner/access badge, path) and click-to-open uses the existing
+  workspace-open path; a missing path is shown and disabled.
+
 ## 0.45.0
 
 - Desktop custom accent colour with live preview. Settings

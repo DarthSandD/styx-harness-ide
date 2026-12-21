@@ -36,6 +36,11 @@ Usage:
   styx memory rollback <ledger-hash>
   styx profile list | create <name> | show [name] | use <name>
   styx profile clone <src> --to <dst> | delete <name> --yes
+  styx project add <name> <path> [--description TEXT] [--share a,b] [--all]
+  styx project list | show <name>
+  styx project share <name> <profile>... | --all
+  styx project unshare <name> <profile>... | --all
+  styx project remove <name> --yes
   styx cron add <job-id> --schedule "0 9 * * 1" --prompt "..."
   styx cron add <job-id> --schedule "every weekday at 9am" --prompt "..."
   styx cron parse "every weekday at 9am"
@@ -101,7 +106,10 @@ that fails honestly when blocked.
 
 Persistence surfaces (Stage 5): isolated profiles (--profile or
 STYX_PROFILE on every command; the default profile keeps the
-legacy ~/.styx and ./data paths), durable cron jobs that run
+legacy ~/.styx and ./data paths), shared projects (Stage 51:
+`styx project` registers a directory owned by one profile and
+shared with named profiles or all; visibility only, workspace
+trust and approvals still apply), durable cron jobs that run
 unattended with exact approvals denied and recorded unless a
 narrow allow rule pre-authorizes them, Telegram, Discord,
 Slack, email, Signal and WhatsApp gateways with allowlist
@@ -4366,7 +4374,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     from styx_harness.persistence_cli import (
         cmd_cron, cmd_gateway, cmd_mcp, cmd_plugins, cmd_profile,
-        cmd_recipe)
+        cmd_project, cmd_recipe)
 
     profile_p = sub.add_parser(
         "profile", help="Isolated profiles: list, create, show, use, clone, delete")
@@ -4382,6 +4390,33 @@ def build_parser() -> argparse.ArgumentParser:
                            help="confirm profile deletion")
     profile_p.add_argument("--json", action="store_true")
     profile_p.set_defaults(func=cmd_profile)
+
+    project_p = sub.add_parser(
+        "project",
+        help="Shared projects across profiles: add, list, show, "
+             "share, unshare, remove (owner-only sharing; "
+             "visibility only, trust and approvals still apply)")
+    _add_global_args(project_p, suppress=True)
+    project_p.add_argument(
+        "action",
+        choices=["add", "list", "show", "share", "unshare",
+                 "remove"])
+    project_p.add_argument("name", nargs="?", default="")
+    project_p.add_argument(
+        "rest", nargs="*", default=[],
+        help="path for add; profile names for share/unshare")
+    project_p.add_argument("--description", default="",
+                           help="project description (add)")
+    project_p.add_argument(
+        "--share", action="append", default=[],
+        help="comma-separated profiles to share with (add)")
+    project_p.add_argument(
+        "--all", dest="share_all", action="store_true",
+        help="share with all profiles (add/share); clear all "
+             "sharing (unshare)")
+    project_p.add_argument("--yes", action="store_true",
+                           help="confirm project removal")
+    project_p.set_defaults(func=cmd_project)
 
     cron_p = sub.add_parser(
         "cron", help="Durable cron jobs: add, parse, list, show, remove, enable, disable, run-now, tick, daemon, history")

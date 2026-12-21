@@ -1089,13 +1089,65 @@ async function loadProfiles() {
         b.addEventListener("click", async () => {
           await api("/profiles/use", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: profile.name }) });
           document.getElementById("profile-status").textContent = "Profile: " + profile.name;
-          loadProfiles(); loadStatus(); loadSessions();
+          loadProfiles(); loadStatus(); loadSessions(); loadProjects();
         });
         li.appendChild(b);
       }
       list.appendChild(li);
     });
   } catch (e) { /* keep last good state */ }
+}
+// Shared projects (Stage 51): the sidebar lists only projects
+// visible to the selected profile (owned, shared by name, or
+// shared with all). Clicking one opens its directory through
+// the same /workspace/open path as Open workspace; trust and
+// approvals apply as for any folder. A missing path is shown
+// and cannot be opened.
+async function loadProjects() {
+  const list = document.getElementById("project-list");
+  if (!list) return;
+  try {
+    const data = await api("/projects");
+    list.innerHTML = "";
+    if (!data.projects.length) {
+      list.appendChild(el("li", "No projects shared with this profile.", "muted small"));
+      return;
+    }
+    data.projects.forEach((project) => {
+      const li = document.createElement("li");
+      const b = el("button", "", "project-row");
+      const badge = project.access === "owner" ? "owner"
+        : project.access === "all" ? "all profiles, owner " + project.owner
+        : "shared by " + project.owner;
+      b.appendChild(el("span", project.name + " ", "project-name"));
+      b.appendChild(el("span", badge, "project-badge"));
+      b.appendChild(el("span",
+        project.path + (project.path_exists ? "" : " [missing path]"),
+        "project-path"));
+      b.title = project.description
+        ? project.name + ": " + project.description : project.path;
+      if (!project.path_exists) {
+        b.disabled = true;
+      } else {
+        b.addEventListener("click", async () => {
+          const status = document.getElementById("project-status");
+          try {
+            await api("/workspace/open", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ path: project.path }) });
+            if (status) status.textContent = "Opened project " + project.name + ".";
+            showPage("page-chat");
+            await loadStatus(); await loadTree();
+          } catch (e) {
+            if (status) status.textContent = "Could not open " + project.name + ": " + e.message;
+          }
+        });
+      }
+      li.appendChild(b);
+      list.appendChild(li);
+    });
+  } catch (e) {
+    const status = document.getElementById("project-status");
+    if (status) status.textContent = "Projects unavailable: " + e.message;
+  }
 }
 on("refresh-learning", "click", loadLearning);
 on("refresh-skills", "click", loadSkills);
@@ -1264,4 +1316,4 @@ on("task-input", "input", (e) => {
   });
   palette.classList.toggle("hidden", !palette.children.length);
 });
-loadLearning(); loadSkills(); loadOps(); loadProfiles();
+loadLearning(); loadSkills(); loadOps(); loadProfiles(); loadProjects();

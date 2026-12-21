@@ -27,7 +27,8 @@ Endpoints, all JSON unless noted:
        /api/sessions, /api/sessions/<id>, /api/memory,
        /api/memory/bounded, /api/audit, /api/settings,
        /api/checkpoints, /api/inbox, /api/journey, /api/context,
-       /api/skills, /api/mcp, /api/profiles, /api/cron, /api/gateway,
+       /api/skills, /api/mcp, /api/profiles, /api/projects,
+       /api/cron, /api/gateway,
        /api/models, /api/stack, /api/teams,
        /api/terminal/<id>
   POST /api/workspace/open, /api/workspace/create, /api/file,
@@ -908,6 +909,20 @@ class Handler(BaseHTTPRequestHandler):
                     "current": state.profile_name,
                     "profiles": [item.to_dict()
                                  for item in store.list_profiles()]})
+            if path == "/api/projects":
+                # Shared projects visible to the selected profile
+                # only: owned, shared by name, or shared with all.
+                # Unshared projects of other profiles never appear.
+                from styx_harness.projects import ProjectStore
+
+                try:
+                    projects = ProjectStore().list_for(
+                        state.profile_name or "default")
+                except ValueError as exc:
+                    return _send(self, {"error": str(exc)}, 500)
+                return _send(self, {
+                    "current": state.profile_name,
+                    "projects": projects})
             if path == "/api/cron":
                 from styx_harness.cronjobs import CronStore
 

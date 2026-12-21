@@ -372,3 +372,27 @@ body { background: color-mix(in srgb, var(--accent) 4%, var(--bg)); }
 .accent-row button { flex-shrink: 0; }
 #settings-modal label { display: block; margin: 10px 0; }
 #settings-modal input[type="checkbox"] { width: auto; margin: 0 6px 0 0; }
+
+/* Stage 51 shared projects: sidebar rows in the session-list
+   grammar, owner/access as a quiet badge, path beneath. */
+#project-list, #project-list li { list-style: none; padding-left: 0; margin-left: 0; }
+#project-list li button.project-row {
+  border: none; background: transparent; text-align: left;
+  padding: 4px 6px; font-size: 12px; color: var(--secondary);
+  width: 100%; max-width: 100%; box-sizing: border-box;
+}
+#project-list li button.project-row:hover:not(:disabled) {
+  color: var(--text); background: var(--active);
+}
+#project-list li button.project-row:disabled { opacity: 0.55; cursor: default; }
+.project-name { color: var(--text); font-weight: 600; }
+.project-badge {
+  font-size: 10px; border-radius: 8px; padding: 0 6px;
+  background: var(--active); color: var(--secondary);
+  white-space: nowrap;
+}
+.project-path {
+  display: block; font-size: 11px; color: var(--tertiary);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+#project-status:empty { display: none; }

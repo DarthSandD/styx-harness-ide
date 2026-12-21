@@ -153,7 +153,12 @@ First run is local-only: the desktop defaults to the offline mock.
   one approval inbox with provenance. Learning never grants
   authority. A curator ages unused skills (stale, then archived,
   never deleted) with an append-only ledger and rollback by hash.
-- Isolated profiles, durable cron jobs (five-field cron or
+- Isolated profiles, shared projects across profiles (`styx
+  project add|list|show|share|unshare|remove`: a directory owned
+  by one profile, shared with named profiles or all; visibility
+  only, workspace trust and approvals still apply; the desktop
+  sidebar lists visible projects and opens them as workspaces),
+  durable cron jobs (five-field cron or
   natural language such as `every weekday at 9am`, canonicalized
   deterministically with no model call; `styx cron parse`
   previews the expression; optional per-job `--jitter-seconds`
