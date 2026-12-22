@@ -192,8 +192,12 @@ class ContinueResumeCliTest(unittest.TestCase):
                         for m in record.get("messages", [])]
             self.assertIn("original task", contents)
             self.assertIn("follow up", contents)
-            self.assertEqual(record.get("workspace"),
-                             os.path.realpath(ws))
+            # Windows may stamp the 8.3 short form of the temp
+            # path; resolve() expands it on both sides.
+            from pathlib import Path
+            self.assertEqual(
+                Path(record.get("workspace", "")).resolve(),
+                Path(ws).resolve())
 
 
 class DesktopSettingsSyncTest(unittest.TestCase):

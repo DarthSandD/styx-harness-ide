@@ -155,8 +155,11 @@ class SessionManager:
         Unreadable/corrupt files are skipped, never fatal: one bad
         record must not block resuming the rest.
         """
-        want = os.path.realpath(os.path.abspath(workspace)) \
-            if workspace else ""
+        # resolve() also expands Windows 8.3 short paths, so a
+        # session stamped via RUNNER~1 still matches its workspace.
+        from pathlib import Path
+
+        want = str(Path(workspace).resolve()) if workspace else ""
         stamped, legacy = [], []
         try:
             names = os.listdir(self.sessions_dir)
@@ -175,7 +178,7 @@ class SessionManager:
                 continue
             session_ws = str(data.get("workspace") or "")
             if want and session_ws:
-                if os.path.realpath(session_ws) != want:
+                if str(Path(session_ws).resolve()) != want:
                     continue
                 stamped.append(data)
             elif want:
