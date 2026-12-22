@@ -486,11 +486,23 @@ def make_runtime(config: StyxConfig, task: str, mock_script: list[dict] | None, 
                      "scope": "plugin", "fn": None})
         for warning in plugin_registry.register_into(hooks):
             print("Plugins warning: %s" % warning, file=sys.stderr)
+    from styx_harness.sandbox import load_always_approved, parse_ask_paths
+
+    ask_paths, ask_warnings = parse_ask_paths(
+        getattr(config, "sandbox_ask_paths", []),
+        workspace=workspace.root)
+    loaded.warnings.extend(ask_warnings)
     sandbox = Sandbox(mode=config.sandbox, workspace=workspace.root,
                       allow_network=config.allow_network,
                       required=config.sandbox_required,
                       extra_credential_paths=[
-                          getattr(config, "styx_home", "") or ""])
+                          getattr(config, "styx_home", "") or ""],
+                      ask_paths=ask_paths,
+                      approved_ask_paths=[
+                          entry.path for entry in ask_paths
+                          if entry.yes_lasts == "always"
+                          and entry.path in load_always_approved(
+                              config.data_dir)])
     from styx_harness.terminal_backends import TerminalBackend
 
     backend = TerminalBackend(
@@ -639,6 +651,7 @@ _ENV_FIELDS = {
     "STYX_NEXT_PROMPT_SUGGESTIONS": "next_prompt_suggestions",
     "STYX_SANDBOX": "sandbox",
     "STYX_SANDBOX_REQUIRED": "sandbox_required",
+    "STYX_SANDBOX_ASK_PATHS": "sandbox_ask_paths",
     "STYX_TRUST_WORKSPACE": "trust_workspace",
     "STYX_CHECKPOINTS": "checkpoints",
     "STYX_CONTEXT_WINDOW_TOKENS": "context_window_tokens",
@@ -743,6 +756,12 @@ def load_config(args) -> StyxConfig:
                 config.sandbox = str(sandbox_value["mode"])
             if "required" in sandbox_value:
                 config.sandbox_required = bool(sandbox_value["required"])
+            filesystem = sandbox_value.get("filesystem")
+            if isinstance(filesystem, dict) and "ask" in filesystem:
+                ask = filesystem["ask"]
+                config.sandbox_ask_paths = (
+                    list(ask) if isinstance(ask, (list, tuple))
+                    else [ask])
         elif isinstance(sandbox_value, str):
             config.sandbox = sandbox_value
         config = apply_config_dict(config, values)

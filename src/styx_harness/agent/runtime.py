@@ -1130,6 +1130,69 @@ class AgentRuntime:
         return verdict if verdict == "cancel" else verdict is True
 
 
+    def _sandbox_ask_gate(self, call: dict, command: str):
+        """Stage 56 sandbox ask paths: human approval before a
+        sandboxed command may open an operator-listed path.
+
+        Returns (allowed, outcome, error). The mask in the
+        sandbox is the enforcement; this gate prompts when the
+        command names a pending ask path, so approval can lift
+        the mask before the run instead of after a failure.
+        Human only: auto review and auto-approve never lift an
+        ask path, and with no approval callback (headless) the
+        command is blocked naming the path, never silently run
+        against the mask. Approval lasts the session;
+        yesLasts="always" entries also persist to the data dir.
+        """
+        sandbox = getattr(self.terminal, "sandbox", None)
+        if sandbox is None or not getattr(sandbox, "ask_paths", ()):
+            return True, "ok", ""
+        hits = sandbox.ask_paths_in_command(command)
+        if not hits:
+            return True, "ok", ""
+        for entry in hits:
+            access = ("write" if entry.access == "write"
+                      else "read and write")
+            key = ("sandbox ask path: allow sandboxed commands "
+                   "to %s %s for this session%s"
+                   % (access, entry.path,
+                      " (and later sessions)" 
+                      if entry.yes_lasts == "always" else ""))
+            reasons = ["sandbox filesystem ask path"]
+            if entry.reason:
+                reasons.append(entry.reason)
+            if self.approval_callback is None \
+                    or self._permission_mode() == "dont-ask":
+                self._record({
+                    "type": "policy_blocked", "command": command,
+                    "risk_level": "medium", "reasons": reasons,
+                    "error": "sandbox ask path not approved: %s"
+                             % entry.path})
+                return False, "blocked", (
+                    "sandbox ask path %s needs human approval "
+                    "before sandboxed commands can open it; no "
+                    "approval prompt is available in this run"
+                    % entry.path)
+            verdict = self._ask_approval(call, key, "medium", reasons)
+            if verdict == "cancel":
+                return False, "cancel", "cancelled by user"
+            if verdict is not True:
+                self._record({
+                    "type": "approval_rejected", "command": command,
+                    "risk_level": "medium", "reasons": reasons})
+                return False, "rejected", (
+                    "sandbox ask path not approved: %s" % entry.path)
+            sandbox.approve_ask_path(entry.path)
+            if entry.yes_lasts == "always":
+                from styx_harness.sandbox import record_always_approved
+
+                record_always_approved(
+                    self.config.data_dir, entry.path)
+            self._record({
+                "type": "sandbox_ask_approved", "path": entry.path,
+                "access": entry.access, "yes_lasts": entry.yes_lasts})
+        return True, "ok", ""
+
     def _get_auto_reviewer(self):
         """Build the auto-mode classifier reviewer once, or None.
 
@@ -2519,6 +2582,10 @@ class AgentRuntime:
                                   "error": decision.error})
                     return self._blocked_result(
                         decision.error or "policy blocked"), "blocked"
+            allowed, outcome, error = self._sandbox_ask_gate(
+                call, command)
+            if not allowed:
+                return self._blocked_result(error), outcome
             result = self._run_tool(tool, args)
             if result["ok"]:
                 self.state.commands_run.append(redact_text(command))
@@ -2790,7 +2857,12 @@ class AgentRuntime:
                 parent_sandbox, "required",
                 self.config.sandbox_required)),
             extra_credential_paths=[
-                str(getattr(self.config, "styx_home", "") or "")])
+                str(getattr(self.config, "styx_home", "") or "")],
+            ask_paths=list(getattr(parent_sandbox, "ask_paths", ())),
+            approved_ask_paths=[
+                entry.path for entry in
+                getattr(parent_sandbox, "approved_ask_paths",
+                        lambda: [])()])
         child_terminal = TerminalTool(
             child_workspace,
             timeout_seconds=self.config.command_timeout_seconds,
@@ -4090,6 +4162,9 @@ class AgentRuntime:
                               "risk_level": decision.risk_level,
                               "reasons": decision.reasons, "error": decision.error})
                 return self._blocked_result(decision.error or "policy blocked"), "blocked"
+        allowed, outcome, error = self._sandbox_ask_gate(call, command)
+        if not allowed:
+            return self._blocked_result(error), outcome
         result = self._run_tool(tool, args)
         # The bash wrapper cannot know the policy decision; stamp the
         # real risk level and approval state onto the result.

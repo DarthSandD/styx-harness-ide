@@ -1,0 +1,37 @@
+Stage 56 sandbox ask paths (0.51.0), 2026-12-23 WIB
+Reference: Claude Code 2.1.354 sandbox.filesystem.ask (docs:
+code.claude.com settings-reference / sandbox-reference);
+Claude Code latest checked 2.1.356 (npm dist-tags, bug fixes
+only), Hermes Agent v1.0.8 (gh releases/latest, unchanged).
+
+Verified personally:
+- tests/unit/test_stage56_sandbox_ask.py: 19 tests OK,
+  including a real bubblewrap run: pending ask dir notes/
+  masked (cat notes/a.txt does not return contents), after
+  approve_ask_path the same command returns contents.
+- Write-only entry remounts read-only; approved outside path
+  binds in (rw only in workspace-write, ro in read-only);
+  pending outside path absent; credential tmpfs mask still
+  present over an approved ~/.ssh ask path; macOS profile
+  pending deny + credential denies after ask rules.
+- Runtime gate: headless blocks naming the path, approval
+  lifts for the session and persists yesLasts=always to
+  sandbox-ask-allow.json, rejection blocks, second command
+  does not re-prompt.
+- Untrusted workspace settings cannot list sandbox_ask_paths
+  or sandbox.filesystem.ask; trusted can.
+- Desktop status bar: version no longer clips at 1280px
+  (evidence/desktop-statusbar-clip.png, rendered pre-bump so
+  it shows Styx 0.50.0; geometry measured in Electron/Xvfb,
+  worst-case injected status text, also checked 900/700px).
+- Bench local cells styx 0.51.0: startup pass median 0.619s
+  (machine load; bench lane measured 0.280s at 0.50.0 earlier
+  same run), capability_probes pass 19/19. Model cells
+  blocked: 9Router 127.0.0.1:20128 connection refused
+  (Codex route not assessable, no OAuth started).
+
+Honest limits: prompt triggers when command names the path
+(mask enforces unnamed access); no /permissions manager UI
+for persisted approvals; file tools not gated (permission
+rules, as reference); docker/ssh terminal backends bypass
+the sandbox wrap as before.

@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import json
 import os
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, field, fields
 
 DEFAULT_BASE_URL = "http://127.0.0.1:20127/v1"
 # Default combo served by the local Styx Router. Only the router
@@ -157,6 +157,13 @@ class StyxConfig:
     # instead of running unsandboxed with a warning label.
     sandbox: str = "off"
     sandbox_required: bool = False
+    # Stage 56 sandbox ask paths (Claude Code 2.1.354
+    # sandbox.filesystem.ask): paths a sandboxed command cannot
+    # open until the human approves them. Entries are path
+    # strings or {path, access, reason, yesLasts} objects; see
+    # sandbox.parse_ask_paths. Operator configuration only:
+    # blocked from untrusted workspace settings.
+    sandbox_ask_paths: list = field(default_factory=list)
     # Treat the workspace as trusted for this run (project hooks and
     # allow rules load). Persisted trust lives in ~/.styx/trusted.json.
     trust_workspace: bool = False
@@ -323,6 +330,10 @@ class StyxConfig:
                 defaults.next_prompt_suggestions),
             sandbox=os.environ.get("STYX_SANDBOX", defaults.sandbox),
             sandbox_required=_env_bool("STYX_SANDBOX_REQUIRED", defaults.sandbox_required),
+            sandbox_ask_paths=[
+                p for p in os.environ.get(
+                    "STYX_SANDBOX_ASK_PATHS", "").split(os.pathsep)
+                if p.strip()] or list(defaults.sandbox_ask_paths),
             trust_workspace=_env_bool("STYX_TRUST_WORKSPACE", defaults.trust_workspace),
             checkpoints=_env_bool("STYX_CHECKPOINTS", defaults.checkpoints),
             context_window_tokens=_env_int(
@@ -532,6 +543,7 @@ def load_config_file(path: str) -> dict:
 _FIELD_ALIASES = {
     "permissionMode": "permission_mode",
     "sandboxRequired": "sandbox_required",
+    "sandboxAskPaths": "sandbox_ask_paths",
     "input_cost_per_million": "input_cost_per_million_usd",
     "output_cost_per_million": "output_cost_per_million_usd",
     "command_timeout": "command_timeout_seconds",
@@ -576,6 +588,25 @@ def apply_config_dict(config: StyxConfig, data: dict) -> StyxConfig:
         nested = data.get(section)
         if isinstance(nested, dict):
             _apply_mapping(config, nested)
+    # Claude Code-shaped sandbox section:
+    # sandbox: {mode, required, filesystem: {ask: [...]}}.
+    sandbox_section = data.get("sandbox")
+    if isinstance(sandbox_section, dict):
+        if sandbox_section.get("mode"):
+            config.sandbox = str(sandbox_section["mode"])
+        if "required" in sandbox_section:
+            config.sandbox_required = bool(sandbox_section["required"])
+        filesystem = sandbox_section.get("filesystem")
+        if isinstance(filesystem, dict) and "ask" in filesystem:
+            ask = filesystem["ask"]
+            config.sandbox_ask_paths = (
+                list(ask) if isinstance(ask, (list, tuple)) else [ask])
+        if "ask_paths" in sandbox_section:
+            ask = sandbox_section["ask_paths"]
+            config.sandbox_ask_paths = (
+                list(ask) if isinstance(ask, (list, tuple)) else [ask])
+    elif isinstance(sandbox_section, str):
+        config.sandbox = sandbox_section
     provider = data.get("provider")
     if isinstance(provider, dict):
         if "name" in provider:

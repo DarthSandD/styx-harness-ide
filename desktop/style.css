@@ -156,8 +156,14 @@ li button { margin: 2px 0; }
 .stop-btn { border: none; background: transparent; color: var(--tertiary); font-size: 12px; flex-shrink: 0; }
 #chat-statusbar { display: flex; flex-wrap: nowrap; white-space: nowrap; overflow: hidden; gap: 8px; align-items: center; font-size: 11px; color: var(--tertiary); border-top: 1px solid var(--stroke); padding: 6px 4px 12px; max-width: 720px; margin: 0 auto; width: 100%; box-sizing: border-box; }
 #chat-statusbar .status-spacer { flex: 1; min-width: 0; }
-#chat-statusbar > span, #chat-statusbar > label, #model-btn { flex-shrink: 0; }
-#chat-statusbar select { border: none; background: transparent; font-size: 11px; color: var(--tertiary); width: 104px; }
+/* Lower-priority items yield before the version: long runtime, context,
+   cost, and model text ellipsize and the provider/effort pickers shrink
+   inside the 720px bar, while mode, inbox, and version keep full width
+   and can never be pushed past the bar's clipped edge. */
+#status-mode, #status-inbox, #status-version { flex-shrink: 0; }
+#status-left, #status-context, #status-cost, #model-btn { flex: 0 2 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+#chat-statusbar > label { flex: 0 1 auto; min-width: 0; overflow: hidden; }
+#chat-statusbar select { border: none; background: transparent; font-size: 11px; color: var(--tertiary); width: 104px; flex: 0 1 auto; min-width: 0; }
 
 /* v6 pass 2: traffic dots, empty states, session markers, statusbar label, send circle. */
 #titlebar button:not(.dot) { border: none; background: transparent; color: var(--tertiary); font-size: 12px; }

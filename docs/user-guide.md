@@ -214,7 +214,20 @@ tool name alone, on any server, under the same precedence. The
 sandbox dial
 (`--sandbox`) is separate from approvals; add
 `--sandbox-required` to fail closed when no sandbox backend is
-available.
+available. Sandbox ask paths list paths a sandboxed command
+cannot open until you approve them, in user settings as
+`sandbox: {filesystem: {ask: [...]}}` (or `sandbox_ask_paths`, or
+`STYX_SANDBOX_ASK_PATHS` path-separated). An entry is a path
+string (`~/Notes`, absolute, or workspace-relative) or an object
+with `path`, optional `access: "write"` (block only writes; the
+default blocks reads and writes), `reason` shown in the prompt,
+and `yesLasts: "always"` to persist the approval in
+`<data_dir>/sandbox-ask-allow.json` (delete that file to revoke;
+the default lasts the session). A command naming a pending ask
+path prompts before it runs; headless runs block naming the
+path. Approval never unhides a credential store, and an
+untrusted workspace cannot list ask paths. Only sandboxed shell
+commands are gated; file tools follow permission rules.
 
 ### Hooks
 

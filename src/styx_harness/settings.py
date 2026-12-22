@@ -86,6 +86,10 @@ UNTRUSTED_BLOCKED_KEYS = (
     # spend) or lower the reasoning effort of the user's runs.
     "effort",
     "sandbox", "sandbox_required", "sandboxRequired",
+    # Stage 56 sandbox ask paths: an untrusted repo must not
+    # list paths for approval (it could widen its own access on
+    # a yes, or write its own persuasive prompt reason).
+    "sandbox_ask_paths", "sandboxAskPaths",
     "allow_network", "trust_workspace",
 )
 

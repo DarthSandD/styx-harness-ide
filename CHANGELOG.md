@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.51.0
+
+- Sandbox ask paths, matching Claude Code 2.1.354
+  `sandbox.filesystem.ask`. Operator-listed paths
+  (`sandbox: {filesystem: {ask: [...]}}` in user settings,
+  `sandbox_ask_paths`, or `STYX_SANDBOX_ASK_PATHS`) cannot be
+  opened by sandboxed commands until the human approves them.
+  Entries are path strings or objects with `path`, optional
+  `access: "write"` (block only writes; default blocks reads
+  and writes), `reason` shown in the prompt, and
+  `yesLasts: "always"` (persisted to
+  `<data_dir>/sandbox-ask-allow.json`, deletable to revoke;
+  default is session-only). A pending path inside the visible
+  tree is masked (write-only entries remounted read-only), a
+  pending path outside it is not mounted, and approval binds an
+  outside path in (writable only in workspace-write mode).
+  A bash or process command naming a pending path prompts
+  before running, human only: auto review and auto-approve
+  never lift an ask path, and headless runs block naming the
+  path. Credential masking always wins over an approved ask
+  path, subagents inherit the list and session approvals, and
+  an untrusted workspace cannot list ask paths. Honest limits:
+  only sandboxed shell commands are gated (file tools follow
+  permission rules, as in the reference), the prompt triggers
+  when the command names the path (the mask still enforces
+  against unnamed access), and there is no `/permissions`-style
+  manager UI for persisted approvals yet.
+
 ## 0.50.0
 
 - Continue and resume from the terminal: `styx repl --continue`
