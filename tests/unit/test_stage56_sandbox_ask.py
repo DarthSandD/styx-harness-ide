@@ -10,7 +10,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "src"))
 
 from styx_harness.config import StyxConfig, apply_config_dict
 from styx_harness.sandbox import (
-    Sandbox, load_always_approved, parse_ask_paths,
+    Sandbox, _posix_path, load_always_approved, parse_ask_paths,
     record_always_approved)
 from styx_harness.settings import load_settings
 
@@ -46,7 +46,8 @@ class TestParse(AskBase):
         self.assertEqual(entries[1].access, "write")
         self.assertEqual(entries[1].reason, "quarterly")
         self.assertEqual(entries[1].yes_lasts, "always")
-        self.assertEqual(entries[2].path, "/abs/path")
+        self.assertEqual(entries[2].path,
+                         os.path.abspath("/abs/path"))
 
     def test_malformed_entries_warn_and_skip(self):
         entries, warnings = parse_ask_paths(
@@ -120,10 +121,10 @@ class TestEnforcement(AskBase):
     def test_macos_profile_pending_deny_and_credential_last(self):
         box = self.sandbox(["notes"])
         profile = box.macos_profile()
-        notes = os.path.join(self.ws, "notes")
+        notes = _posix_path(os.path.join(self.ws, "notes"))
         self.assertIn('(deny file-read* file-write* (subpath "%s")'
                       % notes, profile)
-        ssh = os.path.join(self.home, ".ssh")
+        ssh = _posix_path(os.path.join(self.home, ".ssh"))
         self.assertLess(profile.index(notes), profile.index(ssh))
 
     def test_macos_profile_write_only_and_approved(self):
@@ -131,6 +132,7 @@ class TestEnforcement(AskBase):
         self.assertIn("(deny file-write*", box.macos_profile())
         target = os.path.join(self.ws, "notes")
         approved = self.sandbox(["notes"], approved=[target])
+        target = _posix_path(target)
         profile = approved.macos_profile()
         self.assertIn('(allow file-read* (subpath "%s")' % target,
                       profile)
@@ -173,9 +175,10 @@ class TestPersistenceAndConfig(AskBase):
     def test_always_approved_round_trip(self):
         data = os.path.join(self.tmp.name, "data")
         self.assertEqual(load_always_approved(data), [])
-        self.assertTrue(record_always_approved(data, "/x/y"))
-        self.assertTrue(record_always_approved(data, "/x/y"))
-        self.assertEqual(load_always_approved(data), ["/x/y"])
+        self.assertTrue(record_always_approved(data, os.path.abspath("/x/y")))
+        self.assertTrue(record_always_approved(data, os.path.abspath("/x/y")))
+        self.assertEqual(load_always_approved(data),
+                         [os.path.abspath("/x/y")])
         with open(os.path.join(data, "sandbox-ask-allow.json"),
                   "w") as fh:
             fh.write("not json")

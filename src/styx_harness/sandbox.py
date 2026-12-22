@@ -330,6 +330,9 @@ class Sandbox:
             rel = os.path.relpath(entry.path, self.workspace)
             if not rel.startswith(".." + os.sep) and rel != "..":
                 forms += [rel, "./" + rel]
+            # Commands are written with forward slashes even on
+            # Windows, so match both separator spellings.
+            forms += [form.replace(os.sep, "/") for form in forms]
             if any(form and form in text for form in forms):
                 hits.append(entry)
         return hits
