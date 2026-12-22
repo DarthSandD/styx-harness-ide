@@ -402,13 +402,19 @@ class HookRunner:
 
     @staticmethod
     def _kill_group(proc):
-        try:
-            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-        except (OSError, ProcessLookupError):
+        # POSIX: kill the watcher's whole process group so
+        # grandchildren of `sh -c` die with it. Windows has no
+        # killpg; killing the shell is the available equivalent.
+        if hasattr(os, "killpg"):
             try:
-                proc.kill()
-            except OSError:
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                return
+            except (OSError, ProcessLookupError):
                 pass
+        try:
+            proc.kill()
+        except OSError:
+            pass
 
     def pending_async(self):
         with self._async_lock:

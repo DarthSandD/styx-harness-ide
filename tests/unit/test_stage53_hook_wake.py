@@ -101,7 +101,8 @@ class AsyncHookTests(unittest.TestCase):
         self.assertEqual(self.wakes, [])
 
     def test_payload_carries_wake_depth(self):
-        seen = os.path.join(tempfile.mkdtemp(), "payload.json")
+        seen = os.path.join(
+            tempfile.mkdtemp(), "payload.json").replace("\\", "/")
         runner = self._runner({"Stop": [
             {"matcher": "",
              "command": "cat > %s; printf '%%s' "
