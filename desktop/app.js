@@ -48,7 +48,16 @@ function syncAccentControls(hex) {
   const picker = document.getElementById("accent-input");
   const text = document.getElementById("accent-hex");
   if (text) text.value = hex || "";
-  if (picker && hex && ACCENT_RE.test(hex)) picker.value = hex.toLowerCase();
+  if (!picker) return;
+  if (hex && ACCENT_RE.test(hex)) {
+    picker.value = hex.toLowerCase();
+  } else {
+    // Empty means the theme default: the picker must show that
+    // colour, not the last previewed one.
+    const current = getComputedStyle(document.documentElement)
+      .getPropertyValue("--accent").trim();
+    if (ACCENT_RE.test(current)) picker.value = current.toLowerCase();
+  }
 }
 function revertAccentPreview() {
   applyAccent(savedAccent);
@@ -86,17 +95,46 @@ async function fetchGhostSuggestion() {
     if (data && data.suggestion && suggestEnabled && !input.value) showGhost(data.suggestion);
   } catch (e) { /* suggestions are optional: stay silent */ }
 }
+// The settings controls are a view of the saved record, never a
+// second source of truth: every control syncs from the server on
+// load and on open, closing without saving reverts all of them,
+// and Save therefore cannot clobber a saved theme/mode with the
+// hardcoded HTML defaults.
+let savedSettings = null;
+function applyTheme(theme) {
+  if (theme === "light" || theme === "dark") {
+    document.documentElement.setAttribute("data-theme", theme);
+  } else {
+    document.documentElement.removeAttribute("data-theme");
+  }
+}
+function syncSettingsControls(s) {
+  if (!s) return;
+  savedSettings = s;
+  const themeSelect = document.getElementById("theme-select");
+  if (themeSelect) themeSelect.value =
+    ["light", "dark"].includes(s.theme) ? s.theme : "system";
+  const modeSelect = document.getElementById("mode-select");
+  if (modeSelect && [...modeSelect.options].some(
+      (o) => o.value === s.permission_mode)) {
+    modeSelect.value = s.permission_mode;
+  }
+  suggestEnabled = s.next_prompt_suggestions !== false;
+  const toggle = document.getElementById("suggest-toggle");
+  if (toggle) toggle.checked = suggestEnabled;
+  if (!suggestEnabled) clearGhost();
+  savedAccent = ACCENT_RE.test(s.accent_color || "")
+    ? s.accent_color.toLowerCase() : "";
+  applyTheme(s.theme);
+  revertAccentPreview();
+  const effortSelect = document.getElementById("effort-select");
+  if (effortSelect && typeof s.effort === "string") {
+    effortSelect.value = s.effort;
+  }
+}
 async function loadSettings() {
   try {
-    const s = await api("/settings");
-    suggestEnabled = s.next_prompt_suggestions !== false;
-    const toggle = document.getElementById("suggest-toggle");
-    if (toggle) toggle.checked = suggestEnabled;
-    if (!suggestEnabled) clearGhost();
-    savedAccent = ACCENT_RE.test(s.accent_color || "") ? s.accent_color.toLowerCase() : "";
-    revertAccentPreview();
-    const effortSelect = document.getElementById("effort-select");
-    if (effortSelect && typeof s.effort === "string") effortSelect.value = s.effort;
+    syncSettingsControls(await api("/settings"));
   } catch (e) { /* keep the default: suggestions on */ }
 }
 
@@ -142,7 +180,10 @@ function openOverlay(id) {
 }
 function closeOverlays() {
   document.querySelectorAll(".modal").forEach((m) => m.classList.add("hidden"));
-  revertAccentPreview();
+  // Closing without saving reverts every previewed control,
+  // not just the accent.
+  if (savedSettings) syncSettingsControls(savedSettings);
+  else revertAccentPreview();
 }
 
 // Platform window controls follow the platform. On Windows the
@@ -157,7 +198,12 @@ on("win-minimize", "click", () => { if (window.styxWindow) window.styxWindow.min
 on("win-maximize", "click", () => { if (window.styxWindow) window.styxWindow.maximize(); });
 on("toggle-sidebar", "click", () => document.getElementById("sidebar").classList.toggle("hidden"));
 on("toggle-rightbar", "click", () => document.getElementById("rightbar").classList.toggle("hidden"));
-on("open-settings-top", "click", () => openOverlay("settings-modal"));
+on("open-settings-top", "click", async () => {
+  await loadSettings();
+  openOverlay("settings-modal");
+  const first = document.getElementById("theme-select");
+  if (first) first.focus();
+});
 document.querySelectorAll("#sidebar-nav button[data-page]").forEach((b) => b.addEventListener("click", () => { showPage("page-" + b.dataset.page); if (b.dataset.page === "mcp") loadMcp(); if (b.dataset.page === "skills") loadSkills(); }));
 on("new-session-btn", "click", () => document.getElementById("new-chat").click());
 on("new-profile-btn", "click", () => openOverlay("profiles-modal"));
@@ -458,10 +504,9 @@ on("save-settings", "click", async () => {
     return;
   }
   const saved = await api("/settings", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({theme, permission_mode: document.getElementById("mode-select").value, provider: document.getElementById("provider-select").value, model: currentModel, effort: document.getElementById("effort-select").value, next_prompt_suggestions: suggestEnabled, accent_color: accentText.toLowerCase()})});
-  savedAccent = ACCENT_RE.test(saved.accent_color || "") ? saved.accent_color.toLowerCase() : "";
-  revertAccentPreview();
-  document.documentElement.setAttribute("data-theme", theme === "system" ? "" : theme);
+  syncSettingsControls(saved);
   document.getElementById("settings-status").textContent = "Settings saved.";
+  loadStatus();
 });
 on("open-workspace", "click", async () => {
   const path = prompt("Workspace folder path:");
@@ -1307,12 +1352,16 @@ on("provider-select", "change", async (e) => {
 });
 
 // Plan mode presentation: a visible state, not a hidden flag.
+// Leaving plan restores the mode that was active before it,
+// never a hardcoded Ask.
+let prePlanMode = "";
 on("plan-toggle", "click", () => {
   const mode = document.getElementById("mode-select");
   const banner = document.getElementById("plan-banner");
   const toggle = document.getElementById("plan-toggle");
   const entering = mode.value !== "plan";
-  mode.value = entering ? "plan" : "ask";
+  if (entering) prePlanMode = mode.value;
+  mode.value = entering ? "plan" : (prePlanMode || "ask");
   banner.classList.toggle("hidden", !entering);
   toggle.setAttribute("aria-pressed", entering ? "true" : "false");
   document.getElementById("status-mode").textContent = "mode " + mode.value;

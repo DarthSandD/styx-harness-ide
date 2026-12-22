@@ -143,6 +143,51 @@ class SessionManager:
         self.save(forked)
         return forked
 
+    def recent(self, limit: int = 10,
+               workspace: str = "") -> list[dict]:
+        """Full session records, most recently updated first.
+
+        With ``workspace`` given, sessions stamped for that
+        workspace come first (newest first), then legacy sessions
+        with no workspace stamp; sessions stamped for a different
+        workspace are excluded, so ``--continue`` in one project
+        never silently resumes another project's conversation.
+        Unreadable/corrupt files are skipped, never fatal: one bad
+        record must not block resuming the rest.
+        """
+        want = os.path.realpath(os.path.abspath(workspace)) \
+            if workspace else ""
+        stamped, legacy = [], []
+        try:
+            names = os.listdir(self.sessions_dir)
+        except OSError:
+            return []
+        for name in names:
+            if not name.endswith(".json"):
+                continue
+            try:
+                with open(os.path.join(self.sessions_dir, name),
+                          "r", encoding="utf-8") as handle:
+                    data = json.load(handle)
+            except (OSError, ValueError):
+                continue
+            if not isinstance(data, dict) or not data.get("id"):
+                continue
+            session_ws = str(data.get("workspace") or "")
+            if want and session_ws:
+                if os.path.realpath(session_ws) != want:
+                    continue
+                stamped.append(data)
+            elif want:
+                legacy.append(data)
+            else:
+                stamped.append(data)
+        key = lambda s: str(s.get("updated_at")
+                            or s.get("created_at") or "")
+        stamped.sort(key=key, reverse=True)
+        legacy.sort(key=key, reverse=True)
+        return (stamped + legacy)[:max(0, limit)]
+
     def list_sessions(self) -> list[dict]:
         out = []
         for name in sorted(os.listdir(self.sessions_dir)):

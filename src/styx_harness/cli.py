@@ -3,6 +3,9 @@
 Usage:
   styx run --task "Create hello.txt" --workspace ./workspace
   styx repl --workspace ./workspace
+  styx repl --continue   (most recent session in this workspace)
+  styx repl --resume [session-id]   (pick from recent sessions)
+  styx run --task "keep going" --continue
   styx tui --workspace ./workspace   (full-screen; repl --fullscreen too)
   styx demo
   styx sessions list
@@ -268,6 +271,98 @@ def _presence_release(handle) -> None:
             pass
 
 
+def _add_continue_resume_args(parser) -> None:
+    parser.add_argument(
+        "-c", "--continue", dest="continue_session",
+        action="store_true",
+        help="continue the most recent session in this workspace")
+    parser.add_argument(
+        "-r", "--resume", dest="resume_session", nargs="?",
+        const=True, default="",
+        metavar="SESSION_ID",
+        help="resume a session by id, or pick from recent "
+             "sessions when no id is given")
+
+
+def _resolve_resume(config, args):
+    """Resolve --continue/--resume/--session-id to a prior session.
+
+    Returns (previous_or_None, error_or_None). ``previous`` is the
+    full session record to restore; None with no error means start
+    fresh. On success config.session_id is set to the resumed id,
+    so presence registration and make_runtime see the same record.
+    """
+    continue_flag = bool(getattr(args, "continue_session", False))
+    resume_flag = getattr(args, "resume_session", "")
+    explicit = str(getattr(config, "session_id", "") or "")
+    if continue_flag and resume_flag:
+        return None, "--continue and --resume cannot be combined"
+    if not continue_flag and not resume_flag:
+        if not explicit:
+            return None, None
+        # --session-id naming an existing session is a resume;
+        # a new id simply starts that session.
+        try:
+            return SessionManager(config.data_dir).load(explicit), None
+        except Exception:
+            return None, None
+    sessions = SessionManager(config.data_dir)
+    if isinstance(resume_flag, str) and resume_flag:
+        if explicit and explicit != resume_flag:
+            return None, ("--session-id %s conflicts with "
+                          "--resume %s" % (explicit, resume_flag))
+        try:
+            previous = sessions.load(resume_flag)
+        except Exception as exc:
+            return None, "cannot load session %s: %s" % (
+                resume_flag, exc)
+        config.session_id = str(previous.get("id") or resume_flag)
+        return previous, None
+    recent = sessions.recent(limit=10, workspace=config.workspace)
+    if not recent:
+        return None, ("no previous session for this workspace; "
+                      "start one with: styx repl")
+    if continue_flag:
+        previous = recent[0]
+    else:
+        # --resume with no id: pick from recent sessions.
+        print("Recent sessions:")
+        for index, item in enumerate(recent, 1):
+            task = " ".join(str(item.get("task") or "").split())
+            print("  %d. %s  %s  %s" % (
+                index, item.get("id", ""),
+                str(item.get("updated_at") or "")[:16],
+                task[:60]))
+        try:
+            choice = input("Resume which session? [1-%d] "
+                           % len(recent)).strip()
+        except EOFError:
+            return None, "no session chosen"
+        if not choice.isdigit() or not (
+                1 <= int(choice) <= len(recent)):
+            return None, "no session chosen"
+        previous = recent[int(choice) - 1]
+    if explicit and explicit != str(previous.get("id") or ""):
+        return None, ("--session-id %s conflicts with the "
+                      "session to resume (%s)"
+                      % (explicit, previous.get("id", "")))
+    config.session_id = str(previous.get("id") or "")
+    return previous, None
+
+
+def _restored_messages(previous):
+    """Repaired prior messages for a resumed session (or [])."""
+    if not previous:
+        return []
+    from styx_harness.sessions.manager import repair_messages
+
+    messages, repairs = repair_messages(previous.get("messages"))
+    if repairs:
+        print("Repaired %d interrupted message(s) from the "
+              "previous run" % repairs, file=sys.stderr)
+    return messages
+
+
 def format_status_line(config, runtime, messages=None) -> str:
     """One-line status: model, mode, context estimate, cost.
 
@@ -419,8 +514,22 @@ def make_runtime(config: StyxConfig, task: str, mock_script: list[dict] | None, 
         interactive=False)
     policy = PolicyEngine(workspace.root, approvals, allow_network=config.allow_network)
     sessions = SessionManager(config.data_dir)
-    session = sessions.new_session(task, session_id=config.session_id)
+    session = None
+    if config.session_id:
+        # An explicit id naming an existing session resumes that
+        # record; it must never be overwritten with a blank one
+        # (repl --session-id used to lose the conversation before
+        # the first turn, and quitting immediately lost it for
+        # good). Callers restore messages from the record.
+        try:
+            session = sessions.load(config.session_id)
+        except Exception:
+            session = None
+    if session is None:
+        session = sessions.new_session(
+            task, session_id=config.session_id)
     session["styx_profile"] = getattr(config, "profile", "default")
+    session["workspace"] = workspace.root
     sessions.save(session)
     memory_path = os.path.join(config.data_dir, "memory.json")
     memory = JsonMemoryStore(memory_path)
@@ -910,6 +1019,10 @@ def _load_mock_script(path: str):
 
 def cmd_run(args) -> int:
     config = load_config(args)
+    previous, resume_error = _resolve_resume(config, args)
+    if resume_error:
+        print("Styx: %s" % resume_error, file=sys.stderr)
+        return 2
     output_format = getattr(args, "output_format", "text") or "text"
     output_schema = None
     if getattr(args, "output_schema", ""):
@@ -972,7 +1085,12 @@ def cmd_run(args) -> int:
 
     if output_format != "json" and (args.interactive or config.stream):
         runtime.stream_callback = on_delta
+    if previous is not None:
+        runtime.session = previous
+        runtime._started = True
     result = runtime.run(
+        task=args.task,
+        messages=_restored_messages(previous) or None,
         ask_callback=_ask_user_cli
         if args.interactive else None, images=image_parts)
     # Schema-typed headless output: validate the final answer and
@@ -3315,21 +3433,21 @@ def fetch_mcp_prompt(engine, rules, namespaced: str,
 
 def cmd_repl(args) -> int:
     config = load_config(args)
-    # Presence: a --session-id that names an existing session may
-    # still be open in the desktop or another terminal; warn
-    # before make_runtime, register for the REPL's lifetime.
+    # --continue / --resume [id] / --session-id <existing> all
+    # restore the prior conversation, not just its id.
+    previous, resume_error = _resolve_resume(config, args)
+    if resume_error:
+        print("Styx: %s" % resume_error, file=sys.stderr)
+        return 2
+    # Presence: a resumed session may still be open in the
+    # desktop or another terminal; warn before make_runtime,
+    # register for the REPL's lifetime.
     presence_surface = "tui" if getattr(
         args, "fullscreen", False) else "repl"
     presence_handle = None
-    if getattr(config, "session_id", ""):
-        try:
-            SessionManager(config.data_dir).load(config.session_id)
-        except Exception:
-            pass
-        else:
-            presence_handle = _presence_acquire(
-                config.data_dir, config.session_id,
-                presence_surface)
+    if previous is not None:
+        presence_handle = _presence_acquire(
+            config.data_dir, config.session_id, presence_surface)
     mock_script = None
     if getattr(args, "mock_script", ""):
         with open(args.mock_script, "r", encoding="utf-8") as handle:
@@ -3457,6 +3575,14 @@ def cmd_repl(args) -> int:
             theme, session.writer("tool"))
     runtime.stream_callback = streamer.delta
     messages = None
+    if previous is not None:
+        # Continue the same session record and conversation.
+        runtime.session = previous
+        runtime._started = True
+        messages = _restored_messages(previous) or None
+        print(render_status(
+            theme, "Resumed session %s · %d message(s)" % (
+                config.session_id, len(messages or []))))
     pending_images = []
 
     def _carry_over_steers(pending):
@@ -4279,6 +4405,7 @@ def build_parser() -> argparse.ArgumentParser:
                        help="attach an image (PNG/JPEG/GIF/WebP, "
                             "repeatable) to the task for vision models")
     run_p.add_argument("--mock-script", default="")
+    _add_continue_resume_args(run_p)
     run_p.add_argument("--output-format", choices=["text", "json"],
                        default="text",
                        help="json prints one envelope object for scripting")
@@ -4447,6 +4574,7 @@ def build_parser() -> argparse.ArgumentParser:
     repl_p = sub.add_parser("repl", help="Interactive session with slash commands")
     _add_global_args(repl_p, suppress=True)
     repl_p.add_argument("--mock-script", default="")
+    _add_continue_resume_args(repl_p)
     repl_p.add_argument("--fullscreen", action="store_true",
                         help="full-screen TUI (alternate screen); "
                              "falls back to the line REPL without "
@@ -4461,6 +4589,7 @@ def build_parser() -> argparse.ArgumentParser:
         "tui", help="Full-screen terminal UI (same session as repl)")
     _add_global_args(tui_p, suppress=True)
     tui_p.add_argument("--mock-script", default="")
+    _add_continue_resume_args(tui_p)
     tui_p.add_argument("--mouse", action=argparse.BooleanOptionalAction,
                        default=True,
                        help="mouse wheel/click (--no-mouse keeps "

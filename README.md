@@ -188,7 +188,10 @@ First run is local-only: the desktop defaults to the offline mock.
   inventing a price. Resuming a session that is still open on
   another surface (desktop, another terminal, gateway, editor)
   warns that the two will not see each other's work; it never
-  blocks the resume.
+  blocks the resume. `styx repl --continue` (or `-c`) resumes the
+  most recent session in this workspace, `--resume [id]` (`-r`)
+  resumes by id or picks from recent sessions, and the same flags
+  work on `styx tui` and `styx run --task ...`.
 - Reasoning effort dial: `--effort`, `STYX_EFFORT`, `/effort`, TUI
   Shift+Up/Down, and a desktop status-bar picker set
   low/medium/high/xhigh/max; auto (the default) omits effort from

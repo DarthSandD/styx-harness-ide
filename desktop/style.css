@@ -398,3 +398,26 @@ body { background: color-mix(in srgb, var(--accent) 4%, var(--bg)); }
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 #project-status:empty { display: none; }
+
+/* Stage 55 settings modal finish: same radius and hierarchy
+   grammar as the composer and team cards. */
+.modal-box { border-radius: 16px; }
+#settings-modal .modal-box { max-width: 520px; padding: 24px; }
+#settings-modal h2 { font-size: 18px; margin: 0 0 16px; }
+#settings-modal label {
+  font-size: 12px; font-weight: 600; letter-spacing: .04em;
+  text-transform: uppercase; color: var(--tertiary);
+}
+#settings-modal select, #settings-modal .accent-row { margin-top: 6px; }
+#settings-modal label:has(input[type="checkbox"]) {
+  text-transform: none; letter-spacing: 0;
+  font-size: 13px; font-weight: 400; color: var(--text);
+}
+.settings-actions {
+  display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px;
+}
+#save-settings {
+  background: var(--accent); color: var(--on-accent, #141310);
+  border-color: transparent; font-weight: 600;
+}
+#settings-status:empty { display: none; }

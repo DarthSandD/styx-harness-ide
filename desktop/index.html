@@ -231,7 +231,7 @@
 <button class="close-overlay">Close (Esc)</button>
 </div>
 </div>
-<div id="settings-modal" class="modal hidden" role="dialog" aria-label="Settings">
+<div id="settings-modal" class="modal hidden" role="dialog" aria-modal="true" aria-label="Settings">
 <div class="modal-box">
 <h2>Settings</h2>
 <label>Theme <select id="theme-select"><option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option></select></label>
@@ -239,9 +239,8 @@
 <label><input type="checkbox" id="suggest-toggle" checked> Next-prompt suggestions</label>
 <label>Accent color <span class="accent-row"><input type="color" id="accent-input" value="#b97a08" aria-label="Accent color"><input type="text" id="accent-hex" value="" placeholder="Theme default" aria-label="Accent color hex" spellcheck="false"><button type="button" id="accent-reset">Reset</button></span></label>
 <p class="muted small">Preview applies live and tints the desktop backgrounds. Save settings keeps it; closing without saving reverts.</p>
-<button id="save-settings">Save settings</button>
 <p class="muted" id="settings-status"></p>
-<button class="close-overlay">Close (Esc)</button>
+<div class="settings-actions"><button class="close-overlay">Close (Esc)</button><button id="save-settings">Save settings</button></div>
 </div>
 </div>
 <div id="cron-modal" class="modal hidden" role="dialog" aria-label="Cron">

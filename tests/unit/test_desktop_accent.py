@@ -99,7 +99,10 @@ class AccentUiWiringTests(unittest.TestCase):
         self.assertIn('setProperty("--focus"', app)
         # Persisted only on save, from the server's normalised value.
         self.assertIn("accent_color: accentText.toLowerCase()", app)
-        self.assertIn("savedAccent = ACCENT_RE.test(saved.accent_color", app)
+        # Stage 55: save re-syncs every control (accent included)
+        # from the server record via syncSettingsControls.
+        self.assertIn("syncSettingsControls(saved)", app)
+        self.assertIn("savedAccent = ACCENT_RE.test(s.accent_color", app)
         # Closing any overlay (Close button or Escape) reverts preview.
         self.assertIn("function closeOverlays()", app)
         self.assertIn("revertAccentPreview();", app)

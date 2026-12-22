@@ -1,0 +1,26 @@
+Stage 55 (0.50.0) continue/resume + desktop settings sync
+Date: 2026-12-22
+
+Terminal:
+- styx repl/tui/run -c/--continue resumes most recent session in
+  this workspace; -r/--resume [id] resumes by id or picks from
+  recent sessions. Sessions stamped with workspace; other-project
+  sessions excluded; legacy unstamped after stamped.
+- Fix: repl --session-id <existing> previously overwrote the
+  record blank and lost history on immediate quit; now restores.
+- Errors exit 2: --continue+--resume combined, missing resume id,
+  --continue with no prior session.
+- Tests: tests/unit/test_stage55_continue_resume.py, 10 tests.
+
+Desktop (seeded settings.json theme=dark, permission_mode=trusted,
+next_prompt_suggestions=false, effort=high; Electron probe):
+PROBE_LOAD {"theme":"dark","themeSelect":"dark","modeSelect":"trusted","suggest":false,"effort":"high","statusMode":"mode trusted","version":"Styx 0.50.0"}
+Dirty theme/mode/suggest then Close without saving:
+PROBE_REVERT {"theme":"dark","themeSelect":"dark","modeSelect":"trusted","suggest":false}
+Screenshot: evidence/desktop-settings-sync-0.50.0.png
+(personally inspected: dark UI on load, Settings shows Dark /
+Trusted workspace / suggestions unchecked, accent picker shows
+theme-default amber, rounded modal, accent Save button).
+Known remaining visual delta visible in shot: status-bar version
+clips off the right edge at 1280px (looks audit item, not fixed
+this stage).

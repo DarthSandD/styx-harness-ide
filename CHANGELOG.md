@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.50.0
+
+- Continue and resume from the terminal: `styx repl --continue`
+  (`-c`) resumes the most recent session in this workspace,
+  `styx repl --resume [id]` (`-r`) resumes by id or picks from
+  the recent-session list, and the same flags work on `styx tui`
+  and `styx run --task "..."`. Sessions are stamped with their
+  workspace, so `--continue` in one project never silently
+  resumes another project's conversation (legacy unstamped
+  sessions still count, after stamped ones). Combining
+  `--continue` with `--resume`, resuming a missing id, or
+  continuing with no prior session is a plain error, exit 2.
+- Fix: `styx repl --session-id <existing>` warned about presence
+  but then overwrote the session record with a blank one and
+  started with empty history; quitting immediately lost the
+  conversation for good. An explicit id naming an existing
+  session now restores its record and messages everywhere.
+- Desktop settings sync: the Settings controls now sync from the
+  saved record on load and on open, and closing without saving
+  reverts all of them. Before, theme and permission mode were
+  never synced, so a saved dark theme reloaded as System and
+  pressing Save untouched silently overwrote the saved theme and
+  mode with System/Ask. Leaving plan mode restores the previous
+  mode instead of hardcoded Ask, the accent picker shows the
+  theme default after Reset, and the settings modal gets the
+  same radius and label hierarchy as the composer.
+
 ## 0.49.0
 
 - Session presence notice: resuming a conversation that is still
