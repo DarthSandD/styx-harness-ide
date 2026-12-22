@@ -411,6 +411,17 @@ class HookRunner:
                 return
             except (OSError, ProcessLookupError):
                 pass
+        elif os.name == "nt":
+            # Killing only the shell leaves its children holding
+            # the stdout pipe, so communicate() would block until
+            # they exit on their own. Kill the tree.
+            try:
+                subprocess.run(
+                    ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                    capture_output=True, timeout=10)
+                return
+            except (OSError, subprocess.TimeoutExpired):
+                pass
         try:
             proc.kill()
         except OSError:

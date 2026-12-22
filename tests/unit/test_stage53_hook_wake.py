@@ -269,12 +269,19 @@ class DesktopWakeTests(unittest.TestCase):
                     deadline = time.time() + 15
                     wake_turns = 0
                     while time.time() < deadline:
-                        with urllib.request.urlopen(
-                                base + "/sessions/" + session_id,
-                                timeout=10) as r:
-                            detail = json.loads(r.read())
+                        # The session record is briefly blanked
+                        # while a wake run starts; poll through
+                        # that window instead of failing on it.
+                        try:
+                            with urllib.request.urlopen(
+                                    base + "/sessions/"
+                                    + session_id,
+                                    timeout=10) as r:
+                                detail = json.loads(r.read())
+                        except Exception:
+                            detail = {}
                         wake_turns = sum(
-                            1 for m in detail["messages"]
+                            1 for m in detail.get("messages", [])
                             if m.get("role") == "user"
                             and "Hook wake from Stop" in
                             str(m.get("content", "")))
