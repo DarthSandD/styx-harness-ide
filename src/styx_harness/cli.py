@@ -271,6 +271,13 @@ def format_status_line(config, runtime, messages=None) -> str:
     profile = getattr(config, "profile", "default")
     if profile and profile != "default":
         parts.append(profile)
+    if engine is not None:
+        try:
+            oversize = engine.memory.oversize_warnings()
+        except Exception:
+            oversize = []
+        if oversize:
+            parts.append("memory over limit")
     return " \u00b7 ".join(parts)
 
 
@@ -294,7 +301,8 @@ def make_runtime(config: StyxConfig, task: str, mock_script: list[dict] | None, 
                  extra_allow_rules=None, extra_deny_rules=None,
                  unattended: bool = False, allowed_paths=None,
                  depth: int = 0, system_extra: str = "",
-                 parent_session_id: str = ""):
+                 parent_session_id: str = "",
+                 wake_callback=None, wake_depth: int = 0):
     workspace = WorkspaceManager(config.workspace)
     loaded = getattr(config, "loaded_settings", None)
     if loaded is None:
@@ -319,7 +327,9 @@ def make_runtime(config: StyxConfig, task: str, mock_script: list[dict] | None, 
     # A malformed rule (e.g. a typo'd deny) must never drop
     # silently: surface it with the other settings warnings.
     loaded.warnings.extend(rules.errors)
-    hooks = HookRunner(loaded.hooks, cwd=workspace.root)
+    hooks = HookRunner(loaded.hooks, cwd=workspace.root,
+                       wake_callback=wake_callback,
+                       wake_depth=wake_depth)
     # Stage 5 code plugins: profile plugins always, project
     # plugins only in a trusted workspace, checksum pinned,
     # subprocess hosted. Refusals are warnings, never silent.
@@ -728,22 +738,55 @@ def _denied_actions(runtime) -> list:
 def execute_task(config, task, mock_script=None,
                  approval_callback=None, allowed_tools=None,
                  extra_allow_rules=None, extra_deny_rules=None,
-                 unattended: bool = False) -> dict:
+                 unattended: bool = False,
+                 resume_session_id: str = "",
+                 wake_callback=None, wake_depth: int = 0) -> dict:
     """Run one agent task and return a plain result dict.
 
     Shared by cron, gateway, and recipes so every surface gets the
     same runtime, permissions, and denial recording. The result
     always carries the explicit profile context.
     """
+    # Resume (gateway chat continuity, hook wakes): load the
+    # stored session before make_runtime blanks the record under
+    # the resumed id, then continue the same conversation, as
+    # `sessions resume` and the desktop already do. A bound id
+    # that no longer loads starts fresh rather than failing the
+    # turn; "resumed" in the result says which happened.
+    previous = None
+    prior_messages = None
+    if resume_session_id:
+        from styx_harness.sessions.manager import (
+            SessionManager, repair_messages)
+
+        try:
+            previous = SessionManager(config.data_dir).load(
+                resume_session_id)
+            prior_messages, _repairs = repair_messages(
+                previous.get("messages"))
+            config.session_id = resume_session_id
+        except Exception:
+            previous = None
+            prior_messages = None
     runtime, _sessions, _memory = make_runtime(
         config, task, mock_script, interactive=False,
         allowed_tools=allowed_tools,
         approval_callback=approval_callback,
         extra_allow_rules=extra_allow_rules,
         extra_deny_rules=extra_deny_rules,
-        unattended=unattended)
+        unattended=unattended,
+        wake_callback=wake_callback, wake_depth=wake_depth)
+    if previous is not None:
+        previous["status"] = "running"
+        previous["last_task"] = task
+        runtime.session = previous
+        runtime._started = True
     try:
-        result = runtime.run()
+        if prior_messages:
+            result = runtime.run(task=task,
+                                 messages=prior_messages)
+        else:
+            result = runtime.run()
     finally:
         runtime.close()
         if runtime.plugins is not None:
@@ -762,6 +805,7 @@ def execute_task(config, task, mock_script=None,
         "failures": result.get("failures", []),
         "error": "" if result.get("status") == "finished"
                  else "; ".join(result.get("failures", [])),
+        "resumed": previous is not None,
     }
 
 

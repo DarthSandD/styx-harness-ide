@@ -1,0 +1,12 @@
+Stage 53 async shell hooks wake idle sessions (0.48.0)
+Hermes v1.0.8 delta: shell hooks can wake idle sessions.
+
+user turn done, chat idle, bound session = sess-1
+async hook started, run() returned immediately: started
+wake turn ran in same session: True | wake_depth: 1
+wake turn text:
+[Hook wake from Stop. This comes from a user-configured hook, not from the user or the model.]
+CI finished green on main
+replies sent to chat: 2
+last reply: done: CI finished green on main
+redelivered wake id -> duplicate_dropped

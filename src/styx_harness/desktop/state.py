@@ -102,6 +102,9 @@ class AppState:
         # session, workspace, or profile switches.
         self.active_session_id = ""
         self.task_thread: threading.Thread | None = None
+        # Serializes check-and-start for hook wakes against the
+        # composer POST path, so one session never gets two runs.
+        self.task_lock = threading.Lock()
         self.task_runtime = None
         self.pending_approvals: dict[str, dict] = {}
         self._approval_counter = 0

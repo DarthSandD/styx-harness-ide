@@ -32,14 +32,33 @@ cannot inject them (see settings.load_settings).
 
 import fnmatch
 import json
+import os
 import re
+import signal
 import subprocess
+import threading
+import uuid
 from dataclasses import dataclass, field
 
 EVENTS = ("PreToolUse", "PostToolUse", "UserPromptSubmit",
           "SessionStart", "SessionEnd", "Stop",
           "PreCompact", "PostCompact",
           "SubagentStart", "SubagentStop")
+
+# Async (wake) hooks: a command hook may set "async": true on a
+# non-blocking event. It is started at the event and not awaited;
+# when it exits 0 with a JSON "wake" text, the host wake callback
+# starts a new turn in the (by then idle) session with that text,
+# labelled as hook output. Blocking events never run async: a
+# deny must not be silently lost. Wakes chain at most
+# MAX_WAKE_DEPTH times from one user-initiated run, mirroring the
+# SubagentStop continuation bound, so a hook that always wakes
+# cannot spend unboundedly.
+ASYNC_EVENTS = ("PostToolUse", "Stop", "SessionEnd",
+                "SessionStart", "PostCompact", "SubagentStop")
+MAX_WAKE_DEPTH = 2
+MAX_ASYNC_HOOKS = 8
+MAX_ASYNC_TIMEOUT_SECONDS = 86400.0
 
 # Caps for hook-supplied text (additionalContext, systemMessage).
 # A hook is user-configured code, but its output still lands in the
@@ -71,6 +90,10 @@ class HookResult:
     permission_decision: str = ""
     permission_reason: str = ""
     updated_input: object = None
+    # Async-hook wake request text ("" when none). Only an async
+    # hook completion may act on it; a synchronous hook's wake is
+    # ignored with a warning by HookRunner.run.
+    wake_text: str = ""
 
 
 def _clean_hook_text(value, field_name, warnings):
@@ -97,7 +120,10 @@ def parse_hook_output(event, parsed, output):
     """Parse one hook output dict (command JSON or callable return).
 
     Returns (decision, reason, contexts, system_messages,
-    permission_decision, permission_reason, updated_input).
+    permission_decision, permission_reason, updated_input,
+    wake_text). "wake" (top-level or hookSpecificOutput, the
+    latter first) is the async-hook wake request text, sanitized
+    and capped like additionalContext.
     The primary context location is
     hookSpecificOutput.additionalContext; a top-level
     additionalContext is also accepted, and both are collected
@@ -127,6 +153,7 @@ def parse_hook_output(event, parsed, output):
     contexts = []
     permission_decision, permission_reason = "", ""
     updated_input = None
+    wake_text = ""
     specific = parsed.get("hookSpecificOutput")
     if specific is not None:
         if not isinstance(specific, dict):
@@ -180,6 +207,11 @@ def parse_hook_output(event, parsed, output):
                         # Copy: the hook's dict must not alias the
                         # arguments the runtime later mutates.
                         updated_input = dict(value)
+                if "wake" in specific:
+                    cleaned = _clean_hook_text(
+                        specific.get("wake"), "wake", warnings)
+                    if cleaned is not None:
+                        wake_text = cleaned
     if permission_decision == "deny" and decision != "deny":
         decision = "deny"
         reason = permission_reason or reason
@@ -188,6 +220,11 @@ def parse_hook_output(event, parsed, output):
                                    "additionalContext", warnings)
         if cleaned is not None:
             contexts.append(cleaned)
+    if not wake_text and "wake" in parsed:
+        cleaned = _clean_hook_text(parsed.get("wake"), "wake",
+                                   warnings)
+        if cleaned is not None:
+            wake_text = cleaned
     system_messages = []
     if "systemMessage" in parsed:
         cleaned = _clean_hook_text(parsed.get("systemMessage"),
@@ -197,7 +234,8 @@ def parse_hook_output(event, parsed, output):
     if not warnings:
         del output["warnings"]
     return (decision, reason, contexts, system_messages,
-            permission_decision, permission_reason, updated_input)
+            permission_decision, permission_reason, updated_input,
+            wake_text)
 
 
 def _matcher_matches(matcher, tool_name):
@@ -219,9 +257,22 @@ def _matcher_matches(matcher, tool_name):
 
 
 class HookRunner:
-    def __init__(self, hooks=None, cwd=".", timeout_seconds=10.0):
+    def __init__(self, hooks=None, cwd=".", timeout_seconds=10.0,
+                 wake_callback=None, wake_depth=0):
         self.cwd = cwd
         self.timeout_seconds = timeout_seconds
+        # Host callback for async-hook wakes:
+        # wake_callback(event, wake_text, contexts,
+        # system_messages, wake_id). None (one-shot run, cron,
+        # REPL) means async hooks run synchronously as before,
+        # with a recorded warning: no orphaned watchers and no
+        # silently dropped wakes.
+        self.wake_callback = wake_callback
+        self.wake_depth = max(0, int(wake_depth or 0))
+        self._async_lock = threading.Lock()
+        self._async_threads = []
+        self._async_procs = []
+        self._closed = False
         self._hooks = {}
         if hooks:
             for event, entries in hooks.items():
@@ -243,16 +294,147 @@ class HookRunner:
         command = entry.get("command")
         if not isinstance(command, str) or not command:
             return None
+        timeout = entry.get("timeout")
+        try:
+            timeout = float(timeout) if timeout is not None else None
+        except (TypeError, ValueError):
+            timeout = None
+        if timeout is not None:
+            timeout = min(max(timeout, 1.0),
+                          MAX_ASYNC_TIMEOUT_SECONDS)
         return {"matcher": entry.get("matcher", "") or "",
-                "command": command, "scope": scope, "fn": None}
+                "command": command, "scope": scope, "fn": None,
+                "async": entry.get("async") is True,
+                "timeout": timeout}
 
     def add_callable(self, event, matcher, fn):
         self._hooks.setdefault(event, []).append(
             {"matcher": matcher or "", "command": None,
-             "scope": None, "fn": fn})
+             "scope": None, "fn": fn, "async": False,
+             "timeout": None})
 
     def has_hooks(self, event):
         return bool(self._hooks.get(event))
+
+    def _async_fallback_reason(self, event):
+        if event not in ASYNC_EVENTS:
+            return ("async ignored: %s is a blocking event, hook "
+                    "ran synchronously" % event)
+        if self.wake_callback is None:
+            return ("async ignored: this host cannot wake idle "
+                    "sessions, hook ran synchronously")
+        if self.wake_depth >= MAX_WAKE_DEPTH:
+            return ("async wake refused: wake chain cap of %d "
+                    "reached, hook ran synchronously"
+                    % MAX_WAKE_DEPTH)
+        return ("async hook not started: concurrency cap of %d "
+                "reached, hook ran synchronously" % MAX_ASYNC_HOOKS)
+
+    def _maybe_start_async(self, event, hook, payload):
+        """Start an async hook; output record or None to fall back."""
+        if event not in ASYNC_EVENTS or self.wake_callback is None \
+                or self.wake_depth >= MAX_WAKE_DEPTH:
+            return None
+        with self._async_lock:
+            if self._closed:
+                return None
+            alive = [t for t in self._async_threads if t.is_alive()]
+            self._async_threads = alive
+            if len(alive) >= MAX_ASYNC_HOOKS:
+                return None
+            wake_id = uuid.uuid4().hex[:16]
+            thread = threading.Thread(
+                target=self._async_main,
+                args=(event, hook, dict(payload), wake_id),
+                daemon=True, name="styx-async-hook")
+            self._async_threads.append(thread)
+        thread.start()
+        return {"event": event, "matcher": hook["matcher"],
+                "kind": "command", "command": hook["command"],
+                "async": True, "status": "started",
+                "wake_id": wake_id, "decision": "none"}
+
+    def _async_main(self, event, hook, payload, wake_id):
+        timeout = hook.get("timeout") or self.timeout_seconds
+        try:
+            proc = subprocess.Popen(
+                ["sh", "-c", hook["command"]],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, text=True, cwd=self.cwd,
+                start_new_session=True)
+        except OSError:
+            return
+        with self._async_lock:
+            self._async_procs.append(proc)
+        try:
+            stdout, _stderr = proc.communicate(
+                input=json.dumps(payload), timeout=timeout)
+        except subprocess.TimeoutExpired:
+            self._kill_group(proc)
+            return
+        except Exception:
+            self._kill_group(proc)
+            return
+        finally:
+            with self._async_lock:
+                if proc in self._async_procs:
+                    self._async_procs.remove(proc)
+        if proc.returncode != 0:
+            return  # exit 2 / failure never wakes
+        text = (stdout or "").strip()[:262144]
+        try:
+            parsed = json.loads(text) if text else None
+        except ValueError:
+            parsed = None
+        if not isinstance(parsed, dict):
+            return  # plain stdout never wakes; wake must be explicit
+        output = {"event": event}
+        (_decision, _reason, contexts, system_messages,
+         _permission, _permission_reason, _updated,
+         wake_text) = parse_hook_output(event, parsed, output)
+        if not wake_text:
+            return
+        try:
+            self.wake_callback(event, wake_text, contexts,
+                               system_messages, wake_id)
+        except Exception:
+            pass  # a broken host callback must not crash the host
+
+    @staticmethod
+    def _kill_group(proc):
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        except (OSError, ProcessLookupError):
+            try:
+                proc.kill()
+            except OSError:
+                pass
+
+    def pending_async(self):
+        with self._async_lock:
+            return sum(1 for t in self._async_threads
+                       if t.is_alive())
+
+    def close(self):
+        """Terminate outstanding async hooks (host shutdown)."""
+        with self._async_lock:
+            self._closed = True
+            procs = list(self._async_procs)
+            threads = list(self._async_threads)
+        # A thread may not have registered its process yet when
+        # close() runs; keep killing newly registered processes
+        # until every thread has actually finished.
+        for _ in range(50):
+            with self._async_lock:
+                procs = list(self._async_procs)
+            for proc in procs:
+                if proc.poll() is None:
+                    self._kill_group(proc)
+            alive = [t for t in threads if t.is_alive()]
+            if not alive:
+                break
+            for thread in alive:
+                thread.join(timeout=0.1)
 
     def run(self, event, payload):
         payload = dict(payload or {})
@@ -262,6 +444,8 @@ class HookRunner:
         # an internal routing field, not part of the hook payload.
         tool_name = payload.pop("matcher_value", None) \
             or payload.get("tool_name")
+        payload.setdefault("wake_depth", self.wake_depth)
+        payload.setdefault("hook_wake_active", self.wake_depth > 0)
         result = HookResult()
         saw_allow = False
         allow_reason = ""
@@ -274,9 +458,26 @@ class HookRunner:
         for hook in self._hooks.get(event, []):
             if not _matcher_matches(hook["matcher"], tool_name):
                 continue
+            if hook.get("async"):
+                started = self._maybe_start_async(
+                    event, hook, payload)
+                if started is not None:
+                    result.outputs.append(started)
+                    continue
+                # Not started (blocking event, no wake host, chain
+                # cap, or concurrency cap): fall through and run
+                # synchronously, with the reason recorded below.
             (decision, reason, output, contexts, system_messages,
              permission, permission_reason,
-             updated_input) = self._run_one(event, hook, payload)
+             updated_input, wake_text) = self._run_one(
+                 event, hook, payload)
+            if hook.get("async"):
+                output.setdefault("warnings", []).append(
+                    self._async_fallback_reason(event))
+            if wake_text:
+                output.setdefault("warnings", []).append(
+                    "wake ignored: only an async hook completion "
+                    "may wake a session")
             result.outputs.append(output)
             self._accumulate(result.additional_context, contexts,
                              output, "additionalContext")
@@ -374,25 +575,27 @@ class HookRunner:
             value = hook["fn"](payload)
         except Exception as exc:  # a broken hook must not crash the run
             output["error"] = "callable hook raised: %s" % exc
-            return "none", "", output, [], [], "", "", None
+            return "none", "", output, [], [], "", "", None, ""
         decision, reason = "none", ""
         contexts, system_messages = [], []
         permission, permission_reason, updated_input = "", "", None
+        wake_text = ""
         if isinstance(value, bool):
             decision = "allow" if value else "deny"
             if not value:
                 reason = "Denied by hook"
         elif isinstance(value, dict):
             (decision, reason, contexts, system_messages,
-             permission, permission_reason,
-             updated_input) = parse_hook_output(event, value, output)
+             permission, permission_reason, updated_input,
+             wake_text) = parse_hook_output(event, value, output)
         output["decision"] = decision
         if reason:
             output["reason"] = reason
         self._stamp_decision(output, permission, permission_reason,
                              updated_input)
         return (decision, reason, output, contexts, system_messages,
-                permission, permission_reason, updated_input)
+                permission, permission_reason, updated_input,
+                wake_text)
 
     def _run_command(self, event, hook, payload):
         output = {"event": event, "matcher": hook["matcher"],
@@ -408,10 +611,10 @@ class HookRunner:
         except subprocess.TimeoutExpired:
             output["error"] = ("hook timed out after %s seconds"
                                % self.timeout_seconds)
-            return "none", "", output, [], [], "", "", None
+            return "none", "", output, [], [], "", "", None, ""
         except OSError as exc:
             output["error"] = "hook failed to start: %s" % exc
-            return "none", "", output, [], [], "", "", None
+            return "none", "", output, [], [], "", "", None, ""
         output["exit_code"] = proc.returncode
         stdout = proc.stdout or ""
         stderr = proc.stderr or ""
@@ -438,8 +641,8 @@ class HookRunner:
             permission, permission_reason, updated_input = "", "", None
             if parsed is not None:
                 (_decision, json_reason, contexts, system_messages,
-                 permission, permission_reason,
-                 updated_input) = parse_hook_output(
+                 permission, permission_reason, updated_input,
+                 _wake) = parse_hook_output(
                      event, parsed, output)
             reason = (stderr.strip() or json_reason
                       or ("" if parsed is not None else text)
@@ -450,15 +653,16 @@ class HookRunner:
                                  permission_reason, updated_input)
             # Exit 2 wins: no grant or input replacement applies.
             return ("deny", reason, output, contexts, system_messages,
-                    "", "", None)
+                    "", "", None, "")
         if proc.returncode == 0:
             decision, reason = "none", ""
             contexts, system_messages = [], []
             permission, permission_reason, updated_input = "", "", None
+            wake_text = ""
             if parsed is not None:
                 (decision, reason, contexts, system_messages,
-                 permission, permission_reason,
-                 updated_input) = parse_hook_output(
+                 permission, permission_reason, updated_input,
+                 wake_text) = parse_hook_output(
                      event, parsed, output)
             output["decision"] = decision
             if reason:
@@ -467,6 +671,6 @@ class HookRunner:
                                  permission_reason, updated_input)
             return (decision, reason, output, contexts,
                     system_messages, permission, permission_reason,
-                    updated_input)
+                    updated_input, wake_text)
         output["error"] = "hook exited with code %d" % proc.returncode
-        return "none", "", output, [], [], "", "", None
+        return "none", "", output, [], [], "", "", None, ""

@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.48.0
+
+- Async shell hooks wake idle sessions. A command hook with
+  `"async": true` (optional `"timeout"` in seconds) on a
+  non-blocking event (`PostToolUse`, `Stop`, `SessionEnd`,
+  `SessionStart`, `PostCompact`, `SubagentStop`) is started at
+  the event and not awaited; when it exits 0 with a JSON
+  `"wake"` text, the host starts a new turn in the idle session
+  with that text labelled as hook output. Plain stdout, failure,
+  and timeout never wake. Gateway chats run the wake under the
+  principal's permission mode and in-chat exact approvals,
+  queueing behind an active run and dropping redelivered wake
+  ids; the desktop steers a busy session, continues an idle
+  active one, and drops a wake for a session switched away from
+  visibly. Wakes chain at most twice from one user turn
+  (`wake_depth`/`hook_wake_active` ride in the hook payload).
+  Blocking events and hosts with no idle session run the hook
+  synchronously with a recorded warning. Gateway chats also now
+  continue their bound session across messages instead of
+  starting fresh each time.
+- Memory over-limit warning: a hand-edited `MEMORY.md`/`USER.md`
+  past its load cap no longer truncates silently; startup
+  warnings and the status line (`memory over limit`) say so.
+- Desktop looks: ink on the accent (send button, team badge)
+  now follows a custom accent colour by luminance, so a dark
+  accent no longer hides the send arrow; sidebar tertiary text
+  contrast raised in the light theme.
+
 ## 0.47.0
 
 - Gateway event queue: one run at a time per chat. Task

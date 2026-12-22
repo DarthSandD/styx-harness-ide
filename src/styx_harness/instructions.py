@@ -227,6 +227,24 @@ class MemoryInbox:
         except OSError:
             return ""
 
+    def oversize_warnings(self) -> list:
+        """Warn when a bounded memory file exceeds its load cap.
+
+        snapshot() truncates silently; a hand-edited MEMORY.md
+        past the cap would lose its tail with no signal. Report
+        raw chars/lines vs cap so startup and /status can say so.
+        """
+        warnings = []
+        for kind, cap in MEMORY_CAPS.items():
+            text = self.read_memory(kind)
+            if len(text) > cap:
+                warnings.append(
+                    "%s is %d chars / %d lines, over the %d-char "
+                    "load limit; only the first %d chars load"
+                    % (MEMORY_FILENAMES[kind], len(text),
+                       text.count("\n") + 1, cap, cap))
+        return warnings
+
     def snapshot(self) -> dict:
         """Frozen session-start snapshot of both bounded files."""
         return {kind: self.read_memory(kind)[:MEMORY_CAPS[kind]]

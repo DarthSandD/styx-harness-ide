@@ -175,7 +175,10 @@ First run is local-only: the desktop defaults to the offline mock.
   Cloud API with a signed webhook behind the operator's
   public HTTPS URL; one run at a time per chat, with distinct
   messages arriving during a run queued into a single follow-up
-  run and redelivered message ids dropped),
+  run and redelivered message ids dropped; chats continue
+  their bound session across messages, and an async shell hook
+  can wake an idle chat or desktop session when something it
+  watches finishes),
   recipes with a deterministic DAG runner and verifier retries,
   checksum-pinned subprocess plugins, and local, Docker, and SSH
   terminal backends behind the same policy gates.

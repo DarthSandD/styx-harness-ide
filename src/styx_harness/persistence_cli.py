@@ -833,15 +833,41 @@ def cmd_gateway(args) -> int:
             return 2
         mock_provider = _shared_mock(args)
 
+        core_holder = {}
+
         def runner(principal, chat_id, text, approval_callback,
-                   allowed_tools):
+                   allowed_tools, session_id="", wake_depth=0):
             job_config = cli.load_config(cli._args_for_profile(
                 args, principal.profile))
             job_config.permission_mode = principal.permission_mode
+
+            def wake_callback(event, wake_text, contexts,
+                              system_messages, wake_id):
+                # Async shell hook finished after the chat went
+                # idle: start a new turn in the same chat/session.
+                # Text is labelled hook output, never user words.
+                core = core_holder.get("core")
+                if core is None:
+                    return
+                labelled = (
+                    "[Hook wake from %s. This comes from a "
+                    "user-configured hook, not from the user or "
+                    "the model.]\n%s"
+                    % (event, redact_text(wake_text)))
+                for context in contexts or []:
+                    labelled += (
+                        "\n\n[Hook additional context from %s.]\n%s"
+                        % (event, redact_text(context)))
+                core.wake(principal, chat_id, labelled, wake_id,
+                          wake_depth=wake_depth + 1)
+
             return cli.execute_task(
                 job_config, text, mock_script=mock_provider,
                 approval_callback=approval_callback,
-                allowed_tools=allowed_tools)
+                allowed_tools=allowed_tools,
+                resume_session_id=session_id,
+                wake_callback=wake_callback,
+                wake_depth=wake_depth)
 
         def send_fn(_channel, chat_id, text):
             adapter.send_message(chat_id, text)
@@ -850,6 +876,7 @@ def cmd_gateway(args) -> int:
             store, runner, send_fn,
             approval_timeout=getattr(
                 args, "approval_timeout", 300.0) or 300.0)
+        core_holder["core"] = core
         print("%s gateway running for profile %s "
               "(allowlist enforced, exact approvals in chat). "
               "Ctrl-C to stop."

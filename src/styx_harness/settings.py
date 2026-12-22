@@ -120,8 +120,10 @@ class LoadedSettings:
         for event in sorted(self.hooks):
             for hook, scope in self.hooks[event]:
                 lines.append(
-                    "Hook %s: matcher=%r command=%r (from %s)"
-                    % (event, hook.get("matcher", ""), hook.get("command", ""),
+                    "Hook %s: matcher=%r command=%r%s (from %s)"
+                    % (event, hook.get("matcher", ""),
+                       hook.get("command", ""),
+                       " async" if hook.get("async") else "",
                        scope))
         for scope in SCOPES:
             for name in sorted(self.mcp_servers.get(scope, {})):
@@ -218,6 +220,27 @@ def _read_settings_file(path, scope, warnings):
     return data, True
 
 
+def _copy_async_fields(source, hook, event, scope, warnings):
+    # async/timeout for wake hooks; invalid values are warned and
+    # dropped, the hook itself is kept (synchronous).
+    if "async" in source:
+        if isinstance(source["async"], bool):
+            hook["async"] = source["async"]
+        else:
+            warnings.append(
+                "Ignoring non-boolean async on %s hook in %s "
+                "settings" % (event, scope))
+    if "timeout" in source:
+        value = source["timeout"]
+        if isinstance(value, (int, float)) \
+                and not isinstance(value, bool) and value > 0:
+            hook["timeout"] = float(value)
+        else:
+            warnings.append(
+                "Ignoring invalid timeout on %s hook in %s "
+                "settings" % (event, scope))
+
+
 def _flatten_hooks(raw, scope, warnings):
     """Normalize one scope's hooks section to event -> list of flat dicts.
 
@@ -259,6 +282,8 @@ def _flatten_hooks(raw, scope, warnings):
                     hook = {"matcher": matcher, "command": command}
                     if "type" in inner:
                         hook["type"] = inner["type"]
+                    _copy_async_fields(inner, hook, event, scope,
+                                       warnings)
                     flat.append(hook)
             else:
                 command = entry.get("command")
@@ -270,6 +295,8 @@ def _flatten_hooks(raw, scope, warnings):
                 hook = {"matcher": matcher, "command": command}
                 if "type" in entry:
                     hook["type"] = entry["type"]
+                _copy_async_fields(entry, hook, event, scope,
+                                   warnings)
                 flat.append(hook)
         if flat:
             result[event] = flat

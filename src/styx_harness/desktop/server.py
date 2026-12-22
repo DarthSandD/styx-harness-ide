@@ -523,7 +523,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _task_runner(self, task: str, provider_name: str, permission_mode: str, mock_script=None,
                      continue_session_id: str = "", model_name: str = "",
-                     images=None):
+                     images=None, wake_depth: int = 0):
         state = self._state()
         # Same session service as the CLI: config resolution and
         # make_runtime are shared, so settings scopes, trust,
@@ -578,9 +578,68 @@ class Handler(BaseHTTPRequestHandler):
                 mock_script = [{"type": "finish", "summary":
                                 "Mock provider: no scripted actions "
                                 "for this task in demo mode."}]
+        session_holder = {}
+
+        def wake_callback(event, wake_text, contexts,
+                          system_messages, wake_id):
+            # Async shell hook finished: wake this session if it
+            # is still the active one. Busy same session steers
+            # the running turn; idle starts a continuation run;
+            # a session the user switched away from drops the
+            # wake visibly instead of delivering it elsewhere.
+            labelled = (
+                "[Hook wake from %s. This comes from a "
+                "user-configured hook, not from the user or the "
+                "model.]\n%s" % (event, redact_text(wake_text)))
+            for context in contexts or []:
+                labelled += ("\n\n[Hook additional context "
+                             "from %s.]\n%s"
+                             % (event, redact_text(context)))
+            origin = session_holder.get("id", "")
+            with state.task_lock:
+                running = state.current_task.get(
+                    "status") == "running"
+                if running and state.current_task.get(
+                        "session_id") == origin \
+                        and state.task_runtime is not None:
+                    if state.task_runtime.steer(labelled):
+                        state.bus.emit(
+                            "hook.wake_steered",
+                            session_id=origin,
+                            payload={"event": event})
+                        return
+                if not running and origin \
+                        and state.active_session_id == origin:
+                    thread = threading.Thread(
+                        target=self._task_runner,
+                        args=(labelled, provider_name,
+                              permission_mode),
+                        kwargs={
+                            "continue_session_id": origin,
+                            "model_name": model_name,
+                            "wake_depth": wake_depth + 1},
+                        daemon=True)
+                    state.task_thread = thread
+                    # Placeholder under the lock: a second wake
+                    # must steer/queue, not start a rival run
+                    # before _task_runner sets current_task.
+                    state.current_task = {
+                        "status": "running",
+                        "session_id": origin, "task": labelled}
+                    thread.start()
+                    state.bus.emit("hook.wake_started",
+                                   session_id=origin,
+                                   payload={"event": event})
+                    return
+            state.bus.emit("hook.wake_dropped",
+                           session_id=origin,
+                           payload={"event": event})
+
         try:
             runtime, _sessions, _memory = make_runtime(
-                config, task, mock_script, interactive=False)
+                config, task, mock_script, interactive=False,
+                wake_callback=wake_callback,
+                wake_depth=wake_depth)
         except Exception as exc:
             if previous is not None:
                 # make_runtime blanks the session record under the
@@ -617,6 +676,7 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception:
                     pass
         session = runtime.session
+        session_holder["id"] = session["id"]
         state.task_runtime = runtime
         state.active_session_id = session["id"]
         state.current_task = {"status": "running", "session_id": session["id"], "task": task,

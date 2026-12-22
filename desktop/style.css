@@ -1,7 +1,7 @@
 :root {
   --text: #17171a;
   --secondary: color-mix(in srgb, #17171a 74%, #ffffff);
-  --tertiary: color-mix(in srgb, #17171a 54%, #ffffff);
+  --tertiary: color-mix(in srgb, #17171a 66%, #ffffff);
   --quaternary: color-mix(in srgb, #17171a 36%, #ffffff);
   --accent: #0053fd;
   --bg: #f8faff;
@@ -276,7 +276,7 @@ li button { margin: 2px 0; }
   padding:10px 12px; }
 #composer-bar:focus-within { border-color:var(--accent);
   box-shadow:0 0 0 1px var(--accent); }
-.send-btn { background:var(--accent); color:#141310; }
+.send-btn { background:var(--accent); color:var(--on-accent,#141310); }
 #plan-banner { border-color:var(--accent);
   border-left:4px solid var(--accent); border-radius:8px; }
 #plan-toggle[aria-pressed="true"] { color:var(--accent); }
@@ -302,7 +302,7 @@ li button { margin: 2px 0; }
 
 /* Stage 39 team panel: roster, shared tasks, peer mailbox in the
    0.33 amber grammar. Cards, not dumps; status by chip. */
-.team-badge { background:var(--accent); color:#141310; border-radius:9px;
+.team-badge { background:var(--accent); color:var(--on-accent,#141310); border-radius:9px;
   padding:0 6px; font-size:11px; font-weight:700; }
 .team-badge.hidden { display:none; }
 .team-card { border:1px solid var(--stroke); border-radius:14px;

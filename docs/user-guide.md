@@ -267,6 +267,30 @@ finished child stopping, sending the reason back as a
 continuation at most twice; its final context is appended to the
 summary the parent reads.
 
+A hook on a non-blocking event (`PostToolUse`, `Stop`,
+`SessionEnd`, `SessionStart`, `PostCompact`, `SubagentStop`) may
+set `"async": true` and an optional `"timeout"` in seconds (up to
+a day). It is started at the event and not awaited, so it can
+watch something outside the session: a CI run, a file, a queue.
+When it exits 0 printing JSON with a `"wake"` text, the host
+starts a new turn in the now-idle session with that text,
+labelled as hook output (plus any `additionalContext`). Plain
+stdout, a non-zero exit, or a timeout never wakes. This works in
+gateway chats (the reply goes to the chat, approvals still ask in
+chat, and the chat now continues its bound session across
+messages) and on the desktop (a busy session is steered instead;
+a session you switched away from drops the wake visibly). A wake
+turn runs under the same permission mode and tool restrictions
+as the turn that armed the hook. Wakes chain at most twice from
+one user-initiated run, so a hook that always wakes cannot loop
+unboundedly; the payload carries `wake_depth` and
+`hook_wake_active` so a hook can stand down. On blocking events,
+or in one-shot runs with no idle session to wake, `async` is
+ignored with a recorded warning and the hook runs synchronously.
+Async hooks run with your environment for their whole lifetime,
+like every hook; only user or trusted-workspace settings can
+define them.
+
 ## Advisor consult
 
 The root session can consult a second model for advice before a

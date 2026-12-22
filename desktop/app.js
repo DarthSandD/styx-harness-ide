@@ -18,11 +18,30 @@ const ACCENT_RE = /^#[0-9a-fA-F]{6}$/;
 function applyAccent(hex) {
   const root = document.documentElement;
   if (hex && ACCENT_RE.test(hex)) {
-    root.style.setProperty("--accent", hex.toLowerCase());
-    root.style.setProperty("--focus", hex.toLowerCase());
+    const value = hex.toLowerCase();
+    root.style.setProperty("--accent", value);
+    root.style.setProperty("--focus", value);
+    // Ink on the accent (send button, badges) must follow the
+    // chosen colour: a near-black or saturated accent makes the
+    // default dark ink invisible. Pick by relative luminance.
+    const channel = (i) => {
+      const c = parseInt(value.slice(i, i + 2), 16) / 255;
+      return c <= 0.03928 ? c / 12.92
+        : Math.pow((c + 0.055) / 1.055, 2.4);
+    };
+    const luminance = 0.2126 * channel(1) + 0.7152 * channel(3)
+      + 0.0722 * channel(5);
+    // Whichever ink contrasts better against this accent:
+    // white ratio (1.05 / (L + 0.05)) vs dark-ink ratio
+    // ((L + 0.05) / (L_dark + 0.05)), L_dark ~= 0.006.
+    const whiteRatio = 1.05 / (luminance + 0.05);
+    const darkRatio = (luminance + 0.05) / 0.056;
+    root.style.setProperty("--on-accent",
+      darkRatio >= whiteRatio ? "#141310" : "#ffffff");
   } else {
     root.style.removeProperty("--accent");
     root.style.removeProperty("--focus");
+    root.style.removeProperty("--on-accent");
   }
 }
 function syncAccentControls(hex) {

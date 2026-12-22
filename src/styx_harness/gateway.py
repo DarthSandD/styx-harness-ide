@@ -354,6 +354,7 @@ class _QueuedTask:
     principal: Principal
     message: InboundMessage
     text: str
+    wake_depth: int = 0
     event: threading.Event = field(
         default_factory=threading.Event)
     result: dict | None = None
@@ -477,9 +478,39 @@ class GatewayCore:
             return ""
         return "%s:%s" % (message.platform_user_id, message_id)
 
-    def _dispatch_task(self, principal, message, text) -> dict:
+    def wake(self, principal, chat_id, text, wake_id,
+             wake_depth=1) -> dict:
+        """Wake an idle chat session from an async shell hook.
+
+        Re-validates the principal against the allowlist (a hook
+        must not resurrect a removed or changed principal), then
+        reuses the per-chat queue: idle chats run immediately,
+        busy chats queue behind the active run, a redelivered
+        wake_id drops as a duplicate. The reply goes to the chat
+        like any other run, under the principal's permission
+        mode and exact-approval flow.
+        """
+        current = self.store.find_principal(
+            principal.channel, principal.platform_user_id)
+        if current is None or current.profile != principal.profile \
+                or current.permission_mode != \
+                principal.permission_mode:
+            return {"status": "wake_refused_principal",
+                    "reply": "", "profile": principal.profile,
+                    "session_id": "", "denied_actions": []}
+        message = InboundMessage(
+            channel=principal.channel,
+            platform_user_id=principal.platform_user_id,
+            chat_id=str(chat_id), text=text,
+            message_id="hook-wake:%s" % wake_id)
+        return self._dispatch_task(current, message, text,
+                                   wake_depth=wake_depth)
+
+    def _dispatch_task(self, principal, message, text,
+                       wake_depth=0) -> dict:
         key = (message.channel, str(message.chat_id))
-        entry = _QueuedTask(principal, message, text)
+        entry = _QueuedTask(principal, message, text,
+                            wake_depth=wake_depth)
         message_id = self._event_id(message)
         with self._lock:
             state = self._chat_state.setdefault(key, {
@@ -615,11 +646,37 @@ class GatewayCore:
             return self._request_approval(
                 principal, message, key, cwd, risk, reasons)
 
+        # Session continuity: pass the chat's bound session id
+        # and the wake depth to runners that accept them (the
+        # production runner resumes that session; older test
+        # doubles keep the five-argument contract).
+        bound = {}
+        try:
+            bound = self.store.chat_session(
+                message.channel, str(message.chat_id)) or {}
+        except Exception:
+            bound = {}
+        extra = {}
+        try:
+            import inspect as _inspect
+
+            params = _inspect.signature(self.runner).parameters
+            accepts_any = any(
+                p.kind == _inspect.Parameter.VAR_KEYWORD
+                for p in params.values())
+            if accepts_any or "session_id" in params:
+                extra["session_id"] = str(
+                    bound.get("session_id", "") or "")
+            if accepts_any or "wake_depth" in params:
+                extra["wake_depth"] = max(
+                    (e.wake_depth for e in entries), default=0)
+        except (TypeError, ValueError):
+            extra = {}
         try:
             result = self.runner(
                 principal, str(message.chat_id), text,
                 approval_callback,
-                self.effective_tools(principal)) or {}
+                self.effective_tools(principal), **extra) or {}
         except Exception as exc:  # queue must never wedge
             result = {"status": "error",
                       "summary": "Run failed: %s"

@@ -152,6 +152,7 @@ class ContextEngine:
         self.jit = JitInstructions(workspace, trusted=trusted)
         self.memory = MemoryInbox(data_dir, user_home=user_home,
                                   styx_home=styx_home)
+        self.warnings.extend(self.memory.oversize_warnings())
 
         values = settings_values or {}
         if enable_skills:
