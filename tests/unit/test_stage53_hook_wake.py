@@ -320,5 +320,18 @@ class MemoryOversizeTests(unittest.TestCase):
             self.assertEqual(inbox.oversize_warnings(), [])
 
 
+class WakeBusEventTests(unittest.TestCase):
+    def test_wake_event_types_registered(self):
+        # The desktop wake callback emits these; an unregistered
+        # type raises ValueError inside the callback.
+        from styx_harness.desktop.events import EventBus
+        bus = EventBus()
+        for event_type in ("hook.wake_steered", "hook.wake_started",
+                           "hook.wake_dropped",
+                           "session.presence_warning"):
+            event = bus.emit(event_type, session_id="s1")
+            self.assertEqual(event["type"], event_type)
+
+
 if __name__ == "__main__":
     unittest.main()

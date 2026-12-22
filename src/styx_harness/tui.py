@@ -1163,7 +1163,7 @@ class FullscreenApp:
     def __init__(self, slash_commands=None, title="Styx", status="",
                  history=None, max_scrollback=2000, ascii=False,
                  mode="", placeholder="Type a task, or / for commands",
-                 next_prompt_suggestions=True):
+                 next_prompt_suggestions=True, effort=""):
         self.slash_commands = list(slash_commands or [])
         self.title = title
         self.status = status
@@ -1207,6 +1207,15 @@ class FullscreenApp:
         self.queued_count = 0
         self.on_steer = None
         self.on_interrupt = None
+        # Reasoning effort (Stage 54): "" is auto. Shift+Up/Down
+        # steps auto -> low -> ... -> max, clamped at both ends,
+        # idle or busy; on_effort(level) retunes config/provider
+        # and refreshes the status row. /effort is the reliable
+        # path on terminals that collapse Shift+Up into Up.
+        from styx_harness.config import normalize_effort
+
+        self.effort = normalize_effort(effort) or ""
+        self.on_effort = None
         self.tick = 0
         self.modal = None
         self._open_line = None     # index of a streaming partial line
@@ -1518,6 +1527,11 @@ class FullscreenApp:
                 # Never exit mid-turn; delete-char only.
                 self.editor.delete()
                 return None
+        if key in ("shift-up", "shift-down"):
+            # Effort stepping never disturbs the palette, the
+            # editor, or history browsing.
+            return self._step_effort(
+                1 if key == "shift-up" else -1)
         self._sync_palette()
         palette = self.palette_matches()
         editor = self.editor
@@ -1621,6 +1635,21 @@ class FullscreenApp:
         elif len(key) == 1 and key >= " ":
             editor.insert(key)
         self._sync_palette()
+        return None
+
+    def _step_effort(self, delta):
+        from styx_harness.config import EFFORT_LEVELS
+
+        ladder = ("",) + EFFORT_LEVELS
+        index = ladder.index(self.effort) \
+            if self.effort in ladder else 0
+        index = max(0, min(len(ladder) - 1, index + delta))
+        self.effort = ladder[index]
+        if self.on_effort is not None:
+            try:
+                self.on_effort(self.effort)
+            except Exception:
+                pass
         return None
 
     def _queue_steer(self):
@@ -2116,6 +2145,7 @@ def parse_escape_sequence(sequence):
         "[H": "home", "[F": "end", "[Z": "shift-tab",
         "[5~": "pageup", "[6~": "pagedown", "[3~": "delete",
         "[1;5C": "ctrl-right", "[1;5D": "ctrl-left",
+        "[1;2A": "shift-up", "[1;2B": "shift-down",
         "[1;5H": "ctrl-home", "[1;5F": "ctrl-end",
         "[5C": "ctrl-right", "[5D": "ctrl-left",
         "OA": "up", "OB": "down", "OC": "right", "OD": "left",
@@ -2453,7 +2483,9 @@ class FullscreenSession:
                 127: "backspace", 8: "backspace",
             }
             for attr, name in (("KEY_SLEFT", "ctrl-left"),
-                               ("KEY_SRIGHT", "ctrl-right")):
+                               ("KEY_SRIGHT", "ctrl-right"),
+                               ("KEY_SR", "shift-up"),
+                               ("KEY_SF", "shift-down")):
                 if hasattr(curses, attr):
                     names[getattr(curses, attr)] = name
         return names.get(code, "unknown")

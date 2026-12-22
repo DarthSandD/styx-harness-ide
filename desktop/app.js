@@ -95,9 +95,20 @@ async function loadSettings() {
     if (!suggestEnabled) clearGhost();
     savedAccent = ACCENT_RE.test(s.accent_color || "") ? s.accent_color.toLowerCase() : "";
     revertAccentPreview();
+    const effortSelect = document.getElementById("effort-select");
+    if (effortSelect && typeof s.effort === "string") effortSelect.value = s.effort;
   } catch (e) { /* keep the default: suggestions on */ }
 }
 
+// Session presence: the session is also open on another surface
+// (terminal, gateway, editor); the two cannot see each other's
+// work. Warning only, shown as a banner until the session changes.
+function showPresenceWarning(warning) {
+  const banner = document.getElementById("presence-banner");
+  if (!banner) return;
+  banner.textContent = warning || "";
+  banner.classList.toggle("hidden", !warning);
+}
 async function api(path, options) {
   const opts = Object.assign({}, options || {});
   opts.headers = Object.assign({}, opts.headers || {},
@@ -238,6 +249,8 @@ async function loadStatus() {
     if (s.provider && providerSelect.querySelector('option[value="' + s.provider + '"]')) providerSelect.value = s.provider;
     currentModel = s.model || "";
     document.getElementById("model-btn").textContent = "Model: " + (currentModel || "not set");
+    const effortSelect = document.getElementById("effort-select");
+    if (effortSelect && typeof s.effort === "string") effortSelect.value = s.effort;
     if (typeof s.active_session_id === "string") activeSessionId = s.active_session_id;
   } catch (e) {
     document.getElementById("status-left").textContent = "Runtime: unavailable";
@@ -368,7 +381,13 @@ async function loadSessions() {
     b.title = s.task + " (" + s.status + ")";
     b.addEventListener("click", async () => {
       const detail = await api("/sessions/" + s.id);
-      try { await api("/session/open", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({session_id: detail.id})}); } catch (e) { /* task running */ }
+      try {
+        const opened = await api("/session/open", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({session_id: detail.id})});
+        showPresenceWarning(opened.presence_warning || "");
+      } catch (e) {
+        showPresenceWarning("");
+        document.getElementById("task-progress").textContent = "Session not opened: " + e.message;
+      }
       renderSession(detail);
     });
     li.appendChild(b); list.appendChild(li);
@@ -438,7 +457,7 @@ on("save-settings", "click", async () => {
     document.getElementById("settings-status").textContent = "Accent color must be a #rrggbb hex value, or empty for the theme default.";
     return;
   }
-  const saved = await api("/settings", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({theme, permission_mode: document.getElementById("mode-select").value, provider: document.getElementById("provider-select").value, model: currentModel, next_prompt_suggestions: suggestEnabled, accent_color: accentText.toLowerCase()})});
+  const saved = await api("/settings", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({theme, permission_mode: document.getElementById("mode-select").value, provider: document.getElementById("provider-select").value, model: currentModel, effort: document.getElementById("effort-select").value, next_prompt_suggestions: suggestEnabled, accent_color: accentText.toLowerCase()})});
   savedAccent = ACCENT_RE.test(saved.accent_color || "") ? saved.accent_color.toLowerCase() : "";
   revertAccentPreview();
   document.documentElement.setAttribute("data-theme", theme === "system" ? "" : theme);
@@ -501,10 +520,11 @@ async function startTask(task) {
   document.getElementById("final-report").textContent = "";
   document.getElementById("welcome-intro").style.display = "none";
   try {
-    const started = await api("/task/start", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({task, provider: document.getElementById("provider-select").value, model: currentModel || undefined, permission_mode: document.getElementById("mode-select").value, continue: !!activeSessionId, session_id: activeSessionId || undefined, images: pendingImages.length ? pendingImages : undefined})});
+    const started = await api("/task/start", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({task, provider: document.getElementById("provider-select").value, model: currentModel || undefined, permission_mode: document.getElementById("mode-select").value, effort: document.getElementById("effort-select").value, continue: !!activeSessionId, session_id: activeSessionId || undefined, images: pendingImages.length ? pendingImages : undefined})});
     pendingImages = []; renderImageChips();
     if (started.session_id) activeSessionId = started.session_id;
     if (started.model) currentModel = started.model;
+    showPresenceWarning(started.presence_warning || "");
   } catch (e) {
     if (!input.value) input.value = task;
     document.getElementById("task-progress").textContent = "Not started: " + e.message;
@@ -553,7 +573,12 @@ async function pollEvents() {
           && ev.session_id !== activeSessionId
           && ev.type !== "team.peer"
           && ev.type !== "team.updated") return;
-      if (ev.type === "runtime.ready" || ev.type === "session.new" || ev.type === "model.switched") return;
+      if (ev.type === "runtime.ready" || ev.type === "model.switched") return;
+      if (ev.type === "session.new") { showPresenceWarning(""); return; }
+      if (ev.type === "session.presence_warning") {
+        showPresenceWarning((ev.payload || {}).warning || "");
+        return;
+      }
       if (ev.type === "task.started" && ev.session_id) activeSessionId = ev.session_id;
       document.getElementById("welcome-intro").style.display = "none";
       if (ev.type === "approval.requested") {
@@ -1253,6 +1278,14 @@ async function chooseModel(model) {
   }
 }
 on("model-btn", "click", openModelPicker);
+on("effort-select", "change", async (e) => {
+  try {
+    await api("/settings", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({effort: e.target.value})});
+  } catch (err) {
+    document.getElementById("task-progress").textContent = "Effort: " + err.message;
+    loadStatus();
+  }
+});
 on("model-search", "input", (e) => renderModelList(e.target.value));
 on("model-search", "keydown", (e) => {
   if (e.key !== "Enter") return;
@@ -1288,7 +1321,8 @@ on("plan-toggle", "click", () => {
 // Slash command palette in the composer.
 const SLASH = [
   ["/help", "slash help"], ["/status", "model, mode, context, cost"],
-  ["/model", "show or switch model"], ["/plan", "toggle plan mode"],
+  ["/model", "show or switch model"], ["/effort", "reasoning effort"],
+  ["/plan", "toggle plan mode"],
   ["/context", "context breakdown"], ["/checkpoints", "rewind picker"],
   ["/inbox", "learning inbox"], ["/memory", "bounded memory"],
   ["/skills", "skill library"], ["/mcp", "MCP servers, tools, prompts"],
@@ -1301,6 +1335,7 @@ function runSlash(command) {
     "/help": () => document.getElementById("cmd-btn").click(),
     "/status": loadStatus,
     "/model": () => openModelPicker(),
+    "/effort": () => document.getElementById("effort-select").focus(),
     "/plan": () => document.getElementById("plan-toggle").click(),
     "/context": () => { showRightPane("context"); loadContext(); },
     "/checkpoints": () => { showRightPane("review"); loadCheckpoints(); },

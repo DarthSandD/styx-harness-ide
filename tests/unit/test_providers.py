@@ -492,5 +492,38 @@ class MockProviderTests(unittest.TestCase):
         )
 
 
+
+class EffortPayloadTests(unittest.TestCase):
+    """Stage 54: effort in provider payloads, auto omits it."""
+
+    def test_anthropic_output_config_effort(self):
+        provider = AnthropicProvider(
+            model="m", api_key="k", effort="max")
+        payload = provider._payload(MESSAGES, TOOLS, streaming=False)
+        self.assertEqual(payload["output_config"], {"effort": "max"})
+        provider.effort = ""  # /effort auto retunes in place
+        payload = provider._payload(MESSAGES, TOOLS, streaming=False)
+        self.assertNotIn("output_config", payload)
+
+    def test_openai_reasoning_effort_and_max_clamp(self):
+        provider = OpenAICompatibleProvider(
+            base_url="http://127.0.0.1:9/v1", model="m", api_key="",
+            effort="max")
+        payload = provider._payload(MESSAGES, TOOLS, streaming=True)
+        self.assertEqual(payload["reasoning_effort"], "xhigh")
+        provider.effort = "low"
+        payload = provider._payload(MESSAGES, TOOLS, streaming=False)
+        self.assertEqual(payload["reasoning_effort"], "low")
+        provider.effort = ""
+        payload = provider._payload(MESSAGES, TOOLS, streaming=False)
+        self.assertNotIn("reasoning_effort", payload)
+
+    def test_mock_records_effort_and_invalid_is_auto(self):
+        self.assertEqual(MockProvider([], effort="high").effort, "high")
+        self.assertEqual(MockProvider([], effort="bogus").effort, "")
+        provider = AnthropicProvider(
+            model="m", api_key="k", effort="bogus")
+        self.assertEqual(provider.effort, "")
+
 if __name__ == "__main__":
     unittest.main()

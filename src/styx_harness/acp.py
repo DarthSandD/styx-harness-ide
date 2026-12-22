@@ -62,7 +62,7 @@ class _Session:
     """One ACP session: a workspace plus at most one live prompt."""
 
     __slots__ = ("id", "cwd", "runtime", "running",
-                 "cancel_requested", "lock")
+                 "cancel_requested", "lock", "presence")
 
     def __init__(self, session_id: str, cwd: str):
         self.id = session_id
@@ -71,6 +71,7 @@ class _Session:
         self.running = False
         self.cancel_requested = False
         self.lock = threading.Lock()
+        self.presence = None
 
 
 class AcpServer:
@@ -165,6 +166,10 @@ class AcpServer:
         self._fail_all_pending()
         for worker in list(self._workers):
             worker.join(timeout=2.0)
+        for session in sessions:
+            if session.presence is not None:
+                session.presence.release()
+                session.presence = None
         return 0
 
     def _handle_line(self, line: str) -> None:
@@ -335,6 +340,27 @@ class AcpServer:
             "authMethods": [],
         }
 
+    def _register_presence(self, session, warn: bool) -> None:
+        """Session presence (Stage 54): register this editor
+        session so other surfaces resuming it get the also-open
+        notice. On load, a session already open elsewhere warns
+        on stderr; ACP has no presence notification and none is
+        invented. Never blocks the session."""
+        if session.presence is not None:
+            return
+        try:
+            from styx_harness.sessions.presence import (
+                acquire, format_warnings)
+
+            config = self._make_config(session.cwd)
+            handle, warnings = acquire(
+                config.data_dir, session.id, "acp")
+        except Exception:
+            return
+        session.presence = handle
+        if warn and warnings:
+            self._log(format_warnings(warnings))
+
     def _session_new(self, request_id, params: dict) -> None:
         cwd = params.get("cwd")
         if not isinstance(cwd, str) or not cwd or \
@@ -348,6 +374,7 @@ class AcpServer:
         session = _Session(uuid.uuid4().hex, os.path.abspath(cwd))
         with self._sessions_lock:
             self._sessions[session.id] = session
+        self._register_presence(session, warn=False)
         self._send_result(request_id, {"sessionId": session.id})
 
     @staticmethod
@@ -443,6 +470,10 @@ class AcpServer:
                 # Another load may have registered it meanwhile.
                 existing = self._sessions.setdefault(
                     session_id, session)
+        with self._sessions_lock:
+            loaded = self._sessions.get(session_id)
+        if loaded is not None:
+            self._register_presence(loaded, warn=True)
         # Replay before replying, per ACP: the client rebuilds
         # its transcript from these updates, then the load result
         # marks the session ready for the next prompt.

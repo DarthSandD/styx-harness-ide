@@ -35,7 +35,13 @@ DEMO_SCRIPT = [
 class MockProvider(ModelProvider):
     name = "mock"
 
-    def __init__(self, actions=None):
+    def __init__(self, actions=None, effort: str = ""):
+        # Recorded for parity with the live providers (/effort
+        # retunes it in place); the mock makes no model call, so
+        # effort changes nothing it returns.
+        from styx_harness.config import normalize_effort
+
+        self.effort = normalize_effort(effort) or ""
         self.actions = list(actions) if actions is not None else list(DEMO_SCRIPT)
         self.index = 0
         self._call_counter = 0

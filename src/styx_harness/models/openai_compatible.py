@@ -21,6 +21,7 @@ import json
 import urllib.error
 import urllib.request
 
+from styx_harness.config import normalize_effort
 from styx_harness.models.base import (
     LEGACY_SYSTEM_PROMPT,
     AssistantTurn,
@@ -61,6 +62,7 @@ class OpenAICompatibleProvider(ModelProvider):
         opener=None,
         input_cost_per_million: float = 0,
         output_cost_per_million: float = 0,
+        effort: str = "",
     ):
         if not base_url:
             raise ValueError("base_url is required for the OpenAI-compatible provider")
@@ -74,6 +76,9 @@ class OpenAICompatibleProvider(ModelProvider):
         self.opener = opener
         self.input_cost_per_million = input_cost_per_million
         self.output_cost_per_million = output_cost_per_million
+        # "" is auto: no reasoning_effort in the payload. Mutable
+        # so /effort and Shift+Up/Down retune the live provider.
+        self.effort = normalize_effort(effort) or ""
 
     @property
     def _url(self) -> str:
@@ -107,6 +112,12 @@ class OpenAICompatibleProvider(ModelProvider):
             payload["parallel_tool_calls"] = True
         if streaming:
             payload["stream_options"] = {"include_usage": True}
+        effort = normalize_effort(getattr(self, "effort", "")) or ""
+        if effort:
+            # reasoning_effort tops out at xhigh on this wire
+            # shape; the canonical "max" clamps to it.
+            payload["reasoning_effort"] = \
+                "xhigh" if effort == "max" else effort
         return payload
 
     def complete(self, messages, tools=None, on_text_delta=None) -> AssistantTurn:

@@ -23,6 +23,28 @@ DEFAULT_BASE_URL = "http://127.0.0.1:20127/v1"
 DEFAULT_ROUTER_MODEL = "darren1"
 DEFAULT_ANTHROPIC_BASE_URL = "https://api.anthropic.com"
 
+# Reasoning effort dial (Stage 54). "" is auto: the effort key is
+# omitted from the provider payload and the route decides. The
+# named levels run low to max; providers that top out lower clamp
+# (OpenAI-compatible reasoning_effort has no "max", so it sends
+# "xhigh"). Effort is operator configuration: blocked from
+# untrusted workspace settings like the advisor/compaction models.
+EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
+
+
+def normalize_effort(value):
+    """Canonical effort: "" (auto) or a level, else None.
+
+    Accepts "auto"/empty/None as auto and case/space variants of
+    the levels. Anything else is invalid (None), never guessed.
+    """
+    if value is None:
+        return ""
+    text = str(value).strip().lower()
+    if text in ("", "auto"):
+        return ""
+    return text if text in EFFORT_LEVELS else None
+
 
 def _env_int(name: str, default: int) -> int:
     raw = os.environ.get(name)
@@ -98,6 +120,10 @@ class StyxConfig:
     # classifier model first (policy/auto_review.py); high risk,
     # rule asks, and force-approval actions still need the human.
     permission_mode: str = "ask"
+    # Stage 54 reasoning effort: "" (auto, omitted from the
+    # provider payload) or low|medium|high|xhigh|max. See
+    # EFFORT_LEVELS/normalize_effort above.
+    effort: str = ""
     output_style: str = "default"
     # Stage 14 auto mode. auto_classifier_model names a second
     # model on the same provider route for approval review; empty
@@ -275,6 +301,8 @@ class StyxConfig:
                 "STYX_AUTO_APPROVE_HIGH", defaults.auto_approve_high),
             allow_network=_env_bool("STYX_ALLOW_NETWORK", defaults.allow_network),
             permission_mode=os.environ.get("STYX_PERMISSION_MODE", defaults.permission_mode),
+            effort=normalize_effort(
+                os.environ.get("STYX_EFFORT", defaults.effort)) or "",
             output_style=os.environ.get("STYX_OUTPUT_STYLE", defaults.output_style),
             auto_classifier_model=os.environ.get(
                 "STYX_AUTO_CLASSIFIER_MODEL", defaults.auto_classifier_model),

@@ -220,7 +220,8 @@ li button { margin: 2px 0; }
 .send-btn { background: linear-gradient(135deg, var(--styx-cyan), var(--styx-violet)); color: var(--styx-ink); font-weight: 700; }
 #chat-statusbar { font-size: 11px; }
 #plan-banner { border: 1px solid var(--styx-violet); border-left: 4px solid var(--styx-violet); padding: 8px 12px; margin: 10px auto; max-width: 720px; width: 100%; box-sizing: border-box; font-size: 12px; }
-#plan-banner.hidden, #slash-palette.hidden, .diff-view.hidden { display: none; }
+#plan-banner.hidden, #presence-banner.hidden, #slash-palette.hidden, .diff-view.hidden { display: none; }
+#presence-banner { border: 1px solid var(--styx-violet); border-left: 4px solid var(--styx-violet); padding: 8px 12px; margin: 10px auto; max-width: 720px; width: 100%; box-sizing: border-box; font-size: 12px; }
 #plan-toggle[aria-pressed="true"] { color: var(--styx-violet); font-weight: 700; }
 #slash-palette { max-width: 720px; margin: 0 auto 8px; width: 100%; box-sizing: border-box; border: 1px solid var(--stroke); background: var(--surface); font-family: var(--mono); font-size: 12px; }
 #slash-palette button { display: block; width: 100%; text-align: left; border: none; background: transparent; padding: 6px 10px; font-family: var(--mono); }
@@ -277,7 +278,7 @@ li button { margin: 2px 0; }
 #composer-bar:focus-within { border-color:var(--accent);
   box-shadow:0 0 0 1px var(--accent); }
 .send-btn { background:var(--accent); color:var(--on-accent,#141310); }
-#plan-banner { border-color:var(--accent);
+#plan-banner, #presence-banner { border-color:var(--accent);
   border-left:4px solid var(--accent); border-radius:8px; }
 #plan-toggle[aria-pressed="true"] { color:var(--accent); }
 .cap-fill { background:var(--accent); }

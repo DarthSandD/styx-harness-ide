@@ -59,7 +59,8 @@ from urllib.parse import parse_qs, unquote, urlparse
 from styx_harness import __version__
 from styx_harness.agent.runtime import AgentRuntime
 from styx_harness.config import (
-    DEFAULT_BASE_URL, DEFAULT_ROUTER_MODEL, StyxConfig)
+    DEFAULT_BASE_URL, DEFAULT_ROUTER_MODEL, EFFORT_LEVELS,
+    StyxConfig, normalize_effort)
 from styx_harness.desktop.state import AppState
 from styx_harness.logging.audit import AuditLogger, redact_text
 from styx_harness.memory.json_store import JsonMemoryStore
@@ -107,6 +108,50 @@ def _profile(state):
 def _data_dir(state) -> str:
     profile = _profile(state)
     return state.data_dir if profile.is_default else profile.data_dir
+
+
+def _set_active_session(state, session_id: str) -> str:
+    """Move the active session and its presence registration.
+
+    Returns the also-open warning for the new session ("" when
+    none, including re-selecting the session already held: own
+    continues stay silent). Emits a bus event alongside so the
+    renderer can banner it even when the response is missed.
+    """
+    session_id = str(session_id or "")
+    if session_id == state.active_session_id \
+            and state.presence_session_id == session_id:
+        return ""
+    if state.presence_handle is not None:
+        try:
+            state.presence_handle.release()
+        except Exception:
+            pass
+        state.presence_handle = None
+        state.presence_session_id = ""
+    state.active_session_id = session_id
+    if not session_id:
+        return ""
+    try:
+        from styx_harness.sessions.presence import (
+            acquire, format_warnings)
+
+        handle, holders = acquire(
+            _data_dir(state), session_id, "desktop")
+    except Exception:
+        return ""
+    state.presence_handle = handle
+    state.presence_session_id = session_id
+    warning = format_warnings(holders)
+    if warning:
+        state.bus.emit("session.presence_warning",
+                       session_id=session_id,
+                       payload={"warning": warning})
+    return warning
+
+
+def _current_effort(state) -> str:
+    return normalize_effort(state.settings.get("effort", "")) or ""
 
 
 def _learning_store(state):
@@ -523,7 +568,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def _task_runner(self, task: str, provider_name: str, permission_mode: str, mock_script=None,
                      continue_session_id: str = "", model_name: str = "",
-                     images=None, wake_depth: int = 0):
+                     images=None, wake_depth: int = 0,
+                     effort: str = ""):
         state = self._state()
         # Same session service as the CLI: config resolution and
         # make_runtime are shared, so settings scopes, trust,
@@ -554,6 +600,7 @@ class Handler(BaseHTTPRequestHandler):
         config.auto_approve_medium = (permission_mode == "trusted")
         config.auto_approve_high = False
         config.permission_mode = permission_mode
+        config.effort = normalize_effort(effort) or ""
         config.profile = profile.name
         config.styx_home = profile.home
         # Continuation mirrors CLI `sessions resume`: load the
@@ -617,6 +664,7 @@ class Handler(BaseHTTPRequestHandler):
                         kwargs={
                             "continue_session_id": origin,
                             "model_name": model_name,
+                            "effort": effort,
                             "wake_depth": wake_depth + 1},
                         daemon=True)
                     state.task_thread = thread
@@ -678,7 +726,10 @@ class Handler(BaseHTTPRequestHandler):
         session = runtime.session
         session_holder["id"] = session["id"]
         state.task_runtime = runtime
-        state.active_session_id = session["id"]
+        # Presence follows the session the task actually runs:
+        # a fresh task moves registration to the new id, a
+        # continue of the held session is a silent no-op.
+        _set_active_session(state, session["id"])
         state.current_task = {"status": "running", "session_id": session["id"], "task": task,
                               "continued": previous is not None}
         state.bus.emit("task.started", session_id=session["id"], payload={"task": task})
@@ -823,6 +874,7 @@ class Handler(BaseHTTPRequestHandler):
                 state, state.settings.get("provider", "mock")),
             "configured_model": state.settings.get("model", ""),
             "permission_mode": state.settings.get("permission_mode", "ask"),
+            "effort": _current_effort(state),
             "profile": state.profile_name,
             "active_session_id": state.active_session_id,
             "task": state.current_task,
@@ -905,6 +957,7 @@ class Handler(BaseHTTPRequestHandler):
                                         state, state.settings.get(
                                             "provider", "mock")),
                                     "permission_mode": state.settings.get("permission_mode"),
+                                    "effort": _current_effort(state),
                                     "active_session_id": state.active_session_id,
                                     "event_cursor": state.bus.cursor(),
                                     "task": state.current_task})
@@ -1194,7 +1247,8 @@ class Handler(BaseHTTPRequestHandler):
                             len(new_messages))
                     session["status"] = "rewound"
                     SessionManager(_data_dir(state)).save(session)
-                    state.active_session_id = session["id"]
+                    result["presence_warning"] = \
+                        _set_active_session(state, session["id"])
                     result["session_id"] = session["id"]
                     result["messages"] = len(new_messages)
                 state.bus.emit("session.rewound", payload=result)
@@ -1300,8 +1354,8 @@ class Handler(BaseHTTPRequestHandler):
                     return _send(self, {"error": "profile %r does not "
                                         "exist; create it with "
                                         "styx profile create" % name}, 404)
+                _set_active_session(state, "")
                 state.profile_name = profile.name
-                state.active_session_id = ""
                 state.bus.emit("profile.switched",
                                payload={"profile": profile.name})
                 return _send(self, {"profile": profile.to_dict()})
@@ -1310,7 +1364,7 @@ class Handler(BaseHTTPRequestHandler):
                 if not new_root or not os.path.isdir(new_root):
                     return _send(self, {"error": "folder does not exist"}, 400)
                 state.workspace = WorkspaceManager(new_root)
-                state.active_session_id = ""
+                _set_active_session(state, "")
                 state.take_baseline()
                 state.bus.emit("workspace.opened", payload={"root": new_root})
                 return _send(self, {"root": new_root, "files": state.list_tree()})
@@ -1318,7 +1372,7 @@ class Handler(BaseHTTPRequestHandler):
                 new_root = data.get("path", "")
                 os.makedirs(new_root, exist_ok=True)
                 state.workspace = WorkspaceManager(new_root)
-                state.active_session_id = ""
+                _set_active_session(state, "")
                 state.take_baseline()
                 return _send(self, {"root": new_root})
             if path == "/api/file":
@@ -1367,13 +1421,14 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception:
                     return _send(self, {"error": "session not found: "
                                         + target}, 404)
-                state.active_session_id = target
-                return _send(self, {"active_session_id": target})
+                warning = _set_active_session(state, target)
+                return _send(self, {"active_session_id": target,
+                                    "presence_warning": warning})
             if path == "/api/session/new":
                 if state.current_task.get("status") == "running":
                     return _send(self, {"error": "cannot start a new "
                                         "session while a task runs"}, 409)
-                state.active_session_id = ""
+                _set_active_session(state, "")
                 state.bus.emit("session.new", payload={})
                 return _send(self, {"active_session_id": "",
                                     "event_cursor":
@@ -1428,11 +1483,21 @@ class Handler(BaseHTTPRequestHandler):
                         else _current_model(state, provider))
                 except ValueError as exc:
                     return _send(self, {"error": str(exc)}, 400)
+                if "effort" in data:
+                    effort = normalize_effort(data.get("effort"))
+                    if effort is None:
+                        return _send(self, {
+                            "error": "effort must be auto or one "
+                                     "of " + ", ".join(
+                                         EFFORT_LEVELS)}, 400)
+                else:
+                    effort = _current_effort(state)
                 # The picker choice is the session setting: persist
                 # what is about to run so a reload shows the same
                 # provider and model.
                 state.save_settings({"provider": provider,
-                                     "model": model})
+                                     "model": model,
+                                     "effort": effort})
                 mode = data.get("permission_mode") or state.settings.get("permission_mode", "ask")
                 from styx_harness.vision import image_part_from_base64
 
@@ -1455,15 +1520,25 @@ class Handler(BaseHTTPRequestHandler):
                     except ValueError as exc:
                         return _send(self, {"error": "invalid image: "
                                             + str(exc)}, 400)
+                # Presence: continuing a session another surface
+                # holds warns in the response and on the bus;
+                # continuing the desktop's own active session is
+                # silent. Warning only, the task still starts.
+                presence_warning = _set_active_session(
+                    state, continue_id) if continue_id else ""
                 thread = threading.Thread(
                     target=self._task_runner,
                     args=(task, provider, mode, data.get("mock_script"),
-                          continue_id, model, images), daemon=True)
+                          continue_id, model, images),
+                    kwargs={"effort": effort}, daemon=True)
                 state.task_thread = thread
                 thread.start()
                 return _send(self, {"started": True, "task": task,
                                     "mcp_prompt": mcp_prompt,
                                     "provider": provider, "model": model,
+                                    "effort": effort,
+                                    "presence_warning":
+                                        presence_warning,
                                     "continued": bool(continue_id), "images": len(images),
                                     "session_id": continue_id})
             if path == "/api/task/cancel":
@@ -1530,6 +1605,11 @@ class Handler(BaseHTTPRequestHandler):
                                 "its model" if running else
                                 "next task")})
             if path == "/api/settings":
+                if "effort" in data and normalize_effort(
+                        data.get("effort")) is None:
+                    return _send(self, {
+                        "error": "effort must be auto or one of "
+                                 + ", ".join(EFFORT_LEVELS)}, 400)
                 return _send(self, state.save_settings(data))
             if path == "/api/suggest":
                 return _send(self, _suggest(state, data))

@@ -540,5 +540,47 @@ class CliWiringTests(unittest.TestCase):
             self.assertIn("Welcome to Styx", result.stdout)
 
 
+
+class EffortSteppingTests(unittest.TestCase):
+    """Stage 54: Shift+Up/Down steps effort, clamped, idle/busy."""
+
+    def test_escape_sequences(self):
+        self.assertEqual(parse_escape_sequence("[1;2A"), "shift-up")
+        self.assertEqual(parse_escape_sequence("[1;2B"), "shift-down")
+
+    def test_stepping_ladder_and_clamp(self):
+        app = make_app(effort="")
+        seen = []
+        app.on_effort = seen.append
+        for _ in range(7):
+            app.handle_key("shift-up")
+        self.assertEqual(app.effort, "max")
+        self.assertEqual(
+            seen, ["low", "medium", "high", "xhigh", "max",
+                   "max", "max"])
+        for _ in range(7):
+            app.handle_key("shift-down")
+        self.assertEqual(app.effort, "")
+
+    def test_stepping_busy_and_palette_undisturbed(self):
+        app = make_app(effort="medium")
+        app.set_busy(True)
+        app.handle_key("shift-up")
+        self.assertEqual(app.effort, "high")
+        app.set_busy(False)
+        type_text(app, "/mo")
+        selected = app.palette_selected
+        app.handle_key("shift-down")
+        self.assertEqual(app.effort, "medium")
+        self.assertEqual(app.editor.text, "/mo")
+        self.assertEqual(app.palette_selected, selected)
+        # History browsing is untouched by stepping.
+        app.editor.clear()
+        app.editor.history = ["earlier"]
+        app.handle_key("shift-up")
+        self.assertEqual(app.editor.text, "")
+        app.handle_key("up")
+        self.assertEqual(app.editor.text, "earlier")
+
 if __name__ == "__main__":
     unittest.main()

@@ -17,6 +17,7 @@ import json
 import urllib.error
 import urllib.request
 
+from styx_harness.config import normalize_effort
 from styx_harness.models.base import (
     AssistantTurn,
     ModelProvider,
@@ -50,6 +51,7 @@ class AnthropicProvider(ModelProvider):
         opener=None,
         input_cost_per_million: float = 0,
         output_cost_per_million: float = 0,
+        effort: str = "",
     ):
         if not model:
             raise ValueError("model is required for the Anthropic provider")
@@ -62,6 +64,9 @@ class AnthropicProvider(ModelProvider):
         self.opener = opener
         self.input_cost_per_million = input_cost_per_million
         self.output_cost_per_million = output_cost_per_million
+        # "" is auto: no output_config in the payload. Mutable so
+        # /effort and Shift+Up/Down retune the live provider.
+        self.effort = normalize_effort(effort) or ""
 
     @property
     def _url(self) -> str:
@@ -177,6 +182,9 @@ class AnthropicProvider(ModelProvider):
             "messages": converted,
             "stream": streaming,
         }
+        effort = normalize_effort(getattr(self, "effort", "")) or ""
+        if effort:
+            payload["output_config"] = {"effort": effort}
         if system_parts:
             payload["system"] = "\n\n".join(system_parts)
         converted_tools = [self._convert_tool(tool) for tool in tools or []]

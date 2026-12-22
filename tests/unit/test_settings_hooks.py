@@ -379,5 +379,23 @@ class TestHooks(unittest.TestCase):
         self.assertEqual(result.reason, "later")
 
 
+
+class TestEffortTrust(SettingsCase):
+    """Stage 54: effort is operator config, blocked untrusted."""
+
+    def test_untrusted_project_effort_dropped_user_kept(self):
+        self.user_settings({"effort": "low"})
+        self.project_settings({"effort": "max"})
+        loaded = self.load()
+        self.assertFalse(loaded.trusted)
+        self.assertEqual(loaded.values["effort"], "low")
+        self.assertEqual(loaded.provenance["effort"], "user")
+
+    def test_trusted_project_effort_kept(self):
+        self.user_settings({"effort": "low"})
+        self.project_settings({"effort": "max"})
+        loaded = self.load(trust_workspace=True)
+        self.assertEqual(loaded.values["effort"], "max")
+
 if __name__ == "__main__":
     unittest.main()

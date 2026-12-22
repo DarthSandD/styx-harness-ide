@@ -185,7 +185,14 @@ First run is local-only: the desktop defaults to the offline mock.
 - Sessions you can audit: an append-only, hash-chained SQLite event
   log with deterministic replay, FTS5 session search, trajectory
   export, and cost reporting that says unknown instead of
-  inventing a price.
+  inventing a price. Resuming a session that is still open on
+  another surface (desktop, another terminal, gateway, editor)
+  warns that the two will not see each other's work; it never
+  blocks the resume.
+- Reasoning effort dial: `--effort`, `STYX_EFFORT`, `/effort`, TUI
+  Shift+Up/Down, and a desktop status-bar picker set
+  low/medium/high/xhigh/max; auto (the default) omits effort from
+  the provider payload. Untrusted workspace settings cannot set it.
 
 ## Desktop IDE
 

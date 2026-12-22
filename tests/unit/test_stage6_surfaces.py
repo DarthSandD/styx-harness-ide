@@ -37,7 +37,7 @@ class NpmWrapperTests(unittest.TestCase):
     def test_version_and_help_through_wrapper(self):
         result = run_node(["bin/styx.js", "--version"])
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("styx 0.48.0", result.stdout)
+        self.assertIn("styx 0.49.0", result.stdout)
         result = run_node(["bin/styx.js", "--help"])
         self.assertEqual(result.returncode, 0)
         self.assertIn("repl", result.stdout)
@@ -462,6 +462,57 @@ class McpInheritanceTests(unittest.TestCase):
             self.assertTrue(
                 any("subagent" in key for key in approvals), approvals)
 
+
+
+class EffortSurfaceTests(unittest.TestCase):
+    """Stage 54: /effort slash, status line, flag/env/config."""
+
+    def run_repl(self, stdin, extra_args=(), env_extra=None):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = os.path.join(tmp, "ws")
+            os.makedirs(ws)
+            env = dict(os.environ)
+            env.pop("STYX_API_KEY", None)
+            env.pop("STYX_EFFORT", None)
+            env["STYX_HOME"] = os.path.join(tmp, "home")
+            env.update(env_extra or {})
+            return subprocess.run(
+                [sys.executable, "-m", "styx_harness.cli", "repl",
+                 "--provider", "mock", "--workspace", ws,
+                 "--data-dir", os.path.join(tmp, "data")]
+                + list(extra_args),
+                input=stdin, capture_output=True, text=True,
+                timeout=60, cwd=REPO,
+                env=dict(env, PYTHONPATH=os.path.join(REPO, "src")))
+
+    def test_effort_slash_set_auto_invalid(self):
+        result = self.run_repl(
+            "/effort\n/effort high\n/status\n/effort bogus\n"
+            "/effort auto\n/status\n/exit\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Effort: auto", result.stdout)
+        self.assertIn("Effort: high", result.stdout)
+        self.assertIn("effort high", result.stdout)
+        self.assertIn("unknown level", result.stdout)
+        # After auto the status line drops the effort part.
+        tail = result.stdout.rsplit("Effort: auto", 1)[-1]
+        self.assertNotIn("effort high", tail)
+
+    def test_effort_flag_and_env(self):
+        result = self.run_repl("/status\n/exit\n",
+                               extra_args=("--effort", "xhigh"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("effort xhigh", result.stdout)
+        result = self.run_repl(
+            "/status\n/exit\n",
+            env_extra={"STYX_EFFORT": "low"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("effort low", result.stdout)
+
+    def test_effort_in_slash_palette(self):
+        from styx_harness.cli import SLASH_COMMANDS
+
+        self.assertIn("/effort", [name for name, _ in SLASH_COMMANDS])
 
 if __name__ == "__main__":
     unittest.main()

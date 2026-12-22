@@ -37,6 +37,10 @@ auto_approve_medium: false
 auto_approve_high: false
 allow_network: false
 permission_mode: ask
+# Reasoning effort: "" (auto, omitted from the provider payload)
+# or low, medium, high, xhigh, max. /effort switches mid-session;
+# Shift+Up/Down steps it in the full-screen TUI.
+effort: ""
 # Stage 32 advisor consult. Empty advisor_model consults the
 # session model on the same route; advisor_max_calls caps
 # consults per session and 0 disables the advisor entirely.

@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.49.0
+
+- Session presence notice: resuming a conversation that is still
+  open on another surface (desktop, another terminal, the gateway,
+  an editor over ACP) warns that the two will not see each other's
+  work. Warning only, never blocking. Holders register a small
+  heartbeat file under the data dir; a holder counts as open while
+  its pid is alive and its heartbeat is fresh, so a crashed holder
+  never warns. The desktop shows the notice as a banner, the
+  gateway appends it to the chat reply, and terminals print it on
+  stderr. A surface resuming its own session stays silent.
+- Reasoning effort: `--effort`, `STYX_EFFORT`, config/settings
+  `effort`, `/effort [level|auto]`, Shift+Up/Down in the
+  full-screen TUI, and a desktop status-bar picker set
+  low/medium/high/xhigh/max. Auto (the default) omits effort from
+  the provider payload; Anthropic routes get
+  `output_config.effort`, OpenAI-compatible routes get
+  `reasoning_effort` (max clamps to xhigh). The status line shows
+  the level when set. Untrusted workspace settings cannot set
+  effort.
+- Fix: desktop hook-wake bus events (`hook.wake_steered`,
+  `hook.wake_started`, `hook.wake_dropped`) were not registered
+  event types, so emitting one raised inside the wake callback.
+
 ## 0.48.0
 
 - Async shell hooks wake idle sessions. A command hook with

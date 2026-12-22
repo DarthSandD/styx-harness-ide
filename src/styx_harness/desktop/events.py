@@ -16,7 +16,7 @@ EVENT_TYPES = {
     "runtime.ready", "runtime.unavailable", "runtime.error",
     "workspace.opened", "workspace.closed", "workspace.changed",
     "session.started", "session.updated", "session.completed", "session.failed", "session.cancelled",
-    "session.new", "session.rewound",
+    "session.new", "session.rewound", "session.presence_warning",
     "agent.action_summary", "agent.message", "agent.waiting", "agent.error",
     "tool.proposed", "tool.started", "tool.output", "tool.completed", "tool.failed",
     "approval.requested", "approval.resolved",
@@ -28,6 +28,7 @@ EVENT_TYPES = {
     "checkpoint.restored", "inbox.approve", "inbox.reject",
     "profile.switched", "model.switched",
     "team.peer", "team.updated",
+    "hook.wake_steered", "hook.wake_started", "hook.wake_dropped",
 }
 
 

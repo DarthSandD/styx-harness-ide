@@ -66,6 +66,7 @@
 <div id="events" aria-live="polite"></div>
 <div id="final-report" aria-live="polite"></div>
 <div id="plan-banner" class="hidden" role="status">Plan mode: read-only. Styx will inspect and produce a plan file; edits and mutating commands are blocked.</div>
+<div id="presence-banner" class="hidden" role="status"></div>
 <div id="task-progress">Task: idle</div>
 <div id="slash-palette" class="hidden" role="listbox" aria-label="Slash commands"></div>
 <div id="composer-bar">
@@ -78,7 +79,7 @@
 <button id="plan-toggle" class="stop-btn" aria-pressed="false">Plan</button>
 <button id="stop-task" class="stop-btn">Stop</button>
 </div>
-<div id="chat-statusbar"><span id="status-left">Runtime: checking</span><span id="status-mode">mode ask</span><span id="status-context">context ?</span><span id="status-cost">cost unknown</span><span id="status-inbox">inbox 0</span><span class="status-spacer"></span><label>Provider <select id="provider-select"><option value="mock">Mock (offline)</option><option value="styx_router">Styx Router</option><option value="openai_compatible">Router (OpenAI-compatible)</option><option value="anthropic">Anthropic</option></select></label><button id="model-btn" aria-label="Choose model">Model: mock</button><span id="status-version">Styx</span></div>
+<div id="chat-statusbar"><span id="status-left">Runtime: checking</span><span id="status-mode">mode ask</span><span id="status-context">context ?</span><span id="status-cost">cost unknown</span><span id="status-inbox">inbox 0</span><span class="status-spacer"></span><label>Provider <select id="provider-select"><option value="mock">Mock (offline)</option><option value="styx_router">Styx Router</option><option value="openai_compatible">Router (OpenAI-compatible)</option><option value="anthropic">Anthropic</option></select></label><button id="model-btn" aria-label="Choose model">Model: mock</button><label>Effort <select id="effort-select" aria-label="Reasoning effort"><option value="">auto</option><option value="low">low</option><option value="medium">medium</option><option value="high">high</option><option value="xhigh">xhigh</option><option value="max">max</option></select></label><span id="status-version">Styx</span></div>
 </section>
 <section id="page-skills" class="page">
 <div class="page-body">

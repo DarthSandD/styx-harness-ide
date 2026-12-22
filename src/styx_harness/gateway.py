@@ -700,6 +700,13 @@ class GatewayCore:
         reply_lines = []
         if summary:
             reply_lines.append(summary)
+        # Presence (Stage 54): the resumed session is also open
+        # on another surface; the chat reply says so. Warning
+        # only, the turn already ran.
+        presence_warning = str(
+            result.get("presence_warning", "") or "").strip()
+        if presence_warning:
+            reply_lines.append(presence_warning)
         if denied:
             reply_lines.append(
                 "Denied (%d): %s" % (len(denied),
@@ -726,6 +733,7 @@ class GatewayCore:
         outcome = {"status": str(result.get("status", "finished")),
                    "reply": reply, "profile": principal.profile,
                    "session_id": session_id,
+                   "presence_warning": presence_warning,
                    "denied_actions": denied,
                    "queued": False, "batch_size": len(entries),
                    "message_ids": [

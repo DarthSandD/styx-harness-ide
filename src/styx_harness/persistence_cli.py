@@ -834,6 +834,12 @@ def cmd_gateway(args) -> int:
         mock_provider = _shared_mock(args)
 
         core_holder = {}
+        # Presence (Stage 54): a chat's bound session is "open" in
+        # the gateway between messages, so another surface
+        # resuming it gets the also-open notice. Registered on
+        # bind, released on rebind; process exit releases via the
+        # handle's atexit backstop. Own resumes refcount silently.
+        bound_presence = {}
 
         def runner(principal, chat_id, text, approval_callback,
                    allowed_tools, session_id="", wake_depth=0):
@@ -861,13 +867,31 @@ def cmd_gateway(args) -> int:
                 core.wake(principal, chat_id, labelled, wake_id,
                           wake_depth=wake_depth + 1)
 
-            return cli.execute_task(
+            result = cli.execute_task(
                 job_config, text, mock_script=mock_provider,
                 approval_callback=approval_callback,
                 allowed_tools=allowed_tools,
                 resume_session_id=session_id,
                 wake_callback=wake_callback,
                 wake_depth=wake_depth)
+            bound_id = str(result.get("session_id", "") or "")
+            if bound_id:
+                key = (principal.channel, str(chat_id))
+                held = bound_presence.get(key)
+                if held is None or held.session_id != bound_id:
+                    if held is not None:
+                        held.release()
+                    try:
+                        from styx_harness.sessions.presence import (
+                            acquire)
+
+                        handle, _warnings = acquire(
+                            job_config.data_dir, bound_id,
+                            "gateway")
+                        bound_presence[key] = handle
+                    except Exception:
+                        bound_presence.pop(key, None)
+            return result
 
         def send_fn(_channel, chat_id, text):
             adapter.send_message(chat_id, text)

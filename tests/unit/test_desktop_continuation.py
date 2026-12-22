@@ -26,7 +26,9 @@ def http_request(method, url, data=None):
         return exc.code, json.loads(exc.read().decode("utf-8"))
 
 
-class TestDesktopContinuation(unittest.TestCase):
+class _DesktopHarness:
+    """Shared server fixture (not a test class itself)."""
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         ws = os.path.join(self.tmp.name, "ws")
@@ -63,6 +65,8 @@ class TestDesktopContinuation(unittest.TestCase):
         self.assertEqual(code, 200, data)
         return data
 
+
+class TestDesktopContinuation(_DesktopHarness, unittest.TestCase):
     def test_second_task_continues_same_session(self):
         self.start({"task": "first turn marker", "provider": "mock",
                     "permission_mode": "ask",
@@ -154,6 +158,56 @@ class TestDesktopContinuation(unittest.TestCase):
         self.assertIn("seed turn", user_texts)
         self.assertIn("resumed turn", user_texts)
 
+
+
+class TestDesktopEffort(_DesktopHarness, unittest.TestCase):
+    """Stage 54: effort picker persistence and validation."""
+
+    def test_task_start_persists_effort_and_overview_reports(self):
+        started = self.start(
+            {"task": "effort turn", "provider": "mock",
+             "permission_mode": "ask", "effort": "high",
+             "mock_script": [{"type": "finish",
+                              "summary": "done"}]})
+        self.assertEqual(started["effort"], "high")
+        self.wait_idle("effort turn")
+        _code, overview = http_request("GET", self.base + "/overview")
+        self.assertEqual(overview["effort"], "high")
+        _code, settings = http_request("GET", self.base + "/settings")
+        self.assertEqual(settings["effort"], "high")
+        _code, status = http_request("GET", self.base + "/status")
+        self.assertEqual(status["effort"], "high")
+
+    def test_invalid_effort_refused_task_and_settings(self):
+        code, data = http_request(
+            "POST", self.base + "/task/start",
+            {"task": "nope", "provider": "mock",
+             "permission_mode": "ask", "effort": "bogus"})
+        self.assertEqual(code, 400, data)
+        self.assertIn("effort", data["error"])
+        code, data = http_request(
+            "POST", self.base + "/settings", {"effort": "bogus"})
+        self.assertEqual(code, 400, data)
+        # A valid settings save still works and persists.
+        code, saved = http_request(
+            "POST", self.base + "/settings", {"effort": "xhigh"})
+        self.assertEqual(code, 200, saved)
+        self.assertEqual(saved["effort"], "xhigh")
+
+    def test_effort_picker_ui_wired(self):
+        repo = os.path.abspath(os.path.join(
+            os.path.dirname(__file__), "..", ".."))
+        with open(os.path.join(repo, "desktop", "index.html"),
+                  encoding="utf-8") as handle:
+            html = handle.read()
+        with open(os.path.join(repo, "desktop", "app.js"),
+                  encoding="utf-8") as handle:
+            app = handle.read()
+        self.assertIn('id="effort-select"', html)
+        self.assertIn('id="presence-banner"', html)
+        self.assertIn('on("effort-select", "change"', app)
+        self.assertIn("showPresenceWarning", app)
+        self.assertIn('"/effort"', app)
 
 if __name__ == "__main__":
     unittest.main()

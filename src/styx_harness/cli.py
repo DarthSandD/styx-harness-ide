@@ -163,7 +163,9 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(
 
 from styx_harness import __version__
 from styx_harness.agent.runtime import AgentRuntime
-from styx_harness.config import DEFAULT_BASE_URL, StyxConfig, apply_config_dict, load_config_file
+from styx_harness.config import (
+    DEFAULT_BASE_URL, EFFORT_LEVELS, StyxConfig, apply_config_dict,
+    load_config_file, normalize_effort)
 from styx_harness.logging.audit import AuditLogger
 from styx_harness.memory.json_store import JsonMemoryStore
 from styx_harness.models.mock import MockProvider
@@ -199,12 +201,18 @@ def build_provider(config: StyxConfig, mock_script: list[dict] | None = None):
         if mock_script is not None and not isinstance(
                 mock_script, list) and hasattr(
                 mock_script, "complete"):
+            try:
+                mock_script.effort = getattr(config, "effort", "")
+            except Exception:
+                pass
             return mock_script
-        return MockProvider(mock_script)
+        return MockProvider(mock_script,
+                            effort=getattr(config, "effort", ""))
     if provider in ROUTER_PROVIDERS:
         kwargs = _supported_kwargs(OpenAICompatibleProvider, {
             "stream": config.stream,
             "max_tokens": config.max_tokens,
+            "effort": getattr(config, "effort", ""),
             **rates,
         })
         return OpenAICompatibleProvider(
@@ -219,6 +227,7 @@ def build_provider(config: StyxConfig, mock_script: list[dict] | None = None):
         kwargs = _supported_kwargs(AnthropicProvider, {
             "stream": config.stream,
             "max_tokens": config.max_tokens,
+            "effort": getattr(config, "effort", ""),
             **rates,
         })
         return AnthropicProvider(
@@ -230,6 +239,33 @@ def build_provider(config: StyxConfig, mock_script: list[dict] | None = None):
     raise ValueError(
         "unknown provider: %s (use styx_router, openai_compatible, anthropic, or mock)"
         % config.provider)
+
+
+def _presence_acquire(data_dir, session_id, surface):
+    """Register session presence; print the also-open notice.
+
+    Warning only, never blocking: any presence failure returns a
+    None handle and the run proceeds exactly as before.
+    """
+    try:
+        from styx_harness.sessions.presence import (
+            acquire, format_warnings)
+
+        handle, warnings = acquire(data_dir, session_id, surface)
+    except Exception:
+        return None
+    if warnings:
+        print("Styx: %s" % format_warnings(warnings),
+              file=sys.stderr)
+    return handle
+
+
+def _presence_release(handle) -> None:
+    if handle is not None:
+        try:
+            handle.release()
+        except Exception:
+            pass
 
 
 def format_status_line(config, runtime, messages=None) -> str:
@@ -264,6 +300,9 @@ def format_status_line(config, runtime, messages=None) -> str:
         if total:
             tokens = " tokens %d" % total
     parts = [model, config.permission_mode, context]
+    effort = normalize_effort(getattr(config, "effort", "")) or ""
+    if effort:
+        parts.append("effort %s" % effort)
     if cost:
         parts.append(cost)
     if tokens.strip():
@@ -480,6 +519,7 @@ _ENV_FIELDS = {
     "STYX_AUTO_APPROVE_HIGH": "auto_approve_high",
     "STYX_ALLOW_NETWORK": "allow_network",
     "STYX_PERMISSION_MODE": "permission_mode",
+    "STYX_EFFORT": "effort",
     "STYX_AUTO_CLASSIFIER_MODEL": "auto_classifier_model",
     "STYX_AUTO_MAX_CONSECUTIVE_ESCALATIONS":
         "auto_max_consecutive_escalations",
@@ -685,6 +725,14 @@ def load_config(args) -> StyxConfig:
         config.browser_headless = False
     if getattr(args, "no_process", False):
         config.process_enabled = False
+    # Effort canonicalizes once, after every layer: an invalid
+    # value from a config file or settings means auto, never a
+    # payload the provider would reject. The --effort flag is
+    # choices-validated by argparse and wins over env/file.
+    if getattr(args, "effort", ""):
+        config.effort = args.effort
+    config.effort = normalize_effort(
+        getattr(config, "effort", "")) or ""
     # Profile identity is operator selection, never settings or
     # config-file content: restore it after every layer above.
     config.profile = profile.name
@@ -740,7 +788,8 @@ def execute_task(config, task, mock_script=None,
                  extra_allow_rules=None, extra_deny_rules=None,
                  unattended: bool = False,
                  resume_session_id: str = "",
-                 wake_callback=None, wake_depth: int = 0) -> dict:
+                 wake_callback=None, wake_depth: int = 0,
+                 presence_surface: str = "gateway") -> dict:
     """Run one agent task and return a plain result dict.
 
     Shared by cron, gateway, and recipes so every surface gets the
@@ -768,14 +817,37 @@ def execute_task(config, task, mock_script=None,
         except Exception:
             previous = None
             prior_messages = None
-    runtime, _sessions, _memory = make_runtime(
-        config, task, mock_script, interactive=False,
-        allowed_tools=allowed_tools,
-        approval_callback=approval_callback,
-        extra_allow_rules=extra_allow_rules,
-        extra_deny_rules=extra_deny_rules,
-        unattended=unattended,
-        wake_callback=wake_callback, wake_depth=wake_depth)
+    # Presence (Stage 54): resuming a session another surface
+    # still holds warns in the result (the gateway appends it to
+    # the chat reply); it never blocks the turn. A session this
+    # process already registered (the gateway's bound chat) is
+    # refcounted, so own resumes stay silent.
+    presence_handle = None
+    presence_warning = ""
+    if previous is not None:
+        try:
+            from styx_harness.sessions.presence import (
+                acquire, format_warnings)
+
+            presence_handle, _holders = acquire(
+                config.data_dir, resume_session_id,
+                presence_surface)
+            presence_warning = format_warnings(_holders)
+        except Exception:
+            presence_handle = None
+            presence_warning = ""
+    try:
+        runtime, _sessions, _memory = make_runtime(
+            config, task, mock_script, interactive=False,
+            allowed_tools=allowed_tools,
+            approval_callback=approval_callback,
+            extra_allow_rules=extra_allow_rules,
+            extra_deny_rules=extra_deny_rules,
+            unattended=unattended,
+            wake_callback=wake_callback, wake_depth=wake_depth)
+    except Exception:
+        _presence_release(presence_handle)
+        raise
     if previous is not None:
         previous["status"] = "running"
         previous["last_task"] = task
@@ -793,6 +865,7 @@ def execute_task(config, task, mock_script=None,
             runtime.plugins.stop_all()
         if runtime.context_engine is not None:
             runtime.context_engine.close()
+        _presence_release(presence_handle)
     return {
         "status": result.get("status", "stopped"),
         "summary": result.get("summary", ""),
@@ -806,6 +879,7 @@ def execute_task(config, task, mock_script=None,
         "error": "" if result.get("status") == "finished"
                  else "; ".join(result.get("failures", [])),
         "resumed": previous is not None,
+        "presence_warning": presence_warning,
     }
 
 
@@ -1138,6 +1212,10 @@ def cmd_sessions(args) -> int:
             print("Styx: cannot load session: %s" % exc, file=sys.stderr)
             return 1
         config.session_id = args.session_id
+        # Presence: warn (never block) when another surface still
+        # holds this session; register for the run.
+        presence_handle = _presence_acquire(
+            config.data_dir, args.session_id, "terminal")
         mock_script = None
         if getattr(args, "mock_script", ""):
             with open(args.mock_script, "r", encoding="utf-8") as handle:
@@ -1147,6 +1225,7 @@ def cmd_sessions(args) -> int:
                 config, args.task, mock_script,
                 interactive=getattr(args, "interactive", False))
         except ValueError as exc:
+            _presence_release(presence_handle)
             print("Styx: %s" % exc, file=sys.stderr)
             return 2
         # Continue the same session record and conversation.
@@ -1162,7 +1241,10 @@ def cmd_sessions(args) -> int:
                   "previous run" % repairs, file=sys.stderr)
         runtime.session = previous
         runtime._started = True
-        result = runtime.run(task=args.task, messages=messages)
+        try:
+            result = runtime.run(task=args.task, messages=messages)
+        finally:
+            _presence_release(presence_handle)
         from styx_harness.tui import Theme, render_final, render_run_footer
         print(render_final(Theme(), result.get("summary", ""),
                            files=result.get("files_changed", ""),
@@ -1328,6 +1410,13 @@ def _add_global_args(target, suppress: bool) -> None:
     target.add_argument("--workspace", default=default)
     target.add_argument("--provider", default=default)
     target.add_argument("--model", default=default)
+    target.add_argument("--effort", default=default,
+                        choices=["auto"] + list(EFFORT_LEVELS),
+                        help="reasoning effort: auto (default, "
+                             "omitted from the provider payload), "
+                             "low, medium, high, xhigh, or max; "
+                             "also STYX_EFFORT, /effort, and "
+                             "Shift+Up/Down in the full-screen TUI")
     target.add_argument("--base-url", default=default)
     target.add_argument("--data-dir", default=default)
     target.add_argument("--session-id", default=default,
@@ -2832,6 +2921,8 @@ def _cmd_agents_resume(args, config) -> int:
     if state.get("permission_mode"):
         config.permission_mode = str(state["permission_mode"])
     config.session_id = args.name
+    presence_handle = _presence_acquire(
+        config.data_dir, args.name, "terminal")
     task = args.task or (
         "Continue the interrupted objective from where it "
         "stopped. Check current state before repeating any side "
@@ -2852,6 +2943,7 @@ def _cmd_agents_resume(args, config) -> int:
             parent_session_id=str(
                 state.get("parent_session_id") or ""))
     except ValueError as exc:
+        _presence_release(presence_handle)
         print("Styx: %s" % exc, file=sys.stderr)
         return 2
     from styx_harness.sessions.manager import repair_messages
@@ -2866,7 +2958,10 @@ def _cmd_agents_resume(args, config) -> int:
     state["resume_count"] = int(state.get("resume_count", 0) or 0) + 1
     previous["delegate_state"] = state
     sessions.save(previous)
-    result = runtime.run(task=task, messages=messages or None)
+    try:
+        result = runtime.run(task=task, messages=messages or None)
+    finally:
+        _presence_release(presence_handle)
     state["status"] = result.get("status", "stopped")
     previous["delegate_state"] = state
     sessions.save(previous)
@@ -3101,6 +3196,10 @@ SLASH_HELP = """Slash commands:
   /plugins       list code plugins and refusals
   /mcp           list MCP servers, deferred tools, and prompts
   /model [name]  show provider and model, or switch model mid-session
+  /effort [level|auto]
+                 show or set reasoning effort (low, medium, high,
+                 xhigh, max; auto omits it from the payload).
+                 Shift+Up/Down steps it in the full-screen TUI
   /image <path>  attach an image to your next message
                  (repeatable; /image clear drops attachments)
   /advisor [q]   consult the advisor model for a second opinion
@@ -3127,6 +3226,7 @@ SLASH_COMMANDS = [
     ("/help", "show slash help"), ("/commands", "slash command palette"),
     ("/status", "model, mode, context, cost"),
     ("/model", "show or switch model mid-session"),
+    ("/effort", "show or set reasoning effort"),
     ("/image", "attach image to next message"),
     ("/advisor", "consult advisor model (advisory, capped)"),
     ("/team", "agent teams: roster, inbox, shared tasks"),
@@ -3215,6 +3315,21 @@ def fetch_mcp_prompt(engine, rules, namespaced: str,
 
 def cmd_repl(args) -> int:
     config = load_config(args)
+    # Presence: a --session-id that names an existing session may
+    # still be open in the desktop or another terminal; warn
+    # before make_runtime, register for the REPL's lifetime.
+    presence_surface = "tui" if getattr(
+        args, "fullscreen", False) else "repl"
+    presence_handle = None
+    if getattr(config, "session_id", ""):
+        try:
+            SessionManager(config.data_dir).load(config.session_id)
+        except Exception:
+            pass
+        else:
+            presence_handle = _presence_acquire(
+                config.data_dir, config.session_id,
+                presence_surface)
     mock_script = None
     if getattr(args, "mock_script", ""):
         with open(args.mock_script, "r", encoding="utf-8") as handle:
@@ -3223,8 +3338,18 @@ def cmd_repl(args) -> int:
         runtime, _sessions, _memory = make_runtime(
             config, "interactive session", mock_script, interactive=True)
     except ValueError as exc:
+        _presence_release(presence_handle)
         print("Styx: %s" % exc, file=sys.stderr)
         return 2
+    if presence_handle is None:
+        # Fresh session: register it so another surface resuming
+        # it while this REPL is open gets the notice.
+        presence_handle = _presence_acquire(
+            config.data_dir, str(runtime.session.get("id") or ""),
+            presence_surface)
+    import atexit as _atexit
+
+    _atexit.register(_presence_release, presence_handle)
     from styx_harness.tui import (
         StreamPrinter, Theme, make_event_printer, read_multiline,
         Spinner, render_banner, render_composer_bottom,
@@ -3261,8 +3386,22 @@ def cmd_repl(args) -> int:
                 status=format_status_line(config, runtime),
                 history=load_history(history_path),
                 mode=config.permission_mode,
+                effort=getattr(config, "effort", ""),
                 next_prompt_suggestions=getattr(
                     config, "next_prompt_suggestions", True))
+
+            def _on_effort(level):
+                # Shift+Up/Down in the TUI: same in-place retune
+                # as /effort, status row refreshed immediately.
+                config.effort = level
+                try:
+                    runtime.provider.effort = level
+                except Exception:
+                    pass
+                session.set_status(format_status_line(
+                    config, runtime, messages))
+
+            app.on_effort = _on_effort
             session = FullscreenSession(app, mouse=mouse)
             try:
                 session.start()
@@ -3393,6 +3532,7 @@ def cmd_repl(args) -> int:
             daemon=True).start()
 
     def _close_repl():
+        _presence_release(presence_handle)
         if session is not None:
             from styx_harness.tui import save_history_entries
 
@@ -3738,6 +3878,31 @@ def cmd_repl(args) -> int:
                               "Conversation kept."
                               % (config.effective_model(), config.provider))
                         print(format_status_line(config, runtime, messages))
+            elif command == "/effort":
+                level = rest.strip().lower()
+                if not level:
+                    current = normalize_effort(
+                        getattr(config, "effort", "")) or ""
+                    print("Effort: %s (levels: %s; /effort auto "
+                          "omits it from the provider payload)"
+                          % (current or "auto",
+                             ", ".join(EFFORT_LEVELS)))
+                elif normalize_effort(level) is None:
+                    print("effort: unknown level %r (use %s, or "
+                          "auto)" % (level, ", ".join(EFFORT_LEVELS)))
+                else:
+                    config.effort = normalize_effort(level) or ""
+                    # Retune the live provider in place; the
+                    # conversation and approvals carry over.
+                    try:
+                        runtime.provider.effort = config.effort
+                    except Exception:
+                        pass
+                    print("Effort: %s" % (config.effort or "auto"))
+                    print(format_status_line(config, runtime,
+                                             messages))
+                    if session is not None:
+                        session.app.effort = config.effort
             elif command == "/team":
                 from styx_harness.teams import TeamStore
 

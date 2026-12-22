@@ -101,6 +101,11 @@ class AppState:
         # starts or a sidebar session is opened; cleared by New
         # session, workspace, or profile switches.
         self.active_session_id = ""
+        # Session presence (Stage 54): the desktop's registration
+        # of the active session, so a terminal resuming it warns.
+        # Follows active_session_id transitions in server.py.
+        self.presence_handle = None
+        self.presence_session_id = ""
         self.task_thread: threading.Thread | None = None
         # Serializes check-and-start for hook wakes against the
         # composer POST path, so one session never gets two runs.
@@ -122,6 +127,7 @@ class AppState:
             "provider": "mock", "model": "", "base_url": "",
             "max_iterations": 20, "command_timeout": 30, "max_output_chars": 20000,
             "next_prompt_suggestions": True, "accent_color": "",
+            "effort": "",
         }
         if os.path.exists(path):
             try:
@@ -138,12 +144,16 @@ class AppState:
         # into the accent custom property.
         accent = normalize_accent_color(defaults.get("accent_color", ""))
         defaults["accent_color"] = accent if accent is not None else ""
+        from styx_harness.config import normalize_effort
+
+        defaults["effort"] = normalize_effort(
+            defaults.get("effort", "")) or ""
         return defaults
 
     def save_settings(self, updates: dict) -> dict:
         allowed = {"theme", "permission_mode", "provider", "model", "base_url",
                    "max_iterations", "command_timeout", "max_output_chars",
-                   "next_prompt_suggestions", "accent_color"}
+                   "next_prompt_suggestions", "accent_color", "effort"}
         for key, value in updates.items():
             if key not in allowed:
                 continue
@@ -152,6 +162,12 @@ class AppState:
                 continue
             if key == "accent_color":
                 value = normalize_accent_color(value)
+                if value is None:
+                    continue
+            if key == "effort":
+                from styx_harness.config import normalize_effort
+
+                value = normalize_effort(value)
                 if value is None:
                     continue
             self.settings[key] = value
