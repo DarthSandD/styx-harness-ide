@@ -465,4 +465,18 @@ def maybe_compact(messages: list[dict], window_tokens: int,
                 "summary_fallback_detail"):
         if compacted and info.get(key):
             report[key] = info[key]
+    if compacted:
+        # The summary text rides in the report so the compaction
+        # event in the append-only log can reconstruct it: a crash
+        # or quit right after compaction must not lose the summary
+        # (or pay a second summarizer call on resume). Bounded by
+        # construction (model summaries are capped at
+        # MAX_SUMMARY_CHARS plus the header; extractive summaries
+        # keep only recent first-lines) and redacted here as well
+        # as at event-append time.
+        for message in current:
+            content = str(message.get("content") or "")
+            if content.startswith("[Compacted conversation summary"):
+                report["summary_text"] = redact_text(content)
+                break
     return current, report

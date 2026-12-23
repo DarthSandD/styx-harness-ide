@@ -1,0 +1,33 @@
+Stage 57 (0.52.0) evidence, 2026-12-23
+Versions checked: Claude Code 2.1.356 (npm latest, unchanged),
+Hermes Agent v1.0.8 (gh latest, unchanged). 9Router
+127.0.0.1:20128 unreachable; model bench cells blocked, no
+OAuth started.
+
+Compressed-resume durability (Hermes 1.0.8 "resuming compressed
+chats" delta). Synthetic 50-message conversation, model summary,
+compaction forced, then crash simulated: no _finish, no further
+sync, session record read back fresh from disk.
+
+  original messages: 50
+  persisted messages after compaction (crash, no finish): 12
+  summary in persisted session: True
+  old conclusion 0 in persisted session: False
+  summarizer calls: 1
+  replay compacted flag: True
+  replay compaction summary_source: model
+  summary recoverable from event log: True
+
+TUI ghost cursor: real curses session in a 100x30 pty
+(TERM=xterm-256color), editor draw -> approval choice modal
+draw -> modal closed draw. Captured terminal bytes:
+
+  pty bytes captured: 1445
+  child exit: 0
+  hide-cursor sequence (ESC[?25l) present: True at byte 926
+  show-cursor sequence after hide present: True at byte 1212
+  approval modal text rendered: True
+
+Before this stage curs_set(0) was never called anywhere in
+src/, so the cursor stayed blinking on the status row during
+every approval modal.

@@ -806,7 +806,14 @@ class AgentRuntime:
                     and post_hook.decision != "deny":
                 self._inject_hook_context(compacted, "PostCompact",
                                           post_hook)
-            self.state.messages = compacted
+            # Persist the compacted conversation now, not at the
+            # next tool-batch sync or _finish: a crash during the
+            # provider call that follows, or quitting right after a
+            # manual /compact, must resume from the summary instead
+            # of replaying the full history and paying for a second
+            # summarizer call. Hook context injected above rides
+            # along because the sync happens after injection.
+            self._sync_session(compacted)
         return compacted
 
     def _next_turn(self, messages: list[dict], ask_callback):

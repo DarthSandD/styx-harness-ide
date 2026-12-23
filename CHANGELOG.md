@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.52.0
+
+- Resuming a compressed chat no longer loses the compaction.
+  Compaction now syncs the session record immediately (after
+  PreCompact/PostCompact hook context is injected), so a crash
+  during the provider call that follows compaction, or quitting
+  right after a manual `/compact`, resumes from the summary
+  instead of replaying the full history and paying for a second
+  summarizer call. The compaction report and event now carry the
+  redacted summary text (bounded by the existing summary caps),
+  so the summary is recoverable from the append-only event log
+  alone, and event replay surfaces `compactions` plus a
+  `compacted` flag instead of silently presenting the full
+  pre-compaction transcript as what the model saw. The full
+  transcript stays in the log; nothing is deleted.
+- Full-screen TUI: choice modals (approval cards) and the
+  too-small-terminal frame now hide the hardware cursor instead
+  of leaving it blinking on the status row. It reappears in the
+  composer or text modal, toggles only on visibility changes,
+  and is restored on exit.
+
 ## 0.51.0
 
 - Sandbox ask paths, matching Claude Code 2.1.354

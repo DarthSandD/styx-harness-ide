@@ -230,6 +230,7 @@ class EventStore:
         tool_calls: list = []
         tool_results: list = []
         approvals: list = []
+        compactions: list = []
         usage: dict = {}
         cost_usd = None
         final_text = ""
@@ -292,6 +293,23 @@ class EventStore:
                     "content": content,
                 })
                 tool_results.append(dict(payload))
+            elif kind == "compaction":
+                # The full pre-compaction transcript stays in the
+                # log and in ``messages`` above; the compaction is
+                # surfaced explicitly (with the summary text when
+                # the event carries it) so replay consumers never
+                # mistake the projection for what the model saw
+                # after compaction, and the summary is recoverable
+                # even if the session record was lost.
+                entry = {"seq": event.get("seq")}
+                for key in ("stage", "pruned_tool_results",
+                            "compacted_messages", "tokens_before",
+                            "tokens_after", "window_tokens",
+                            "summary_source", "summary_model",
+                            "summary_text"):
+                    if payload.get(key) is not None:
+                        entry[key] = payload[key]
+                compactions.append(entry)
             elif kind in ("approval_requested", "approval_resolved",
                           "approval_denied", "approval_approved"):
                 entry = {"type": kind}
@@ -321,6 +339,8 @@ class EventStore:
             "event_count": len(events),
             "last_hash": events[-1]["event_hash"] if events else GENESIS_HASH,
             "messages": messages,
+            "compactions": compactions,
+            "compacted": bool(compactions),
             "tool_calls": tool_calls,
             "tool_results": tool_results,
             "approvals": approvals,

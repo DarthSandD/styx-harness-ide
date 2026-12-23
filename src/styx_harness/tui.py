@@ -2229,6 +2229,7 @@ class FullscreenSession:
         self._owns_window = window is None
         self._saved_stdout = None
         self._draw_lock = threading.RLock()
+        self._cursor_visible = True
         self._colors = False
         self._ticker_stop = None
         self._ticker_thread = None
@@ -2281,6 +2282,7 @@ class FullscreenSession:
                 curses.curs_set(1)
             except Exception:
                 pass
+            self._cursor_visible = True
             if not self._environ.get("NO_COLOR"):
                 try:
                     curses.start_color()
@@ -2342,6 +2344,11 @@ class FullscreenSession:
         try:
             if self.window is not None:
                 self.window.keypad(False)
+            try:
+                curses.curs_set(1)
+            except Exception:
+                pass
+            self._cursor_visible = True
             curses.nocbreak()
             curses.echo()
             if self._owns_window:
@@ -2415,7 +2422,26 @@ class FullscreenSession:
                             except Exception:
                                 pass  # bottom-right cell quirk
                         x += display_width(piece)
-                if frame.cursor is not None:
+                if frame.cursor is None:
+                    # Choice modals and the too-small frame take no
+                    # text input: hide the hardware cursor instead
+                    # of leaving it blinking wherever the last
+                    # addstr ended (the status row). Toggle only on
+                    # transitions so the busy ticker does not churn
+                    # curs_set every frame.
+                    if self._cursor_visible:
+                        try:
+                            self._curses.curs_set(0)
+                        except Exception:
+                            pass
+                        self._cursor_visible = False
+                else:
+                    if not self._cursor_visible:
+                        try:
+                            self._curses.curs_set(1)
+                        except Exception:
+                            pass
+                        self._cursor_visible = True
                     try:
                         self.window.move(frame.cursor[0], frame.cursor[1])
                     except Exception:
