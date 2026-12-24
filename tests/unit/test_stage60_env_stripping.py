@@ -170,14 +170,22 @@ class ToolIntegrationTests(unittest.TestCase):
         env = self.run_terminal()
         self.assertEqual(env[PLAIN], "plain-visible")
         self.assertIsNone(env[TOKEN])
-        self.assertEqual(env["HOME"], os.environ.get("HOME"))
+        # HOME preservation is unit-tested above; here the shell
+        # itself may set HOME when the parent has none (Windows
+        # Git Bash), so only compare when the parent sets it.
+        if os.environ.get("HOME"):
+            self.assertEqual(env["HOME"], os.environ["HOME"])
 
     def test_terminal_off_sandbox_strips(self):
         sandbox = Sandbox(mode="off", workspace=self.workspace.root)
         env = self.run_terminal(sandbox=sandbox)
         self.assertEqual(env[PLAIN], "plain-visible")
         self.assertIsNone(env[TOKEN])
-        self.assertEqual(env["HOME"], os.environ.get("HOME"))
+        # HOME preservation is unit-tested above; here the shell
+        # itself may set HOME when the parent has none (Windows
+        # Git Bash), so only compare when the parent sets it.
+        if os.environ.get("HOME"):
+            self.assertEqual(env["HOME"], os.environ["HOME"])
 
     def test_terminal_passthrough_reaches_command(self):
         sandbox = Sandbox(mode="off", workspace=self.workspace.root,
