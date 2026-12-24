@@ -22,15 +22,25 @@ jobs:
         with:
           node-version: "24"
           registry-url: "https://registry.npmjs.org"
+      # Trusted publishing (OIDC) needs npm >= 11.5.1.
+      - run: npm install -g npm@latest
+      # setup-node writes an _authToken line referencing NODE_AUTH_TOKEN;
+      # with no token set that empty credential wins over OIDC, so drop it.
+      - name: Drop empty auth token so OIDC is used
+        run: |
+          npmrc="${NPM_CONFIG_USERCONFIG:-$HOME/.npmrc}"
+          if [ -f "$npmrc" ]; then
+            sed -i '/_authToken/d' "$npmrc"
+          fi
       - name: Unit suite
         run: python -m unittest discover -s tests
+      # No NODE_AUTH_TOKEN: npm trusted publishing authenticates via the
+      # OIDC id-token (permissions.id-token: write above). A leftover
+      # token would win over OIDC and land in staged approval instead.
       - name: Publish
         run: npm publish --access public
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-      # A publish can land in npm staged approval instead of going live
-      # when the token lacks 2FA bypass. Never report success until the
-      # registry `latest` tag actually points at this version.
+      # Never report success until the registry `latest` tag actually
+      # points at this version.
       - name: Verify registry latest points at this version
         run: |
           version="$(node -p "require('./package.json').version")"
@@ -43,6 +53,6 @@ jobs:
             fi
             sleep 10
           done
-          echo "::error::styx-harness@$version is not live as latest. It is likely waiting in npm Staged Packages for 2FA approval: https://www.npmjs.com/settings/darrenlieu/staged-packages"
-          echo "NOT LIVE: approve staged styx-harness@$version, then plain npm i -g styx-harness gets it." >> "$GITHUB_STEP_SUMMARY"
+          echo "::error::styx-harness@$version is not live as latest. Check npm Staged Packages for a version waiting on 2FA approval (https://www.npmjs.com/settings/darrenlieu/staged-packages) and the package trusted-publisher config (GitHub Actions, DarthSandD/styx-harness-ide, publish.yml)."
+          echo "NOT LIVE: styx-harness@$version did not become latest; check staged packages / trusted publisher config." >> "$GITHUB_STEP_SUMMARY"
           exit 1
