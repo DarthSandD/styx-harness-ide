@@ -498,6 +498,8 @@ def make_runtime(config: StyxConfig, task: str, mock_script: list[dict] | None, 
                       extra_credential_paths=[
                           getattr(config, "styx_home", "") or ""],
                       ask_paths=ask_paths,
+                      env_passthrough=getattr(
+                          config, "env_passthrough", []) or [],
                       approved_ask_paths=[
                           entry.path for entry in ask_paths
                           if entry.yes_lasts == "always"
@@ -659,6 +661,7 @@ _ENV_FIELDS = {
     "STYX_SANDBOX": "sandbox",
     "STYX_SANDBOX_REQUIRED": "sandbox_required",
     "STYX_SANDBOX_ASK_PATHS": "sandbox_ask_paths",
+    "STYX_ENV_PASSTHROUGH": "env_passthrough",
     "STYX_TRUST_WORKSPACE": "trust_workspace",
     "STYX_CHECKPOINTS": "checkpoints",
     "STYX_CONTEXT_WINDOW_TOKENS": "context_window_tokens",

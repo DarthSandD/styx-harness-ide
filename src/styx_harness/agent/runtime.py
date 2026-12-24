@@ -3000,7 +3000,15 @@ class AgentRuntime:
             approved_ask_paths=[
                 entry.path for entry in
                 getattr(parent_sandbox, "approved_ask_paths",
-                        lambda: [])()])
+                        lambda: [])()],
+            # Stage 60: the child inherits the operator's exact
+            # env-passthrough exemptions from the parent sandbox
+            # (config fallback when there is no parent sandbox);
+            # a child never widens them itself.
+            env_passthrough=list(
+                getattr(parent_sandbox, "env_passthrough", None)
+                or getattr(self.config, "env_passthrough", [])
+                or []))
         child_terminal = TerminalTool(
             child_workspace,
             timeout_seconds=self.config.command_timeout_seconds,

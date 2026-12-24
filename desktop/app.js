@@ -11,6 +11,17 @@ let currentModel = "";
 let modelCatalog = null;
 let ghostSuggestion = "";
 let suggestEnabled = true;
+// Past-prompt recall (Stage 60): promptHistory is seeded from the
+// open session's user messages and appended on submit, capped at
+// 100 with consecutive duplicates collapsed, mirroring the TUI
+// editor. historyIndex is null when not browsing; historyDraft
+// holds the in-progress text ArrowDown returns to. historyGhost
+// is the full past prompt whose dim suffix the prefix ghost is
+// showing (empty composer next-prompt ghost stays ghostSuggestion).
+let promptHistory = [];
+let historyIndex = null;
+let historyDraft = "";
+let historyGhost = "";
 // Custom accent: "" means the theme default. Previewing in Settings
 // applies live but persists only on Save; closing reverts to this.
 let savedAccent = "";
@@ -76,10 +87,101 @@ let mcpSlashRows = [];
 // submits), Escape dismisses it, typing clears it.
 function clearGhost() {
   ghostSuggestion = "";
+  historyGhost = "";
   const ghost = document.getElementById("task-ghost");
   if (ghost) ghost.textContent = "";
   const input = document.getElementById("task-input");
   if (input) input.classList.remove("ghost-active");
+}
+function rememberPrompt(text) {
+  const entry = String(text || "").trim();
+  // The composer is a single-line input: a multiline past prompt
+  // would lose its line breaks on recall, so it is not seeded.
+  if (!entry || entry.includes("\n")) return;
+  if (promptHistory[promptHistory.length - 1] !== entry) {
+    promptHistory.push(entry);
+  }
+  if (promptHistory.length > 100) {
+    promptHistory = promptHistory.slice(-100);
+  }
+}
+function seedPromptHistory(messages) {
+  promptHistory = [];
+  historyIndex = null;
+  historyDraft = "";
+  clearGhost();
+  (messages || []).forEach((m) => {
+    if (m && m.role === "user" && typeof m.content === "string") {
+      rememberPrompt(m.content);
+    }
+  });
+}
+// Prefix ghost: while typing, the most recent past prompt that
+// starts with the current text (and is longer) shows its suffix
+// dim after the caret, reusing #task-ghost with an invisible
+// spacer for the typed prefix. Non-empty composer only, so it
+// never fights the empty-composer next-prompt ghost; slash
+// position belongs to the palette, as in the TUI.
+function updateHistoryGhost() {
+  const input = document.getElementById("task-input");
+  const ghost = document.getElementById("task-ghost");
+  historyGhost = "";
+  if (!input || !ghost || ghostSuggestion) return;
+  if (input.value && !input.value.startsWith("/")
+      && input.selectionStart === input.value.length) {
+    for (let i = promptHistory.length - 1; i >= 0; i--) {
+      const entry = promptHistory[i];
+      if (entry.length > input.value.length
+          && entry.startsWith(input.value)) {
+        historyGhost = entry;
+        break;
+      }
+    }
+  }
+  if (!historyGhost) { ghost.textContent = ""; return; }
+  ghost.innerHTML = "";
+  const typed = document.createElement("span");
+  typed.className = "ghost-prefix";
+  typed.textContent = input.value;
+  ghost.appendChild(typed);
+  ghost.appendChild(document.createTextNode(
+    historyGhost.slice(input.value.length)));
+}
+// ArrowUp/ArrowDown recall, mirroring TUI history_prev/next:
+// the first ArrowUp stashes the in-progress draft, ArrowDown
+// past the newest entry restores it. Returns true when the key
+// was consumed; ArrowDown while not browsing and any arrow with
+// an empty history stay native caret movement.
+function recallHistory(direction) {
+  const input = document.getElementById("task-input");
+  if (!input || !promptHistory.length) return false;
+  if (direction < 0) {
+    if (historyIndex === null) {
+      historyDraft = input.value;
+      historyIndex = promptHistory.length - 1;
+    } else if (historyIndex > 0) {
+      historyIndex -= 1;
+    } else {
+      return true; // oldest entry: consumed, nothing older
+    }
+  } else {
+    if (historyIndex === null) return false;
+    if (historyIndex < promptHistory.length - 1) {
+      historyIndex += 1;
+    } else {
+      historyIndex = null;
+      clearGhost();
+      input.value = historyDraft;
+      input.focus();
+      input.setSelectionRange(input.value.length, input.value.length);
+      return true;
+    }
+  }
+  clearGhost();
+  input.value = promptHistory[historyIndex];
+  input.focus();
+  input.setSelectionRange(input.value.length, input.value.length);
+  return true;
 }
 function showGhost(text) {
   ghostSuggestion = text;
@@ -385,6 +487,7 @@ on("refresh-git", "click", async () => {
 });
 function renderSession(detail) {
   activeSessionId = detail.id;
+  seedPromptHistory(detail.messages);
   if (typeof detail.event_cursor === "number") lastEventId = Math.max(lastEventId, detail.event_cursor);
   document.getElementById("events").innerHTML = "";
   document.getElementById("welcome-intro").style.display = "none";
@@ -527,7 +630,11 @@ function renderImageChips() {
   pendingImages.forEach((img, i) => {
     const chip = document.createElement("span");
     chip.className = "image-chip";
-    chip.textContent = img.name + " ";
+    chip.title = img.name;
+    const chipName = document.createElement("span");
+    chipName.className = "chip-name";
+    chipName.textContent = img.name;
+    chip.appendChild(chipName);
     const drop = document.createElement("button");
     drop.textContent = "\u00d7";
     drop.setAttribute("aria-label", "Remove " + img.name);
@@ -558,6 +665,8 @@ on("image-file", "change", async (e) => {
 });
 async function startTask(task) {
   clearGhost();
+  rememberPrompt(task);
+  historyIndex = null;
   // Composer clears on send (the ghost suggestion needs the empty
   // composer after completion); a failed start restores the text.
   const input = document.getElementById("task-input");
@@ -595,9 +704,42 @@ on("task-input", "keydown", (e) => {
     clearGhost();
     return;
   }
+  if (e.key === "Tab" && historyGhost) {
+    // Accept the prefix ghost's full past prompt; never submit.
+    e.preventDefault();
+    input.value = historyGhost;
+    clearGhost();
+    historyIndex = null;
+    input.focus();
+    input.setSelectionRange(input.value.length, input.value.length);
+    return;
+  }
+  if (e.key === "Escape" && historyGhost) {
+    e.preventDefault();
+    e.stopPropagation();
+    clearGhost();
+    return;
+  }
+  if (e.key === "ArrowUp" || e.key === "ArrowDown") {
+    // An open slash palette owns the arrows (the palette itself
+    // is click-picked; recall must not fire under it).
+    const palette = document.getElementById("slash-palette");
+    if (palette && !palette.classList.contains("hidden")) return;
+    if (recallHistory(e.key === "ArrowUp" ? -1 : 1)) {
+      e.preventDefault();
+    }
+    return;
+  }
   if (e.key === "Enter") startTask(input.value);
 });
-on("task-input", "input", (e) => { if (e.target.value) clearGhost(); });
+on("task-input", "input", (e) => {
+  // Typing ends history browsing (the edited text becomes the
+  // draft the next ArrowUp stashes) and recomputes the prefix
+  // ghost; the next-prompt ghost only lives on an empty composer.
+  historyIndex = null;
+  if (e.target.value) clearGhost();
+  updateHistoryGhost();
+});
 on("demo-btn", "click", () => { const held = pendingImages; pendingImages = []; renderImageChips(); startTask("Create hello.txt, write 'Hello from Styx', list the workspace, verify the file contents, and explain the completed work."); pendingImages = held; renderImageChips(); });
 on("stop-task", "click", () => api("/task/cancel", {method: "POST"}));
 async function pollEvents() {

@@ -1,0 +1,18 @@
+Stage 60 evidence: always-on terminal env secret stripping (0.55.0)
+Hermes v1.1.0 delta; Claude Code 2.1.358 / Hermes v1.1.0 unchanged this run.
+
+Before: Sandbox(mode="off").command_env({"A_TOKEN": "1"}) returned the
+token (asserted in test_stage9_parity); sandbox defaults to off, so
+agent bash/process commands inherited the operator environment.
+After: strip_secret_env drops exact + secret-shaped names in every
+mode and with no sandbox object; HOME/PATH pass through in off mode,
+sandbox modes still reset HOME. env_passthrough (operator-only,
+untrusted-blocked, exact names, no wildcards) is the escape hatch.
+Verified by tests/unit/test_stage60_env_stripping.py (22 tests:
+unit, TerminalTool/ProcessTool integration via sys.executable env
+print, config env var/alias, untrusted-settings drop) plus flipped
+stage-9 assertion. Desktop history evidence:
+evidence/desktop-history-0.55.0.png (prefix ghost + chip ellipsis,
+1280px, status bar pre-bump 0.54.0).
+Model bench cells blocked: 9Router 127.0.0.1:20128 connection
+refused, Codex route not assessable, no OAuth started.

@@ -180,6 +180,12 @@ class StyxConfig:
     # sandbox.parse_ask_paths. Operator configuration only:
     # blocked from untrusted workspace settings.
     sandbox_ask_paths: list = field(default_factory=list)
+    # Stage 60 env passthrough (Hermes v1.1.0 always-on terminal
+    # secret stripping): exact environment variable names exempt
+    # from secret-env stripping for local commands, in every
+    # sandbox mode. Operator configuration only: blocked from
+    # untrusted workspace settings, no wildcards.
+    env_passthrough: list = field(default_factory=list)
     # Treat the workspace as trusted for this run (project hooks and
     # allow rules load). Persisted trust lives in ~/.styx/trusted.json.
     trust_workspace: bool = False
@@ -362,6 +368,10 @@ class StyxConfig:
                 p for p in os.environ.get(
                     "STYX_SANDBOX_ASK_PATHS", "").split(os.pathsep)
                 if p.strip()] or list(defaults.sandbox_ask_paths),
+            env_passthrough=[
+                p.strip() for p in os.environ.get(
+                    "STYX_ENV_PASSTHROUGH", "").split(",")
+                if p.strip()] or list(defaults.env_passthrough),
             trust_workspace=_env_bool("STYX_TRUST_WORKSPACE", defaults.trust_workspace),
             checkpoints=_env_bool("STYX_CHECKPOINTS", defaults.checkpoints),
             context_window_tokens=_env_int(
@@ -572,6 +582,7 @@ _FIELD_ALIASES = {
     "permissionMode": "permission_mode",
     "sandboxRequired": "sandbox_required",
     "sandboxAskPaths": "sandbox_ask_paths",
+    "envPassthrough": "env_passthrough",
     "input_cost_per_million": "input_cost_per_million_usd",
     "output_cost_per_million": "output_cost_per_million_usd",
     "command_timeout": "command_timeout_seconds",

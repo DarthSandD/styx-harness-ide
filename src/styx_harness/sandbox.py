@@ -3,7 +3,8 @@
 Approvals decide whether a command may run. This module decides what the
 command can touch while it runs. The dial has three modes:
 
-- "off": no isolation. Commands run as plain `sh -c`.
+- "off": no isolation. Commands run as plain `sh -c`, but
+  secret-shaped environment variables are still stripped (below).
 - "workspace-write": the workspace (and a private /tmp) are writable,
   system directories are read-only, everything else is not visible.
 - "read-only": the workspace is read-only too. Only /tmp is writable.
@@ -27,9 +28,17 @@ tmpfs over directories, /dev/null over files) and denied in the
 macOS profile. The environment handed to a sandboxed command is
 scrubbed of secret-shaped variables (see scrubbed_env), and the
 policy classifier hard-denies credential-path reads outside the
-workspace, so the layers agree. Sandbox off means none of this:
-approvals and the classifier still apply, and the plan label
-says isolation is off.
+workspace, so the layers agree. Secret-env stripping is always
+on (Stage 60, matching Hermes v1.1.0): it applies in every mode,
+including "off" and when no sandbox object is configured at all,
+so a local command never inherits the operator's API keys or
+tokens by accident. Credential-path masking, by contrast, only
+applies when a sandbox mode is on; with the sandbox off there is
+no filesystem isolation and the plan label says so. The one
+escape hatch is env_passthrough, an operator-only list of exact
+variable names exempt from stripping (no wildcards); it is
+blocked from untrusted workspace settings, so a repository
+cannot exempt its own access to the operator's secrets.
 
 Ask paths (Stage 56, matching Claude Code 2.1.354
 ``sandbox.filesystem.ask``): operator-listed paths a sandboxed
@@ -83,9 +92,12 @@ _CREDENTIAL_HOME_FILES = (
     ".config/claude/.credentials.json",
 )
 
-# Environment variables a sandboxed command never receives: exact
-# names plus secret-shaped patterns. PATH, LANG, TERM, and other
-# ordinary variables pass through; HOME is reset by the caller.
+# Environment variables a local command never receives, in any
+# sandbox mode (Stage 60): exact names plus secret-shaped
+# patterns. PATH, LANG, TERM, HOME, and other ordinary variables
+# pass through unchanged; scrubbed_env additionally resets HOME
+# for sandboxed modes. Operator-listed env_passthrough names are
+# the only exemption.
 _SECRET_ENV_EXACT = {
     "SSH_AUTH_SOCK", "GPG_AGENT_INFO", "GNUPGHOME",
     "GOOGLE_APPLICATION_CREDENTIALS", "AWS_SESSION_TOKEN",
@@ -120,19 +132,46 @@ def credential_paths(home=None, extra=()) -> list:
 
 
 def is_secret_env_name(name: str) -> bool:
-    return name in _SECRET_ENV_EXACT or bool(_SECRET_ENV_RE.search(name))
+    # Exact names match case-insensitively (ssh_auth_sock is the
+    # same credential channel as SSH_AUTH_SOCK on case-insensitive
+    # filesystems and in sloppy exports); the pattern is already
+    # case-insensitive.
+    return (name.upper() in _SECRET_ENV_EXACT
+            or bool(_SECRET_ENV_RE.search(name)))
 
 
-def scrubbed_env(environ=None, home: str = "/tmp") -> dict:
-    """Environment for a sandboxed command: no secret-shaped vars.
+def _passthrough_names(passthrough) -> set:
+    """Normalized env_passthrough names: exact, case-insensitive."""
+    if isinstance(passthrough, str):
+        passthrough = (passthrough,)
+    return {str(name).strip().upper() for name in (passthrough or ())
+            if str(name).strip()}
 
-    HOME points at the sandbox tmp home so tools that resolve
-    ~/.ssh and friends land in the empty masked home, not the
-    operator's. Everything non-secret passes through unchanged.
+
+def strip_secret_env(environ=None, passthrough=()) -> dict:
+    """Environment minus secret-shaped variables (Stage 60).
+
+    Always on for local commands, whatever the sandbox mode:
+    HOME, PATH, and every non-secret variable pass through
+    unchanged. ``passthrough`` names exact variables the operator
+    exempted (case-insensitive, no wildcards).
     """
     source = os.environ if environ is None else environ
-    env = {k: v for k, v in source.items()
-           if not is_secret_env_name(k)}
+    exempt = _passthrough_names(passthrough)
+    return {k: v for k, v in source.items()
+            if k.upper() in exempt or not is_secret_env_name(k)}
+
+
+def scrubbed_env(environ=None, home: str = "/tmp",
+                 passthrough=()) -> dict:
+    """Environment for a sandboxed command: no secret-shaped vars.
+
+    strip_secret_env plus HOME reset: HOME points at the sandbox
+    tmp home so tools that resolve ~/.ssh and friends land in the
+    empty masked home, not the operator's. Everything non-secret
+    passes through unchanged.
+    """
+    env = strip_secret_env(environ, passthrough=passthrough)
     env["HOME"] = home
     return env
 
@@ -270,7 +309,8 @@ class Sandbox:
     def __init__(self, mode: str = "off", workspace=".",
                  allow_network: bool = False, required: bool = False,
                  home=None, extra_credential_paths=(),
-                 ask_paths=(), approved_ask_paths=()):
+                 ask_paths=(), approved_ask_paths=(),
+                 env_passthrough=()):
         if mode not in MODES:
             raise ValueError(
                 f"invalid sandbox mode {mode!r}: expected one of {MODES}")
@@ -283,6 +323,13 @@ class Sandbox:
         self.extra_credential_paths = tuple(
             extra_credential_paths or ())
         self.ask_paths = tuple(ask_paths or ())
+        # Operator-only exact names exempt from secret-env
+        # stripping (Stage 60); stored stripped and non-empty.
+        if isinstance(env_passthrough, str):
+            env_passthrough = (env_passthrough,)
+        self.env_passthrough = tuple(
+            str(name).strip() for name in (env_passthrough or ())
+            if str(name).strip())
         self._approved_ask = {
             os.path.abspath(os.path.expanduser(str(p)))
             for p in (approved_ask_paths or ()) if p}
@@ -347,7 +394,8 @@ class Sandbox:
         if self.mode == "off":
             plan = SandboxPlan(
                 mode=self.mode, backend="none", available=True,
-                label="sandbox off: commands run directly, with no isolation")
+                label="sandbox off: commands run directly, no isolation; "
+                      "secret-shaped env vars stripped")
         elif sys.platform.startswith("linux") and shutil.which("bwrap"):
             self._proc_fallback = not self._probe_fresh_proc()
             if self.mode == "workspace-write":
@@ -589,17 +637,18 @@ class Sandbox:
     def command_env(self, environ=None) -> dict:
         """Environment for a command under this sandbox dial.
 
-        Mode off passes the operator environment through (the
-        plan label says isolation is off); any sandbox mode
-        scrubs secret-shaped variables, including when the
-        backend is missing and the command runs unsandboxed with
-        a warning label, so the fallback never leaks more than
-        the real sandbox would.
+        Secret-shaped variables are stripped in every mode
+        (Stage 60), including off and including when the backend
+        is missing and the command runs unsandboxed with a
+        warning label, so no path leaks more than the real
+        sandbox would. Mode off keeps HOME and the rest of the
+        operator environment; sandbox modes also reset HOME to
+        the sandbox tmp. env_passthrough names are exempt.
         """
         if self.mode == "off":
-            source = os.environ if environ is None else environ
-            return dict(source)
-        return scrubbed_env(environ)
+            return strip_secret_env(
+                environ, passthrough=self.env_passthrough)
+        return scrubbed_env(environ, passthrough=self.env_passthrough)
 
     def _probe_fresh_proc(self) -> bool:
         """True when bubblewrap can mount a fresh /proc in this setup."""

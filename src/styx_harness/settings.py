@@ -96,6 +96,10 @@ UNTRUSTED_BLOCKED_KEYS = (
     # list paths for approval (it could widen its own access on
     # a yes, or write its own persuasive prompt reason).
     "sandbox_ask_paths", "sandboxAskPaths",
+    # Stage 60 env passthrough: an untrusted repo must not exempt
+    # variables from always-on secret-env stripping (that would
+    # hand its commands the operator's keys and tokens).
+    "env_passthrough", "envPassthrough",
     "allow_network", "trust_workspace",
 )
 

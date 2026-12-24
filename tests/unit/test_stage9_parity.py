@@ -387,9 +387,11 @@ class CredentialHidingTests(unittest.TestCase):
             "STYX_VAULT_PASSPHRASE": "p", "EDITOR": "vi"})
         self.assertEqual(env, {"PATH": "/usr/bin", "LANG": "C",
                                "EDITOR": "vi", "HOME": "/tmp"})
+        # Stage 60: stripping is always on, sandbox off included.
         self.assertEqual(
-            Sandbox(mode="off").command_env({"A_TOKEN": "1"}),
-            {"A_TOKEN": "1"})
+            Sandbox(mode="off").command_env(
+                {"A_TOKEN": "1", "PATH": "/usr/bin"}),
+            {"PATH": "/usr/bin"})
 
     def test_classifier_hard_denies_credential_paths(self):
         ws = "/tmp/ws"

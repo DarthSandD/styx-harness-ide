@@ -1,5 +1,41 @@
 # Changelog
 
+## 0.55.0
+
+- Terminal env secret stripping is always on (Hermes v1.1.0
+  delta). Local bash and process commands no longer inherit
+  secret-shaped environment variables in any sandbox mode,
+  including the default sandbox-off and when no sandbox object
+  is configured: exact credential channels (SSH_AUTH_SOCK and
+  friends, matched case-insensitively) and secret-shaped names
+  (api key, token, secret, password, credential, auth, session,
+  cookie, bearer, cloud and forge prefixes) are stripped, while
+  HOME, PATH, and ordinary variables pass through unchanged.
+  Sandbox modes still reset HOME to the sandbox tmp. The one
+  escape hatch is operator-only: `env_passthrough` (alias
+  `envPassthrough`, env `STYX_ENV_PASSTHROUGH` comma-separated)
+  names exact variables exempt from stripping, no wildcards,
+  and it is blocked from untrusted workspace settings so a
+  repository cannot exempt its own access to the operator's
+  keys. Child agents inherit the parent's exemptions and never
+  widen them. Non-local docker/ssh backends keep the full
+  environment for their local CLI, which is not forwarded into
+  the remote command. Honest cost: a command that relied on an
+  inherited token now fails visibly until the operator names
+  that variable in `env_passthrough`; the secret-shape pattern
+  also strips innocent names containing auth/session, as it
+  already did inside the sandbox.
+- Desktop past-prompt recall and prefix autocomplete (Hermes
+  v1.1.0 delta, mirroring the TUI editor). The composer seeds a
+  100-entry history from the open session's user messages and
+  appends each submitted prompt; ArrowUp/ArrowDown walk it,
+  stashing and restoring the in-progress draft, and typing a
+  prefix of a past prompt shows the rest as a dim ghost suffix
+  that Tab accepts without submitting and Escape dismisses.
+  An open slash palette owns the arrows, and the empty-composer
+  next-prompt ghost is untouched. A long image filename now
+  ellipsizes inside its chip instead of crushing the composer
+  input.
 ## 0.54.0
 
 - Network-drop turn resume (Hermes 1.1.0 delta, retry policy).

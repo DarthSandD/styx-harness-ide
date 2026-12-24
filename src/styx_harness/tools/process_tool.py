@@ -22,6 +22,7 @@ import time
 import uuid
 
 from styx_harness.logging.audit import redact_text
+from styx_harness.sandbox import strip_secret_env
 from styx_harness.tools.base import Tool, ToolDefinition, ToolResult
 from styx_harness.tools.terminal import shell_argv
 
@@ -173,14 +174,18 @@ class ProcessManager:
             group_kwargs = (
                 {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
                 if os.name == "nt" else {"start_new_session": True})
-            # Same env rule as bash: sandboxed processes never
-            # receive secret-shaped variables.
-            if sandbox is not None and (
-                    backend is None
-                    or getattr(backend, "kind", "local") == "local"):
+            # Same env rule as bash (Stage 60): local processes
+            # never receive secret-shaped variables, sandbox or
+            # not; a non-local backend keeps the full operator
+            # environment for its local docker/ssh CLI, which is
+            # not forwarded into the remote command.
+            if backend is not None and \
+                    getattr(backend, "kind", "local") != "local":
+                command_env = dict(os.environ)
+            elif sandbox is not None:
                 command_env = sandbox.command_env()
             else:
-                command_env = dict(os.environ)
+                command_env = strip_secret_env(os.environ)
             proc = subprocess.Popen(
                 argv, cwd=cwd, stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,

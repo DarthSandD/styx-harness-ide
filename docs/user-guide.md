@@ -537,7 +537,10 @@ Sandboxed bash and process commands cannot read credential stores:
 known paths under home (`~/.ssh`, `~/.aws`, `~/.gnupg`, cloud CLI
 config, `~/.hermes/.env`, the Styx profile home, and friends) are
 masked in bubblewrap and denied in the macOS profile, secret-shaped
-environment variables are scrubbed, and the policy classifier
+environment variables are stripped from every local command in
+every sandbox mode, including off (name exact exemptions in
+`env_passthrough` or `STYX_ENV_PASSTHROUGH`; an untrusted
+workspace cannot), and the policy classifier
 hard-denies credential-path reads outside the workspace even with
 the sandbox off. The read and grep tools refuse credential files
 and `.env` files inside the workspace too (`.env.example` is fine).

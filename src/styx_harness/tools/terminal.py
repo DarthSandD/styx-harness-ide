@@ -21,6 +21,7 @@ import time
 from dataclasses import dataclass, field
 
 from styx_harness.logging.audit import redact_text
+from styx_harness.sandbox import strip_secret_env
 from styx_harness.workspace.manager import WorkspaceManager, WorkspaceError
 
 _CD_RE = re.compile(r"^\s*cd\s+(.+?)\s*$")
@@ -147,15 +148,19 @@ class TerminalTool:
             elif self.sandbox is not None:
                 argv = self.sandbox.wrap(command, self.current_dir)
                 sandbox_label = self.sandbox.describe()
-            # Sandboxed commands get a scrubbed environment (no
-            # secret-shaped variables, HOME at the sandbox tmp);
-            # sandbox off passes the operator environment, and
-            # the result label says isolation is off.
-            if self.sandbox is not None and \
-                    getattr(self.backend, "kind", "local") == "local":
+            # Secret-env stripping is always on for local
+            # commands (Stage 60): sandbox modes also reset HOME,
+            # sandbox off and no sandbox strip only. A non-local
+            # backend keeps the full operator environment: the
+            # local docker/ssh CLI needs it to authenticate, and
+            # it is not forwarded into the remote command.
+            if self.backend is not None and \
+                    getattr(self.backend, "kind", "local") != "local":
+                command_env = dict(os.environ)
+            elif self.sandbox is not None:
                 command_env = self.sandbox.command_env()
             else:
-                command_env = dict(os.environ)
+                command_env = strip_secret_env(os.environ)
             proc = subprocess.run(
                 argv,
                 cwd=self.current_dir,
