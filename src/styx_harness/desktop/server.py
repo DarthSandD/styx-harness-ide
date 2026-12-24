@@ -773,6 +773,8 @@ class Handler(BaseHTTPRequestHandler):
                 bus_type = "team.peer"
             elif etype in ("policy_blocked", "provider_error"):
                 bus_type = "agent.error"
+            elif etype == "provider_retry":
+                bus_type = "provider.retry"
             else:
                 bus_type = "agent.message"
             state.bus.emit(bus_type, session_id=session["id"], payload=entry)

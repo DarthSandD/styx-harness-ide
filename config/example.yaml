@@ -18,6 +18,13 @@ max_tokens: 4096
 stream: true
 max_iterations: 20
 max_consecutive_failures: 3
+# Transient provider failures (network drop, timeout, HTTP
+# 408/429/5xx) retry the same turn: attempts incl. the first,
+# backoff base doubling to the per-delay cap, total wait bound.
+provider_retry_attempts: 6
+provider_retry_base_delay_seconds: 1.0
+provider_retry_max_delay_seconds: 30.0
+provider_retry_max_total_seconds: 120.0
 max_approvals: 10
 max_session_seconds: 600
 command_timeout_seconds: 30

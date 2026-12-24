@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.54.0
+
+- Network-drop turn resume (Hermes 1.1.0 delta, retry policy).
+  Provider failures are now classified instead of flattened:
+  transient (connection errors, timeouts, DNS, HTTP 408/429/5xx,
+  rate-limit/overloaded error bodies) retries the same turn with
+  exponential backoff plus jitter, 6 attempts by default, delays
+  from 1s doubling and capped at 30s, total wait bounded at
+  120s and by the session deadline, honouring a server
+  Retry-After up to the cap. Each retry emits a `provider_retry`
+  event (desktop bus type `provider.retry`, shown in the TUI)
+  with attempt, delay, and error class, never headers or
+  secrets. Fatal failures (other HTTP 4xx: auth, bad request)
+  stop the run immediately with the real error instead of
+  repeating a request that cannot succeed; unknown failures
+  keep the existing `max_consecutive_failures` loop. Cancel
+  during backoff aborts promptly. Knobs:
+  `provider_retry_attempts`, `provider_retry_base_delay_seconds`,
+  `provider_retry_max_delay_seconds`,
+  `provider_retry_max_total_seconds` (env `STYX_PROVIDER_RETRY_*`,
+  clamped, blocked from untrusted workspace settings). Limits,
+  honestly: partial streamed text is not resumed, a retried
+  turn streams again from zero; and there is no cross-process
+  pending-turn resume yet, so a process that dies mid-backoff
+  still relies on normal session resume.
+
 ## 0.53.0
 
 - Faster session search (Hermes 1.0.8 delta). The first FTS index

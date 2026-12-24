@@ -623,6 +623,13 @@ _ENV_FIELDS = {
     "STYX_STREAM": "stream",
     "STYX_MAX_ITERATIONS": "max_iterations",
     "STYX_MAX_CONSECUTIVE_FAILURES": "max_consecutive_failures",
+    "STYX_PROVIDER_RETRY_ATTEMPTS": "provider_retry_attempts",
+    "STYX_PROVIDER_RETRY_BASE_DELAY_SECONDS":
+        "provider_retry_base_delay_seconds",
+    "STYX_PROVIDER_RETRY_MAX_DELAY_SECONDS":
+        "provider_retry_max_delay_seconds",
+    "STYX_PROVIDER_RETRY_MAX_TOTAL_SECONDS":
+        "provider_retry_max_total_seconds",
     "STYX_MAX_APPROVALS": "max_approvals",
     "STYX_MAX_SESSION_SECONDS": "max_session_seconds",
     "STYX_COMMAND_TIMEOUT": "command_timeout_seconds",

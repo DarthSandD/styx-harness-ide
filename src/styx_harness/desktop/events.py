@@ -29,6 +29,9 @@ EVENT_TYPES = {
     "profile.switched", "model.switched",
     "team.peer", "team.updated",
     "hook.wake_steered", "hook.wake_started", "hook.wake_dropped",
+    # Stage 59: transient provider failure, same turn retrying
+    # after a backoff delay (attempt/max_attempts/delay_seconds).
+    "provider.retry",
 }
 
 

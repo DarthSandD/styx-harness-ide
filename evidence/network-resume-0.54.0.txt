@@ -1,0 +1,19 @@
+Stage 59 network-drop turn resume (0.54.0), fake-provider demo run
+on this VM, 2026-12-24. No real provider, no credentials: a
+scripted provider raises URLError then HTTP 503, then answers;
+base delay 0.2s with the real cancellable sleeper so the run
+finishes in about a second (production defaults: 6 attempts,
+1s base doubling, 30s cap, 120s total bound). Then a fatal
+HTTP 401, which must not retry.
+
+provider_retry attempt=2/6 delay=0.2s class=transient status=None
+provider_retry attempt=3/6 delay=0.4s class=transient status=503
+provider calls: 3
+result: finished - turn completed after the network came back
+fatal provider calls: 1 delays: []
+result: stopped - stopped: provider error (fatal, not retried): model request failed with HTTP 401: bad key
+
+Limits: partial streamed text replays from zero on the retried
+turn; no cross-process pending-turn resume yet (a process dying
+mid-backoff relies on normal session resume). Covered by
+tests/unit/test_stage59_network_resume.py (25 tests).

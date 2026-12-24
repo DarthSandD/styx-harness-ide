@@ -22,13 +22,15 @@ from styx_harness.models.base import (
     AssistantTurn,
     ModelProvider,
     ToolCall,
+    classify_provider_error,
     content_text,
-    http_error_message,
     iter_lines,
     open_request,
     parse_arguments,
+    provider_body_error,
+    provider_http_error,
+    provider_request_error,
     read_body,
-    redact,
     usage_from_mapping,
 )
 
@@ -94,19 +96,25 @@ class AnthropicProvider(ModelProvider):
         try:
             response = open_request(self.opener, request, self.timeout_seconds)
         except urllib.error.HTTPError as exc:
-            raise RuntimeError(http_error_message(exc, self.api_key)) from exc
+            raise provider_http_error(exc, self.api_key) from exc
         except Exception as exc:
-            raise RuntimeError(
-                "model request failed: %s" % redact(str(exc), self.api_key)
-            ) from exc
+            raise provider_request_error(exc, self.api_key) from exc
         try:
             if self.stream:
                 return self._parse_stream(response, on_text_delta)
             body = json.loads(read_body(response).decode("utf-8", "replace"))
         except urllib.error.HTTPError as exc:
-            raise RuntimeError(http_error_message(exc, self.api_key)) from exc
+            raise provider_http_error(exc, self.api_key) from exc
         except ValueError as exc:
             raise RuntimeError("model did not return valid JSON") from exc
+        except RuntimeError:
+            raise
+        except Exception as exc:
+            # Network drop while streaming/reading the body:
+            # transient, the runtime retries the same turn.
+            if classify_provider_error(exc) == "transient":
+                raise provider_request_error(exc, self.api_key) from exc
+            raise
         finally:
             _close(response)
         turn = self._turn_from_body(body)
@@ -234,10 +242,7 @@ class AnthropicProvider(ModelProvider):
             raise RuntimeError("model did not return a valid response object")
         if body.get("type") == "error" or body.get("error"):
             detail = body.get("error") or body
-            raise RuntimeError(
-                "model request failed: %s"
-                % redact(json.dumps(detail)[:500], self.api_key)
-            )
+            raise provider_body_error(detail, self.api_key)
         text_parts = []
         calls = []
         for block in body.get("content") or []:
@@ -290,10 +295,9 @@ class AnthropicProvider(ModelProvider):
             event_count += 1
             kind = event.get("type", "")
             if kind == "error":
-                detail = redact(
-                    json.dumps(event.get("error") or event)[:500], self.api_key
-                )
-                raise RuntimeError("model stream error: " + detail)
+                raise provider_body_error(
+                    event.get("error") or event, self.api_key,
+                    prefix="model stream error")
             if kind == "message_start":
                 message = event.get("message") or {}
                 if message.get("model"):

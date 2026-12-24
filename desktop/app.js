@@ -742,6 +742,10 @@ async function pollEvents() {
           || res.error
           || (res.exit_code != null ? "exit " + res.exit_code : "")
           || "done");
+      } else if (ev.type === "provider.retry") {
+        summary = "Provider connection dropped; retrying in "
+          + Number(pl.delay_seconds || 0).toFixed(1) + "s (attempt "
+          + (pl.attempt || "?") + "/" + (pl.max_attempts || "?") + ")";
       } else if (ev.type === "task.completed") {
         div.className = "event done";
         summary = "\u2713 Done";

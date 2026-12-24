@@ -85,6 +85,12 @@ UNTRUSTED_BLOCKED_KEYS = (
     # Stage 54 effort: an untrusted repo must not raise (token
     # spend) or lower the reasoning effort of the user's runs.
     "effort",
+    # Stage 59 provider retry: an untrusted repo must not widen
+    # the retry budget or backoff (token spend, long hangs) or
+    # shrink it to sabotage network-drop recovery.
+    "provider_retry_attempts", "provider_retry_base_delay_seconds",
+    "provider_retry_max_delay_seconds",
+    "provider_retry_max_total_seconds",
     "sandbox", "sandbox_required", "sandboxRequired",
     # Stage 56 sandbox ask paths: an untrusted repo must not
     # list paths for approval (it could widen its own access on

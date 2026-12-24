@@ -27,11 +27,15 @@ from styx_harness.models.base import (
     AssistantTurn,
     ModelProvider,
     ToolCall,
+    classify_provider_error,
     content_text,
     http_error_message,
     iter_lines,
     open_request,
     parse_arguments,
+    provider_body_error,
+    provider_http_error,
+    provider_request_error,
     read_body,
     redact,
     usage_from_mapping,
@@ -138,11 +142,9 @@ class OpenAICompatibleProvider(ModelProvider):
         except urllib.error.HTTPError as exc:
             if streaming and exc.code in _STREAM_REJECT_STATUSES:
                 raise _StreamRejected(http_error_message(exc, self.api_key)) from exc
-            raise RuntimeError(http_error_message(exc, self.api_key)) from exc
+            raise provider_http_error(exc, self.api_key) from exc
         except Exception as exc:
-            raise RuntimeError(
-                "model request failed: %s" % redact(str(exc), self.api_key)
-            ) from exc
+            raise provider_request_error(exc, self.api_key) from exc
 
     def _complete_non_streaming(self, messages, tools, on_text_delta) -> AssistantTurn:
         payload = self._payload(messages, tools, streaming=False)
@@ -151,6 +153,12 @@ class OpenAICompatibleProvider(ModelProvider):
             body = json.loads(read_body(response).decode("utf-8", "replace"))
         except ValueError as exc:
             raise RuntimeError("model did not return valid JSON") from exc
+        except Exception as exc:
+            # Connection dropped while reading the body: transient,
+            # the runtime retries the same turn (Stage 59).
+            if classify_provider_error(exc) == "transient":
+                raise provider_request_error(exc, self.api_key) from exc
+            raise
         finally:
             _close(response)
         turn = self._turn_from_body(body)
@@ -162,10 +170,7 @@ class OpenAICompatibleProvider(ModelProvider):
         if not isinstance(body, dict):
             raise RuntimeError("model did not return a valid response object")
         if body.get("error"):
-            raise RuntimeError(
-                "model request failed: %s"
-                % redact(json.dumps(body["error"])[:500], self.api_key)
-            )
+            raise provider_body_error(body["error"], self.api_key)
         choices = body.get("choices") or []
         choice = choices[0] if choices and isinstance(choices[0], dict) else {}
         message = choice.get("message") or choice.get("delta") or {}
@@ -251,7 +256,9 @@ class OpenAICompatibleProvider(ModelProvider):
                     detail = redact(json.dumps(chunk["error"])[:500], self.api_key)
                     if not emitted:
                         raise _StreamRejected("model stream error: " + detail)
-                    raise RuntimeError("model stream error: " + detail)
+                    raise provider_body_error(
+                        chunk["error"], self.api_key,
+                        prefix="model stream error")
                 chunk_count += 1
                 if chunk.get("model"):
                     model = str(chunk["model"])
@@ -309,7 +316,16 @@ class OpenAICompatibleProvider(ModelProvider):
         except urllib.error.HTTPError as exc:
             if not emitted and exc.code in _STREAM_REJECT_STATUSES:
                 raise _StreamRejected(http_error_message(exc, self.api_key)) from exc
-            raise RuntimeError(http_error_message(exc, self.api_key)) from exc
+            raise provider_http_error(exc, self.api_key) from exc
+        except (_StreamRejected, RuntimeError):
+            raise
+        except Exception as exc:
+            # Network drop mid-stream. Partial text already shown
+            # to the user is not resumed; the retried turn streams
+            # again from zero (documented Stage 59 limit).
+            if classify_provider_error(exc) == "transient":
+                raise provider_request_error(exc, self.api_key) from exc
+            raise
         finally:
             _close(response)
         if buffered_plain:

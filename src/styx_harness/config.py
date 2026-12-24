@@ -97,6 +97,22 @@ class StyxConfig:
     stream: bool = True
     max_iterations: int = 20
     max_consecutive_failures: int = 3
+    # Stage 59 network-drop turn resume. A transient provider
+    # failure (connection error, timeout, HTTP 408/429/5xx)
+    # retries the same turn with exponential backoff plus jitter:
+    # provider_retry_attempts total attempts including the first,
+    # delays starting at provider_retry_base_delay_seconds,
+    # doubling, each capped at provider_retry_max_delay_seconds
+    # (a server Retry-After is honoured up to that cap), and the
+    # total wait bounded by provider_retry_max_total_seconds.
+    # Fatal failures (other HTTP 4xx) stop at once; unknown
+    # failures keep the max_consecutive_failures loop above.
+    # Values are clamped at use (attempts 1-12, delays bounded),
+    # and an untrusted workspace may not retune them.
+    provider_retry_attempts: int = 6
+    provider_retry_base_delay_seconds: float = 1.0
+    provider_retry_max_delay_seconds: float = 30.0
+    provider_retry_max_total_seconds: float = 120.0
     max_approvals: int = 10
     max_session_seconds: float = 600.0
     command_timeout_seconds: float = 30.0
@@ -284,6 +300,18 @@ class StyxConfig:
             max_iterations=_env_int("STYX_MAX_ITERATIONS", defaults.max_iterations),
             max_consecutive_failures=_env_int(
                 "STYX_MAX_CONSECUTIVE_FAILURES", defaults.max_consecutive_failures),
+            provider_retry_attempts=_env_int(
+                "STYX_PROVIDER_RETRY_ATTEMPTS",
+                defaults.provider_retry_attempts),
+            provider_retry_base_delay_seconds=_env_float(
+                "STYX_PROVIDER_RETRY_BASE_DELAY_SECONDS",
+                defaults.provider_retry_base_delay_seconds),
+            provider_retry_max_delay_seconds=_env_float(
+                "STYX_PROVIDER_RETRY_MAX_DELAY_SECONDS",
+                defaults.provider_retry_max_delay_seconds),
+            provider_retry_max_total_seconds=_env_float(
+                "STYX_PROVIDER_RETRY_MAX_TOTAL_SECONDS",
+                defaults.provider_retry_max_total_seconds),
             max_approvals=_env_int("STYX_MAX_APPROVALS", defaults.max_approvals),
             max_session_seconds=_env_float(
                 "STYX_MAX_SESSION_SECONDS", defaults.max_session_seconds),

@@ -91,6 +91,18 @@ a steer pending at a final answer continues the loop, and steers
 still pending when a run stops ride in the result dict as
 pending_steers for the caller to carry over.
 
+Stage 59 network-drop turn resume: a transient provider failure
+(connection error, timeout, HTTP 408/429/5xx; see
+models/base.classify_provider_error) retries the same turn with
+exponential backoff plus jitter under its own bounded budget
+(provider_retry_* config), emitting a provider_retry event per
+retry. A fatal failure (other HTTP 4xx) stops the run at once
+instead of burning max_consecutive_failures on a request that
+cannot succeed. Unknown failures keep the old
+max_consecutive_failures loop. Partial streamed text is not
+resumed: a retried turn streams again from zero, and there is
+no cross-process pending-turn resume yet.
+
 Every step is appended to the event store when one is available, and
 the legacy session history is kept for the desktop and existing
 tests. Secrets are redacted in events, history, and tool results.
@@ -103,6 +115,7 @@ import hashlib
 import inspect
 import json
 import os
+import random
 import re
 import threading
 import time
@@ -257,6 +270,14 @@ class AgentRuntime:
         self._in_compaction = False
         self.stream_callback = stream_callback
         self.cancelled = False
+        # Stage 59 retry seams. retry_sleeper None means the
+        # built-in cancellable sleep (sliced, checks cancel());
+        # tests inject a recording fake so nothing actually waits.
+        # retry_jitter returns [0, 1); the backoff multiplier is
+        # 0.5 + jitter, and tests pin it for an exact schedule.
+        self.retry_sleeper = None
+        self.retry_jitter = random.random
+        self._run_deadline = None
         # Mid-turn steering queue: steer() may be called from
         # another thread (the full-screen TUI key reader) while
         # run() executes on the main thread. Only the queue is
@@ -816,7 +837,117 @@ class AgentRuntime:
             self._sync_session(compacted)
         return compacted
 
+    def _retry_policy(self) -> dict:
+        """Validated Stage 59 retry knobs (clamped, never trusted raw)."""
+        def _num(name, default, low, high):
+            try:
+                value = float(getattr(self.config, name, default))
+            except (TypeError, ValueError):
+                value = float(default)
+            if value != value:  # NaN from a hand-edited config
+                value = float(default)
+            return max(low, min(high, value))
+
+        return {
+            "attempts": int(_num("provider_retry_attempts", 6, 1, 12)),
+            "base_delay": _num(
+                "provider_retry_base_delay_seconds", 1.0, 0.0, 60.0),
+            "max_delay": _num(
+                "provider_retry_max_delay_seconds", 30.0, 0.0, 300.0),
+            "max_total": _num(
+                "provider_retry_max_total_seconds", 120.0, 0.0, 600.0),
+        }
+
+    def _sleep_for_retry(self, delay: float) -> bool:
+        """Wait out a backoff delay; False when cancelled meanwhile.
+
+        The built-in wait is sliced so cancel() from another
+        thread aborts promptly instead of after the full delay.
+        An injected sleeper (tests) is called once with the exact
+        delay; cancellation is still checked before and after.
+        """
+        if self.cancelled:
+            return False
+        if delay > 0:
+            if self.retry_sleeper is not None:
+                self.retry_sleeper(delay)
+            else:
+                deadline = time.monotonic() + delay
+                while not self.cancelled:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    time.sleep(min(0.1, remaining))
+        return not self.cancelled
+
     def _next_turn(self, messages: list[dict], ask_callback):
+        """One provider turn, with Stage 59 transient retry.
+
+        Transient failures retry the same turn (same messages, no
+        iteration or consecutive-failure accounting) with
+        exponential backoff plus jitter, bounded by attempts,
+        per-delay cap, total wait, and the session deadline. A
+        server Retry-After raises the delay, still capped. When
+        the budget runs out the last error is re-raised marked
+        retry_exhausted so run() stops instead of re-entering the
+        loop for another full budget. Fatal and unknown failures
+        propagate immediately; run() decides their fate.
+        """
+        from styx_harness.models.base import classify_provider_error
+
+        policy = self._retry_policy()
+        attempt = 0
+        waited = 0.0
+        while True:
+            attempt += 1
+            try:
+                return self._next_turn_once(messages, ask_callback)
+            except Exception as exc:
+                if classify_provider_error(exc) != "transient":
+                    raise
+                if attempt >= policy["attempts"] or self.cancelled:
+                    exc.attempts = attempt
+                    exc.retry_exhausted = True
+                    raise
+                # First retry waits ~base, then doubles each time.
+                backoff = policy["base_delay"] * (2 ** (attempt - 1))
+                delay = backoff * (0.5 + float(self.retry_jitter()))
+                retry_after = getattr(exc, "retry_after", None)
+                if retry_after:
+                    delay = max(delay, float(retry_after))
+                delay = min(delay, policy["max_delay"])
+                # Bound the total wait and never sleep past the
+                # session deadline; truncate the last delay to
+                # what is left rather than giving up early.
+                budget = policy["max_total"] - waited
+                if self._run_deadline is not None:
+                    budget = min(
+                        budget, self._run_deadline - time.monotonic())
+                if budget <= 0:
+                    exc.attempts = attempt
+                    exc.retry_exhausted = True
+                    raise
+                delay = min(delay, budget)
+                entry = {
+                    "type": "provider_retry",
+                    "attempt": attempt + 1,
+                    "max_attempts": policy["attempts"],
+                    "delay_seconds": round(delay, 3),
+                    "error_class": "transient",
+                    "error_type": type(exc).__name__,
+                    "status": getattr(exc, "status", None),
+                    "error": redact_text(str(exc))[:500],
+                }
+                self._append_event("provider_retry", entry)
+                self._record(entry)
+                if not self._sleep_for_retry(delay):
+                    # Cancelled during backoff: surface as the
+                    # provider error; run() sees self.cancelled
+                    # and finishes as cancelled, not as a failure.
+                    raise
+                waited += delay
+
+    def _next_turn_once(self, messages: list[dict], ask_callback):
         """Return a normalized turn dict: text, calls, usage, model."""
         complete = getattr(self.provider, "complete", None)
         if callable(complete):
@@ -4407,6 +4538,10 @@ class AgentRuntime:
         conversation with task as the next user turn (REPL, resume).
         """
         start = time.monotonic()
+        # Stage 59: retry backoff never sleeps past this.
+        max_seconds = float(getattr(
+            self.config, "max_session_seconds", 0) or 0)
+        self._run_deadline = start + max_seconds if max_seconds > 0 else None
         self._initial_files = self._snapshot()
         # Cancellation applies to the run in flight, not forever:
         # an interrupted REPL turn must not poison the next one.
@@ -4563,11 +4698,45 @@ class AgentRuntime:
             try:
                 turn = self._next_turn(messages, ask_callback)
             except Exception as exc:
-                self.state.consecutive_failures += 1
+                if self.cancelled:
+                    # Cancelled during retry backoff (or the
+                    # provider raised because of it): the loop
+                    # top finishes as cancelled, no failure count.
+                    continue
+                from styx_harness.models.base import (
+                    classify_provider_error)
+
                 error = redact_text(str(exc))
+                error_class = classify_provider_error(exc)
+                payload = {
+                    "error": error,
+                    "error_class": error_class,
+                    "error_type": type(exc).__name__,
+                    "status": getattr(exc, "status", None),
+                }
                 self.state.failures.append("provider error: %s" % error)
-                self._append_event("provider_error", {"error": error})
-                self._record({"type": "provider_error", "error": error})
+                self._append_event("provider_error", payload)
+                self._record({"type": "provider_error", **payload})
+                if getattr(exc, "retry_exhausted", False):
+                    # The transient budget already retried this
+                    # turn; re-entering the loop would spend a
+                    # second full budget on a still-down network.
+                    return self._finish(
+                        "stopped: provider unreachable after %d "
+                        "attempts (transient error, retry budget "
+                        "exhausted): %s"
+                        % (getattr(exc, "attempts", 0) or 1, error),
+                        "stopped", "session_stopped", messages)
+                if error_class == "fatal":
+                    # Auth/bad-request and friends cannot succeed
+                    # on retry; stop now with the real error
+                    # instead of repeating the same request.
+                    return self._finish(
+                        "stopped: provider error (fatal, not "
+                        "retried): %s" % error,
+                        "stopped", "session_stopped", messages)
+                # Unknown failure: pre-Stage-59 semantics.
+                self.state.consecutive_failures += 1
                 continue
 
             turn_cost = self._accumulate_usage(turn["usage"])

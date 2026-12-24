@@ -18,10 +18,16 @@ compatibility. New code should use complete().
 """
 from __future__ import annotations
 
+import errno
+import http.client
 import json
 import re
+import socket
+import ssl
 import urllib.error
 import urllib.request
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, Optional
 
@@ -226,6 +232,200 @@ def redact(text: str, secret: str = "") -> str:
             cleaned,
         )
     return cleaned
+
+
+class ProviderError(RuntimeError):
+    """A provider failure with its retry classification preserved.
+
+    Subclasses RuntimeError so existing callers and error messages
+    keep working unchanged; the extra fields are what the runtime
+    retry policy (Stage 59) reads:
+
+    - transient: True when retrying the same turn can plausibly
+      succeed (network drop, timeout, HTTP 408/429/5xx), False
+      when it cannot (HTTP 4xx auth/bad-request and friends), None
+      when the provider does not know.
+    - status: the HTTP status when one is known, else None.
+    - retry_after: server-supplied Retry-After seconds, else None.
+    - attempts / retry_exhausted: filled in by the runtime when
+      the transient retry budget runs out.
+    """
+
+    def __init__(self, message: str, transient: Optional[bool] = None,
+                 status: Optional[int] = None,
+                 retry_after: Optional[float] = None):
+        super().__init__(message)
+        self.transient = transient
+        self.status = status
+        self.retry_after = retry_after
+        self.attempts = 0
+        self.retry_exhausted = False
+
+
+# HTTP statuses where the same request may succeed later. 408 and
+# 429 are the retryable 4xx; every 5xx (including Anthropic's 529
+# overloaded) is server-side. Other 4xx are fatal: retrying an
+# auth or bad-request failure only repeats it.
+_TRANSIENT_HTTP_STATUSES = {408, 429}
+
+# OSError errnos that mean the network path failed, not the request.
+_NETWORK_ERRNOS = {
+    errno.ECONNRESET, errno.ECONNREFUSED, errno.ECONNABORTED,
+    errno.ETIMEDOUT, errno.EPIPE, errno.EHOSTUNREACH,
+    errno.ENETUNREACH, errno.ENETDOWN, errno.EAGAIN,
+}
+
+# Error "type" strings providers put in a 200/stream error body.
+_TRANSIENT_ERROR_TYPES = {
+    "rate_limit_error", "overloaded_error", "api_error",
+    "server_error", "service_unavailable", "timeout_error",
+}
+_FATAL_ERROR_TYPES = {
+    "authentication_error", "permission_error", "invalid_request_error",
+    "not_found_error", "request_too_large", "billing_error",
+}
+
+_HTTP_STATUS_IN_MESSAGE = re.compile(r"\bHTTP (\d{3})\b")
+
+
+def _status_is_transient(status: int) -> bool:
+    return status in _TRANSIENT_HTTP_STATUSES or 500 <= status <= 599
+
+
+def classify_provider_error(exc: BaseException) -> str:
+    """Classify a provider failure: "transient", "fatal", "unknown".
+
+    Transient failures get the runtime's backoff retry budget.
+    Fatal failures stop the run at once. Unknown failures keep the
+    pre-Stage-59 behaviour (the max_consecutive_failures loop), so
+    an unrecognised error can neither retry forever nor kill a run
+    that used to recover. The cause chain is walked because
+    providers historically flattened network errors into
+    RuntimeError with the original as __cause__.
+    """
+    seen = set()
+    current: Optional[BaseException] = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        verdict = _classify_one(current)
+        if verdict != "unknown":
+            return verdict
+        current = current.__cause__ or current.__context__
+    return "unknown"
+
+
+def _classify_one(exc: BaseException) -> str:
+    if isinstance(exc, ProviderError):
+        if exc.transient is not None:
+            return "transient" if exc.transient else "fatal"
+        if exc.status is not None:
+            return "transient" if _status_is_transient(exc.status) else "fatal"
+        return "unknown"
+    if isinstance(exc, urllib.error.HTTPError):
+        return "transient" if _status_is_transient(exc.code) else "fatal"
+    if isinstance(exc, urllib.error.URLError):
+        # DNS failure, refused/reset connection, unreachable host:
+        # the request never reached a verdict from the server.
+        return "transient"
+    if isinstance(exc, (TimeoutError, ConnectionError,
+                        http.client.IncompleteRead, ssl.SSLError,
+                        socket.gaierror)):
+        return "transient"
+    if isinstance(exc, OSError) and exc.errno in _NETWORK_ERRNOS:
+        return "transient"
+    status = getattr(exc, "status", None) or getattr(exc, "code", None)
+    if isinstance(status, int) and 400 <= status <= 599:
+        return "transient" if _status_is_transient(status) else "fatal"
+    match = _HTTP_STATUS_IN_MESSAGE.search(str(exc))
+    if match:
+        # Legacy flattened message, e.g. "model request failed
+        # with HTTP 503: ...". The status is explicit, trust it.
+        return ("transient" if _status_is_transient(int(match.group(1)))
+                else "fatal")
+    return "unknown"
+
+
+def parse_retry_after(headers: Any) -> Optional[float]:
+    """Retry-After header as seconds (delta or HTTP-date), else None."""
+    if headers is None:
+        return None
+    try:
+        raw = headers.get("Retry-After") or headers.get("retry-after")
+    except Exception:
+        return None
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    try:
+        return max(0.0, float(text))
+    except ValueError:
+        pass
+    try:
+        when = parsedate_to_datetime(text)
+    except (TypeError, ValueError):
+        return None
+    if when is None:
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    return max(0.0, (when - datetime.now(timezone.utc)).total_seconds())
+
+
+def provider_http_error(exc: urllib.error.HTTPError,
+                        secret: str = "") -> ProviderError:
+    """ProviderError for an HTTPError, message unchanged from before."""
+    return ProviderError(
+        http_error_message(exc, secret),
+        transient=_status_is_transient(exc.code),
+        status=int(exc.code),
+        retry_after=parse_retry_after(getattr(exc, "headers", None)
+                                      or getattr(exc, "hdrs", None)),
+    )
+
+
+def provider_request_error(exc: BaseException, secret: str = "",
+                           prefix: str = "model request failed") -> ProviderError:
+    """Wrap a non-HTTP request failure, preserving its classification.
+
+    Message shape matches the historical RuntimeError text. A
+    network failure is transient; anything else stays unknown
+    (transient=None) so the old failure loop still governs it.
+    """
+    verdict = classify_provider_error(exc)
+    return ProviderError(
+        "%s: %s" % (prefix, redact(str(exc), secret)),
+        transient=True if verdict == "transient" else None,
+    )
+
+
+def provider_body_error(detail: Any, secret: str = "",
+                        prefix: str = "model request failed") -> ProviderError:
+    """ProviderError for an error object inside a 200/stream body.
+
+    Some endpoints report rate-limit/overload this way instead of
+    an HTTP status; the status/code/type fields, when present and
+    recognisable, decide the classification. Otherwise unknown.
+    """
+    status = None
+    transient = None
+    if isinstance(detail, dict):
+        for key in ("status", "status_code", "code"):
+            value = detail.get(key)
+            if isinstance(value, int) and 400 <= value <= 599:
+                status = value
+                transient = _status_is_transient(value)
+                break
+        if transient is None:
+            kind = str(detail.get("type") or "").strip().lower()
+            if kind in _TRANSIENT_ERROR_TYPES:
+                transient = True
+            elif kind in _FATAL_ERROR_TYPES:
+                transient = False
+    return ProviderError(
+        "%s: %s" % (prefix, redact(json.dumps(detail)[:500], secret)),
+        transient=transient,
+        status=status,
+    )
 
 
 def http_error_message(exc: urllib.error.HTTPError, secret: str = "") -> str:

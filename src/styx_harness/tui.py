@@ -692,6 +692,17 @@ def make_event_printer(theme, stream=None, spinner=None):
                 ok=bool(entry.get("ok")),
                 summary=_result_summary(entry), elapsed=elapsed) + "\n")
             out.flush()
+        elif kind == "provider_retry":
+            if spinner is not None:
+                spinner.stop()
+            out.write("\n" + render_status(
+                theme,
+                "provider connection dropped; retrying in %.1fs "
+                "(attempt %s/%s)" % (
+                    float(entry.get("delay_seconds") or 0),
+                    entry.get("attempt", "?"),
+                    entry.get("max_attempts", "?"))) + "\n")
+            out.flush()
         elif kind == "checkpoint_created":
             out.write(render_status(
                 theme, "checkpoint %s" % str(
