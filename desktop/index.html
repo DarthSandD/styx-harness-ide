@@ -93,15 +93,15 @@
 </section>
 <section id="page-mcp" class="page">
 <div class="page-body">
-<h1>MCP servers</h1>
-<p class="muted">Servers come from settings scopes; project and local servers register only in a trusted workspace. Tool schemas stay deferred until tool_search loads one, and every call needs exact approval. Prompts load as skills: use one from the composer as /mcp__&lt;server&gt;__&lt;prompt&gt;, or pick it below. Prompt bodies are fetched on invocation, never for this listing.</p>
-<button id="refresh-mcp">Refresh MCP</button>
+<div class="page-head"><h1>MCP servers</h1><button id="refresh-mcp">Refresh MCP</button></div>
+<p class="muted mcp-intro">Servers come from settings scopes; project and local servers register only in a trusted workspace. Tool schemas stay deferred until tool_search loads one, and every call needs exact approval. Prompts load as skills: use one from the composer as /mcp__&lt;server&gt;__&lt;prompt&gt;, or pick it below. Prompt bodies are fetched on invocation, never for this listing.</p>
 <p class="muted small" id="mcp-status" role="status"></p>
+<h2>Servers</h2>
 <div id="mcp-servers"></div>
 <h2>Prompt skills</h2>
-<ul id="mcp-prompts"></ul>
+<ul id="mcp-prompts" class="mcp-list"></ul>
 <h2>Deferred tools</h2>
-<ul id="mcp-tools"></ul>
+<ul id="mcp-tools" class="mcp-list"></ul>
 </div>
 </section>
 <section id="page-learning" class="page">

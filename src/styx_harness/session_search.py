@@ -51,22 +51,25 @@ def fts5_available(conn: sqlite3.Connection) -> bool:
         return False
 
 
-def _flatten(value, out: list, depth: int = 0) -> None:
+def _flatten(value, out: list, depth: int = 0, seen=None) -> None:
+    if seen is None:
+        seen = set(out)
     if depth > 4:
         return
     if isinstance(value, str):
-        if value.strip() and value not in out:
+        if value.strip() and value not in seen:
+            seen.add(value)
             out.append(value)
     elif isinstance(value, dict):
         for key in _TEXT_KEYS:
             if key in value:
-                _flatten(value[key], out, depth + 1)
+                _flatten(value[key], out, depth + 1, seen)
         for key, item in value.items():
             if key not in _TEXT_KEYS:
-                _flatten(item, out, depth + 1)
+                _flatten(item, out, depth + 1, seen)
     elif isinstance(value, (list, tuple)):
         for item in value:
-            _flatten(item, out, depth + 1)
+            _flatten(item, out, depth + 1, seen)
     elif isinstance(value, (int, float)) and not isinstance(value, bool):
         out.append(str(value))
 
@@ -128,45 +131,88 @@ class SessionSearch:
             "AND name='events'").fetchone()
         return row is not None
 
-    def sync_index(self) -> int:
-        """Index events newer than the last indexed seq. Returns count."""
-        if not self.fts5 or not self._events_table_exists():
-            return 0
-        row = self._conn.execute(
+    # Rows per sync transaction. Bodies are built before the write
+    # lock is taken; the lock covers only executemany + the
+    # last_seq upsert, so appenders are not stalled by Python work.
+    SYNC_CHUNK = 1000
+
+    def _last_indexed_seq(self, conn=None) -> int:
+        execute = (conn or self._conn).execute
+        row = execute(
             "SELECT value FROM search_index_meta WHERE key='last_seq'"
         ).fetchone()
-        last_seq = int(row["value"]) if row else 0
-        rows = self._conn.execute(
-            "SELECT seq, session_id, event_id, type, created_at, "
-            "payload_json FROM events WHERE seq > ? ORDER BY seq ASC",
-            (last_seq,)).fetchall()
-        for item in rows:
-            try:
-                payload = json.loads(item["payload_json"] or "{}")
-            except ValueError:
-                payload = {}
-            self._conn.execute(
-                "INSERT INTO events_fts (session_id, event_id, type, "
-                "created_at, body, seq) VALUES (?, ?, ?, ?, ?, ?)",
-                (item["session_id"], item["event_id"], item["type"],
-                 item["created_at"],
-                 event_search_text(item["type"], payload), item["seq"]))
-            last_seq = item["seq"]
-        if rows:
-            self._conn.execute(
-                "INSERT INTO search_index_meta (key, value) VALUES "
-                "('last_seq', ?) ON CONFLICT(key) DO UPDATE SET "
-                "value=excluded.value", (str(last_seq),))
-            self._conn.commit()
-        return len(rows)
+        return int(row["value"]) if row else 0
+
+    def sync_index(self) -> int:
+        """Index events newer than the last indexed seq. Returns count.
+
+        Chunked transactions: each chunk's FTS inserts and its
+        last_seq advance commit together, so a crash mid-sync
+        resumes from the last committed chunk with no duplicate
+        rows, and a concurrent syncer that wins a chunk makes this
+        one discard its copy and re-read instead of double-indexing.
+        (Per-statement commits made a 50k-event first sync ~50s;
+        this is the Hermes 1.0.8 faster-session-search gap.)
+        """
+        if not self.fts5 or not self._events_table_exists():
+            return 0
+        # Heal a legacy partial sync: pre-chunked code committed
+        # FTS rows per insert but wrote the marker only at the
+        # end, so a crash left index rows ahead of last_seq that
+        # a marker-trusting sync would duplicate. Rows past the
+        # marker are orphans by definition; drop them under the
+        # write lock (a concurrent syncer either already advanced
+        # the marker past its rows, or has not inserted yet).
+        with self._conn.transaction(immediate=True) as conn:
+            conn.execute(
+                "DELETE FROM events_fts WHERE seq > ?",
+                (self._last_indexed_seq(conn),))
+        total = 0
+        while True:
+            last_seq = self._last_indexed_seq()
+            rows = self._conn.execute(
+                "SELECT seq, session_id, event_id, type, created_at, "
+                "payload_json FROM events WHERE seq > ? "
+                "ORDER BY seq ASC LIMIT ?",
+                (last_seq, self.SYNC_CHUNK)).fetchall()
+            if not rows:
+                return total
+            batch = []
+            for item in rows:
+                try:
+                    payload = json.loads(item["payload_json"] or "{}")
+                except ValueError:
+                    payload = {}
+                batch.append(
+                    (item["session_id"], item["event_id"], item["type"],
+                     item["created_at"],
+                     event_search_text(item["type"], payload),
+                     item["seq"]))
+            with self._conn.transaction(immediate=True) as conn:
+                if self._last_indexed_seq(conn) != last_seq:
+                    continue  # another syncer took this chunk
+                conn.executemany(
+                    "INSERT INTO events_fts (session_id, event_id, "
+                    "type, created_at, body, seq) "
+                    "VALUES (?, ?, ?, ?, ?, ?)", batch)
+                conn.execute(
+                    "INSERT INTO search_index_meta (key, value) VALUES "
+                    "('last_seq', ?) ON CONFLICT(key) DO UPDATE SET "
+                    "value=excluded.value", (str(rows[-1]["seq"]),))
+            total += len(rows)
+            if len(rows) < self.SYNC_CHUNK:
+                return total
 
     def rebuild_index(self) -> int:
         if not self.fts5:
             return 0
-        self._conn.execute("DELETE FROM events_fts")
-        self._conn.execute(
-            "DELETE FROM search_index_meta WHERE key='last_seq'")
-        self._conn.commit()
+        # Deletes commit as one unit; the chunked re-sync that
+        # follows is crash-safe. A reader between the two sees an
+        # empty index briefly and self-heals via discovery's sync.
+        with self._conn.transaction(immediate=True) as conn:
+            conn.execute("DELETE FROM events_fts")
+            conn.execute(
+                "DELETE FROM search_index_meta WHERE key='last_seq'")
         return self.sync_index()
 
     # -- modes ----------------------------------------------------------
@@ -308,32 +354,69 @@ class SessionSearch:
         if not self._events_table_exists():
             return {"engine": self.engine, "sessions": []}
         limit = max(1, min(int(limit or 20), 200))
-        rows = self._conn.execute(
-            "SELECT session_id, COUNT(*) AS n, MIN(created_at) AS "
-            "started, MAX(created_at) AS last_at, MAX(seq) AS last_seq "
-            "FROM events GROUP BY session_id ORDER BY last_seq DESC "
-            "LIMIT ?", (limit,)).fetchall()
-        sessions = []
-        for row in rows:
-            events = self._event_rows(row["session_id"])
-            task = ""
-            status = "running"
-            for event in events:
-                payload = event["payload"]
-                if event["type"] == "session_started":
-                    task = str(payload.get("task") or task)
-                if event["type"] in ("session_finished",
-                                     "session_stopped",
-                                     "session_failed"):
-                    status = str(payload.get("status") or status)
-            sessions.append({
-                "session_id": row["session_id"],
-                "task": redact_text(task)[:200],
-                "status": status,
-                "event_count": row["n"],
-                "started_at": row["started"],
-                "last_at": row["last_at"],
-            })
+        # Page first (index-only on (session_id, seq)), then fetch
+        # only the started/terminal rows for those sessions. The
+        # old shape materialised every event of every listed
+        # session (parse + flatten + redact + snippet) to extract
+        # task and status: ~5s at 100 sessions x 500 events.
+        # Fold semantics preserved: task is the last non-empty
+        # session_started task, status the last truthy terminal
+        # status, else "running". MIN/MAX(created_at) stay
+        # created_at-based (callers may supply it), just restricted
+        # to the page.
+        with self._conn.transaction() as conn:
+            rows = conn.execute(
+                "SELECT session_id, COUNT(*) AS n, MAX(seq) AS "
+                "last_seq FROM events GROUP BY session_id "
+                "ORDER BY last_seq DESC LIMIT ?",
+                (limit,)).fetchall()
+            if not rows:
+                return {"engine": self.engine, "sessions": []}
+            ids = [row["session_id"] for row in rows]
+            # Legacy/foreign rows may carry a NULL session_id,
+            # which IN (...) never matches; cover it explicitly
+            # so browse keeps returning that session as before.
+            named = [sid for sid in ids if sid is not None]
+            clauses = []
+            if named:
+                clauses.append("session_id IN (%s)"
+                               % ",".join("?" * len(named)))
+            if len(named) != len(ids):
+                clauses.append("session_id IS NULL")
+            where = "(" + " OR ".join(clauses) + ")"
+            times = {row["session_id"]: row for row in conn.execute(
+                "SELECT session_id, MIN(created_at) AS started, "
+                "MAX(created_at) AS last_at FROM events "
+                "WHERE %s GROUP BY session_id" % where,
+                named).fetchall()}
+            details = conn.execute(
+                "SELECT session_id, type, payload_json FROM events "
+                "WHERE %s AND type IN "
+                "('session_started', 'session_finished', "
+                "'session_stopped', 'session_failed') "
+                "ORDER BY seq ASC" % where, named).fetchall()
+        folded = {sid: {"task": "", "status": "running"} for sid in ids}
+        for event in details:
+            try:
+                payload = json.loads(event["payload_json"] or "{}")
+            except ValueError:
+                payload = {}
+            if not isinstance(payload, dict):
+                payload = {}
+            entry = folded[event["session_id"]]
+            if event["type"] == "session_started":
+                entry["task"] = str(payload.get("task") or entry["task"])
+            else:
+                entry["status"] = str(
+                    payload.get("status") or entry["status"])
+        sessions = [{
+            "session_id": row["session_id"],
+            "task": redact_text(folded[row["session_id"]]["task"])[:200],
+            "status": folded[row["session_id"]]["status"],
+            "event_count": row["n"],
+            "started_at": times[row["session_id"]]["started"],
+            "last_at": times[row["session_id"]]["last_at"],
+        } for row in rows]
         return {"engine": self.engine, "sessions": sessions}
 
     def session_ids(self) -> list[str]:

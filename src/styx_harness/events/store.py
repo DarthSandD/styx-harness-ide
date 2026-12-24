@@ -11,6 +11,7 @@ same log always replays to the same dict.
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -53,12 +54,40 @@ class ShortLivedConnection:
         self.path = str(path)
 
     def _open(self):
-        conn = sqlite3.connect(self.path, timeout=30.0)
+        # isolation_level=None: autocommit, so transaction() below
+        # controls BEGIN/COMMIT explicitly and single statements
+        # still commit before the connection closes.
+        conn = sqlite3.connect(self.path, timeout=30.0,
+                               isolation_level=None)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=NORMAL")
         conn.execute("PRAGMA busy_timeout=30000")
         return conn
+
+    @contextlib.contextmanager
+    def transaction(self, immediate: bool = False):
+        """One short-lived connection holding a single transaction.
+
+        Same lifetime rules as execute() (opened, used, closed),
+        but a batch commits or rolls back as a unit instead of
+        paying an open/commit/close per statement. immediate=True
+        takes the write lock up front (BEGIN IMMEDIATE) so a
+        read-check-write sequence inside cannot race another
+        writer; keep Python work outside the block so the lock is
+        held only for the statements themselves.
+        """
+        conn = self._open()
+        try:
+            conn.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
+            try:
+                yield conn
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+            conn.execute("COMMIT")
+        finally:
+            conn.close()
 
     def execute(self, sql, params=()):
         conn = self._open()

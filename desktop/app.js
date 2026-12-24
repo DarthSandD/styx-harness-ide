@@ -942,7 +942,7 @@ async function loadMcp() {
     const data = await api("/mcp");
     const status = document.getElementById("mcp-status");
     status.textContent = (data.servers.length
-      ? data.servers.length + " server(s) registered"
+      ? data.servers.length + " server(s) registered."
       : "No MCP servers configured for this profile.")
       + (data.trusted ? " Workspace trusted."
                       : " Workspace not trusted: project/local servers do not register.")
@@ -951,21 +951,30 @@ async function loadMcp() {
     const servers = document.getElementById("mcp-servers");
     servers.innerHTML = "";
     data.servers.forEach((server) => {
-      const box = el("div", "", "event");
-      box.appendChild(el("strong", server.name
-        + "  [" + server.scope + "/" + server.transport + "]"));
-      box.appendChild(el("div", "tools: "
-        + (server.tools.join(", ") || "none")
-        + " · prompts: " + (server.prompts.join(", ") || "none")
-        + " · timeout " + server.timeout_seconds + "s"
-        + " · output cap " + server.max_output_chars
-        + (server.rate_limit_per_minute
-           ? " · rate " + server.rate_limit_per_minute + "/min" : "")
-        + (server.allow_tools.length
-           ? " · allow " + server.allow_tools.join(",") : "")
-        + (server.deny_tools.length
-           ? " · deny " + server.deny_tools.join(",") : ""),
-        "muted small"));
+      const box = el("div", "", "mcp-card");
+      const head = el("div", "", "mcp-card-head");
+      head.appendChild(el("strong", server.name));
+      head.appendChild(el("span", server.scope, "team-chip"));
+      head.appendChild(el("span", server.transport, "team-chip"));
+      box.appendChild(head);
+      const meta = [
+        ["Tools", server.tools.join(", ") || "none"],
+        ["Prompts", server.prompts.join(", ") || "none"],
+        ["Timeout", server.timeout_seconds + "s"],
+        ["Output cap", String(server.max_output_chars)],
+      ];
+      if (server.rate_limit_per_minute)
+        meta.push(["Rate", server.rate_limit_per_minute + "/min"]);
+      if (server.allow_tools.length)
+        meta.push(["Allow", server.allow_tools.join(", ")]);
+      if (server.deny_tools.length)
+        meta.push(["Deny", server.deny_tools.join(", ")]);
+      const grid = el("div", "", "mcp-meta");
+      meta.forEach(([label, value]) => {
+        grid.appendChild(el("span", label, "mcp-meta-label"));
+        grid.appendChild(el("span", value, "mcp-meta-value"));
+      });
+      box.appendChild(grid);
       servers.appendChild(box);
     });
     const prompts = document.getElementById("mcp-prompts");
@@ -978,13 +987,13 @@ async function loadMcp() {
         : "") + ": " + (prompt.description || "load and send as your message"),
     ]);
     data.prompts.forEach((prompt) => {
-      const li = el("li");
-      li.appendChild(el("strong", prompt.slash + " "));
+      const li = el("li", "", "mcp-row");
+      li.appendChild(el("code", prompt.slash, "mcp-name"));
       li.appendChild(el("span", "[mcp:" + prompt.server + "] "
         + prompt.description
         + (prompt.arguments.length
            ? " (" + prompt.arguments.map((a) => a.name + (a.required ? ", required" : ", optional")).join("; ") + ")"
-           : "")));
+           : ""), "mcp-desc"));
       const use = el("button", "Use in composer");
       use.addEventListener("click", () => {
         showPage("page-chat");
@@ -999,8 +1008,10 @@ async function loadMcp() {
     tools.innerHTML = "";
     if (!data.tools.length) tools.appendChild(el("li", "No deferred tools.", "muted"));
     data.tools.forEach((tool) => {
-      tools.appendChild(el("li", tool.server + "/" + tool.name
-        + (tool.description ? ": " + tool.description : "")));
+      const li = el("li", "", "mcp-row");
+      li.appendChild(el("code", tool.server + "/" + tool.name, "mcp-name"));
+      li.appendChild(el("span", tool.description || "", "mcp-desc"));
+      tools.appendChild(li);
     });
   } catch (e) {
     document.getElementById("mcp-status").textContent =

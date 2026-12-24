@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.53.0
+
+- Faster session search (Hermes 1.0.8 delta). The first FTS index
+  sync no longer opens a connection and commits per event: it
+  indexes in chunked transactions where each chunk's rows and the
+  last-indexed marker commit together, so a crash mid-sync resumes
+  without duplicate matches and two processes searching at once
+  cannot double-index. Measured on a synthetic 50,000-event store:
+  first sync 44.3s to 1.4s. Browse (recent sessions) no longer
+  loads every event of every listed session just to show task and
+  status; it pages by index and reads only the started/terminal
+  rows, with identical output.
+- Desktop MCP page: same 720px measure as chat instead of the
+  wide secondary-page sprawl, a Servers section heading matching
+  Prompt skills and Deferred tools, Refresh in the header row,
+  server cards with labelled meta instead of one dot-joined line,
+  and prompt/tool rows with mono names and right-aligned actions
+  that stack cleanly at narrow widths.
+
 ## 0.52.0
 
 - Resuming a compressed chat no longer loses the compaction.

@@ -427,3 +427,40 @@ body { background: color-mix(in srgb, var(--accent) 4%, var(--bg)); }
   border-color: transparent; font-weight: 600;
 }
 #settings-status:empty { display: none; }
+
+/* Stage 58 MCP page: chat measure (720px) instead of the 75rem
+   secondary-page sprawl, section hierarchy in the team grammar,
+   server cards, aligned prompt/tool rows. */
+#page-mcp .page-body { max-width:720px; box-sizing:border-box;
+  padding:32px 24px; }
+#page-mcp .page-head { display:flex; align-items:center;
+  justify-content:space-between; gap:12px; }
+#page-mcp .page-head h1 { margin:0; }
+#page-mcp .mcp-intro { max-width:65ch; }
+#page-mcp h2 { margin:28px 0 8px; color:var(--tertiary);
+  text-transform:uppercase; letter-spacing:.06em; font-size:11px; }
+#mcp-status:empty { display:none; }
+.mcp-card { border:1px solid var(--stroke); border-radius:14px;
+  background:var(--surface); padding:14px 16px; margin:12px 0;
+  box-shadow:var(--shadow-card); }
+.mcp-card-head { display:flex; align-items:center; gap:8px;
+  flex-wrap:wrap; }
+.mcp-card-head strong { font-size:15px; overflow-wrap:anywhere; }
+.mcp-meta { display:grid; grid-template-columns:96px 1fr;
+  gap:3px 12px; margin-top:10px; font-size:12px; }
+.mcp-meta-label { color:var(--tertiary); }
+.mcp-meta-value { color:var(--secondary); overflow-wrap:anywhere; }
+.mcp-list { list-style:none; padding:0; margin:0; }
+.mcp-row { display:flex; align-items:baseline; gap:12px;
+  padding:8px 0; border-bottom:1px solid var(--stroke); }
+.mcp-row:last-child { border-bottom:none; }
+.mcp-name { font-family:var(--mono); font-size:12.5px;
+  font-weight:600; overflow-wrap:anywhere; flex-shrink:0;
+  max-width:45%; }
+.mcp-desc { color:var(--secondary); flex:1; min-width:0; }
+.mcp-row button { flex-shrink:0; margin-left:auto; }
+@media (max-width:700px) {
+  .mcp-row { flex-wrap:wrap; }
+  .mcp-name { max-width:100%; }
+  .mcp-desc { flex-basis:100%; order:3; }
+}
