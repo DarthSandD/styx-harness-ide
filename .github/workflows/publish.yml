@@ -25,6 +25,24 @@ jobs:
       - name: Unit suite
         run: python -m unittest discover -s tests
       - name: Publish
-        run: npm stage publish --access public
+        run: npm publish --access public
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+      # A publish can land in npm staged approval instead of going live
+      # when the token lacks 2FA bypass. Never report success until the
+      # registry `latest` tag actually points at this version.
+      - name: Verify registry latest points at this version
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          for i in $(seq 1 30); do
+            latest="$(npm view styx-harness dist-tags.latest --prefer-online 2>/dev/null || true)"
+            echo "attempt $i: latest=$latest want=$version"
+            if [ "$latest" = "$version" ]; then
+              echo "styx-harness@$version is live as latest" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "::error::styx-harness@$version is not live as latest. It is likely waiting in npm Staged Packages for 2FA approval: https://www.npmjs.com/settings/darrenlieu/staged-packages"
+          echo "NOT LIVE: approve staged styx-harness@$version, then plain npm i -g styx-harness gets it." >> "$GITHUB_STEP_SUMMARY"
+          exit 1
