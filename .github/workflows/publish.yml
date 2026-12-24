@@ -18,7 +18,10 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - uses: actions/setup-node@v4
+      # setup-node v7+: v4 exported a placeholder NODE_AUTH_TOKEN
+      # (XXXXX-...) for the whole job when registry-url was set, and
+      # npm then skipped the OIDC exchange (ENEEDAUTH, run 51629950916).
+      - uses: actions/setup-node@v7
         with:
           node-version: "24"
           registry-url: "https://registry.npmjs.org"
@@ -38,7 +41,9 @@ jobs:
       # OIDC id-token (permissions.id-token: write above). A leftover
       # token would win over OIDC and land in staged approval instead.
       - name: Publish
-        run: npm publish --access public
+        # --loglevel verbose surfaces npm's oidc exchange lines, which
+        # are otherwise silent when trusted publishing is skipped.
+        run: npm publish --access public --loglevel verbose
       # Never report success until the registry `latest` tag actually
       # points at this version.
       - name: Verify registry latest points at this version
