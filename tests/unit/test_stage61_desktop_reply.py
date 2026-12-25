@@ -188,13 +188,14 @@ const out = {
 console.log(JSON.stringify(out));
 """
         with tempfile.NamedTemporaryFile(
-                "w", suffix=".js", delete=False) as handle:
+                "w", suffix=".js", delete=False,
+                encoding="utf-8") as handle:
             handle.write(script)
             path = handle.name
         try:
             result = subprocess.run(
                 ["node", path], capture_output=True, text=True,
-                timeout=30)
+                encoding="utf-8", timeout=30)
         finally:
             os.unlink(path)
         self.assertEqual(result.returncode, 0, result.stderr)
