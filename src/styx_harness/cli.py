@@ -5304,7 +5304,13 @@ def _ensure_utf8_stdio() -> None:
         if reconfigure is None:
             continue
         try:
-            reconfigure(encoding="utf-8", errors="replace")
+            if stream.isatty():
+                reconfigure(encoding="utf-8", errors="replace")
+            else:
+                # Redirected output keeps the caller's encoding
+                # (a parent decoding cp1252 must not get UTF-8);
+                # unencodable glyphs degrade instead of crashing.
+                reconfigure(errors="replace")
         except (ValueError, OSError):
             pass
 

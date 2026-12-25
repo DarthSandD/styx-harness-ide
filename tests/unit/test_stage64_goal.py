@@ -489,6 +489,7 @@ class ReplEndToEndTests(unittest.TestCase):
             json.dump(script, handle)
         env = dict(os.environ)
         env["PYTHONPATH"] = os.path.join(REPO, "src")
+        env["PYTHONIOENCODING"] = "utf-8"
         env["NO_COLOR"] = "1"
         env.update(env_extra or {})
         return subprocess.run(
