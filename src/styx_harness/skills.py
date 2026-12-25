@@ -13,16 +13,35 @@ clash): ~/.styx/skills, extra paths from settings (the `skills`
 key, already dropped for untrusted workspaces by settings loading),
 and <workspace>/.styx/skills when the workspace is trusted. An
 untrusted repository cannot inject skills.
+
+Revoked skills (Hermes revoked-skills list): a name on the
+operator's revocation list at <styx home>/revoked-skills.json is
+blocked at discovery from every source, so deleting the skill
+directory is not the only remedy and a reinstall, a project copy,
+or a curator restore cannot silently bring a revoked skill back.
+Matching is case-insensitive so a rename cannot dodge the list.
+The list is a deny list, so a corrupt or unreadable file fails
+closed: every discovered skill is blocked with a loud warning and
+the file is left in place for repair, never quarantined-and-emptied
+the way a data store would be, because starting empty here would
+un-revoke everything. Manage it with `styx skills revoke`,
+`styx skills unrevoke`, and `styx skills revoked`.
 """
 
 from __future__ import annotations
 
+import contextlib
+import json
 import os
 import re
+import time
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 
 MAX_SKILL_BODY_CHARS = 30000
 MAX_INDEX_DESCRIPTION_CHARS = 200
+REVOKED_FILENAME = "revoked-skills.json"
+MAX_REVOKE_REASON_CHARS = 300
 
 _FRONTMATTER_RE = re.compile(r"\A---\s*\n(.*?)\n---\s*\n?", re.DOTALL)
 
@@ -120,11 +139,180 @@ def _discover_in(root: str, source: str, into: dict, warnings: list) -> None:
                            declared_tools=declared)
 
 
+def revoked_path(styx_home_dir_path: str) -> str:
+    return os.path.join(styx_home_dir_path, REVOKED_FILENAME)
+
+
+def _normalize_revoked(raw) -> dict | None:
+    """Normalize hand-editable shapes to {lower-name: entry}.
+
+    Accepted: {"revoked": [entry, ...]}, a bare list, entries as
+    plain name strings or {"name", "reason", "revoked_at"} dicts.
+    Anything else returns None (corrupt: caller fails closed).
+    """
+    if isinstance(raw, dict):
+        raw = raw.get("revoked")
+    if not isinstance(raw, list):
+        return None
+    entries: dict[str, dict] = {}
+    for item in raw:
+        if isinstance(item, str):
+            item = {"name": item}
+        if not isinstance(item, dict):
+            return None
+        if not isinstance(item.get("name"), str):
+            return None
+        name = item["name"].strip()
+        if not name:
+            return None
+        for key in ("reason", "revoked_at"):
+            if item.get(key) is not None and \
+                    not isinstance(item.get(key), str):
+                return None
+        entries[name.casefold()] = {
+            "name": name,
+            "reason": str(item.get("reason") or "")[
+                :MAX_REVOKE_REASON_CHARS],
+            "revoked_at": str(item.get("revoked_at") or ""),
+        }
+    return entries
+
+
+def load_revoked(styx_home_dir_path: str) -> tuple[dict, str]:
+    """(entries by lower-cased name, error). Missing file is empty.
+
+    A present but corrupt/unreadable file returns an error and no
+    entries; discovery then blocks every skill (fail closed).
+    """
+    path = revoked_path(styx_home_dir_path)
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            raw = json.load(handle)
+    except FileNotFoundError:
+        return {}, ""
+    except (OSError, ValueError) as exc:
+        return {}, "revoked-skills list %s is unreadable (%s)" % (
+            path, exc)
+    entries = _normalize_revoked(raw)
+    if entries is None:
+        return {}, ("revoked-skills list %s has an unexpected shape"
+                    % path)
+    return entries, ""
+
+
+def _save_revoked(styx_home_dir_path: str, entries: dict) -> str:
+    from styx_harness.jsonfile import atomic_write_json
+
+    path = revoked_path(styx_home_dir_path)
+    ordered = [entries[key] for key in sorted(entries)]
+    atomic_write_json(path, {"revoked": ordered})
+    return path
+
+
+@contextlib.contextmanager
+def _revoked_lock(styx_home_dir_path: str):
+    """Sidecar lock so concurrent revoke/unrevoke cannot lose an
+    entry to a load-modify-save race (atomic replace alone only
+    prevents corruption). Stale locks are stolen by age."""
+    os.makedirs(styx_home_dir_path, exist_ok=True)
+    lock_path = revoked_path(styx_home_dir_path) + ".lock"
+    deadline = time.monotonic() + 10.0
+    fd = None
+    while fd is None:
+        try:
+            fd = os.open(lock_path,
+                         os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            try:
+                age = time.time() - os.path.getmtime(lock_path)
+            except OSError:
+                age = 0.0
+            if age > 30.0:
+                with contextlib.suppress(OSError):
+                    os.remove(lock_path)
+                continue
+            if time.monotonic() > deadline:
+                raise ValueError(
+                    "revoked-skills list is locked by another "
+                    "process (%s); retry shortly" % lock_path)
+            time.sleep(0.02)
+    try:
+        yield
+    finally:
+        os.close(fd)
+        with contextlib.suppress(OSError):
+            os.remove(lock_path)
+
+
+def _load_for_write(styx_home_dir_path: str) -> dict:
+    entries, error = load_revoked(styx_home_dir_path)
+    if error:
+        raise ValueError(
+            "%s; fix or remove that file first, refusing to "
+            "overwrite it and lose the other revocations" % error)
+    return entries
+
+
+def revoke_skill(styx_home_dir_path: str, name: str,
+                 reason: str = "") -> dict:
+    """Add/refresh a revocation. Refuses to overwrite a corrupt
+    list, since that would silently un-revoke its other entries.
+    Re-revoking without a reason keeps the previous reason."""
+    name = (name or "").strip()
+    if not name:
+        raise ValueError("revoke needs a skill name")
+    with _revoked_lock(styx_home_dir_path):
+        entries = _load_for_write(styx_home_dir_path)
+        previous = entries.get(name.casefold()) or {}
+        entry = {
+            "name": name,
+            "reason": ((reason or "").strip()
+                       or previous.get("reason", ""))[
+                           :MAX_REVOKE_REASON_CHARS],
+            "revoked_at": datetime.now(timezone.utc).strftime(
+                "%Y-%m-%dT%H:%M:%SZ"),
+        }
+        entries[name.casefold()] = entry
+        _save_revoked(styx_home_dir_path, entries)
+        return entry
+
+
+def unrevoke_skill(styx_home_dir_path: str, name: str) -> bool:
+    """Remove a revocation; False when the name was not revoked."""
+    name = (name or "").strip()
+    if not name:
+        raise ValueError("unrevoke needs a skill name")
+    with _revoked_lock(styx_home_dir_path):
+        entries = _load_for_write(styx_home_dir_path)
+        if entries.pop(name.casefold(), None) is None:
+            return False
+        _save_revoked(styx_home_dir_path, entries)
+        return True
+
+
+def revoked_entry(styx_home_dir_path: str, name: str):
+    """Live revocation entry for name, or None. Raises ValueError
+    when the deny list is corrupt (callers must fail closed)."""
+    entries, error = load_revoked(styx_home_dir_path)
+    if error:
+        raise ValueError(error)
+    return entries.get((name or "").strip().casefold())
+
+
 class SkillLibrary:
-    def __init__(self, skills: dict, warnings: list):
+    def __init__(self, skills: dict, warnings: list,
+                 revoked: dict | None = None,
+                 revoked_error: str = "", home: str = ""):
         self.skills = skills
         self.warnings = warnings
+        self.revoked = revoked or {}
+        self.revoked_error = revoked_error
+        self.home = home
         self.loaded_names: list[str] = []
+
+    def revoked_names(self) -> list[str]:
+        return sorted(entry["name"]
+                      for entry in self.revoked.values())
 
     @classmethod
     def discover(cls, workspace, trusted: bool, user_home=None,
@@ -134,8 +322,8 @@ class SkillLibrary:
         workspace = os.path.abspath(os.path.expanduser(str(workspace)))
         skills: dict[str, Skill] = {}
         warnings: list[str] = []
-        _discover_in(os.path.join(
-            styx_home_dir(user_home, styx_home), "skills"), "user",
+        home = styx_home_dir(user_home, styx_home)
+        _discover_in(os.path.join(home, "skills"), "user",
                      skills, warnings)
         for extra in extra_paths or []:
             _discover_in(os.path.abspath(os.path.expanduser(str(extra))),
@@ -148,7 +336,34 @@ class SkillLibrary:
                 warnings.append(
                     "Skipped project skills at %s: workspace is not "
                     "trusted." % project_dir)
-        return cls(skills, warnings)
+        revoked, revoked_error = load_revoked(home)
+        if revoked_error:
+            # Deny list unreadable: fail closed, block everything
+            # rather than guess which names were revoked.
+            if skills:
+                warnings.append(
+                    "Blocked all %d discovered skill(s): %s. Fix "
+                    "or remove that file to re-enable skills."
+                    % (len(skills), revoked_error))
+            else:
+                warnings.append(
+                    "%s. Fix or remove that file to re-enable "
+                    "skills." % revoked_error)
+            skills = {}
+        elif revoked:
+            for name in sorted(skills):
+                entry = revoked.get(name.casefold())
+                if entry is None:
+                    continue
+                reason = (" (%s)" % entry["reason"]
+                          if entry["reason"] else "")
+                warnings.append(
+                    "Blocked revoked skill %r from %s%s; unrevoke "
+                    "with: styx skills unrevoke %s"
+                    % (name, skills[name].source, reason, name))
+                del skills[name]
+        return cls(skills, warnings, revoked=revoked,
+                   revoked_error=revoked_error, home=home)
 
     def names(self) -> list[str]:
         return sorted(self.skills)
@@ -167,7 +382,24 @@ class SkillLibrary:
         return "\n".join(lines)
 
     def invoke(self, name: str) -> str:
-        skill = self.skills.get((name or "").strip())
+        wanted = (name or "").strip()
+        if self.home:
+            # Re-read the deny list at load time: revoking a skill
+            # in another terminal must stop a live session from
+            # loading it, not only the next session.
+            self.revoked, self.revoked_error = load_revoked(self.home)
+        entry = self.revoked.get(wanted.casefold())
+        if entry is not None:
+            reason = (": %s" % entry["reason"]
+                      if entry["reason"] else "")
+            raise ValueError(
+                "skill %r is revoked%s; unrevoke with: "
+                "styx skills unrevoke %s"
+                % (entry["name"], reason, entry["name"]))
+        if self.revoked_error:
+            raise ValueError(
+                "skills are blocked: %s" % self.revoked_error)
+        skill = self.skills.get(wanted)
         if skill is None:
             raise ValueError(
                 "unknown skill %r; available: %s"

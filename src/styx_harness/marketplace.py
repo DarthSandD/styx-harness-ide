@@ -1133,6 +1133,20 @@ def install_entry(entry: CatalogEntry, profile_home: str,
                   trusted_publishers=(), force: bool = False,
                   opener=None) -> dict:
     """Install one entry after exact approval. See module docstring."""
+    if entry.kind == "skill":
+        from styx_harness.skills import revoked_entry
+
+        try:
+            revoked = revoked_entry(profile_home, entry.name)
+        except ValueError as exc:
+            raise MarketplaceError(str(exc))
+        if revoked is not None:
+            raise MarketplaceError(
+                "skill %r is revoked%s; refusing to install it. "
+                "Unrevoke first: styx skills unrevoke %s"
+                % (revoked["name"],
+                   " (%s)" % revoked["reason"]
+                   if revoked["reason"] else "", revoked["name"]))
     plan = plan_install(entry, profile_home,
                         trusted_sources=trusted_sources,
                         trusted_publishers=trusted_publishers,

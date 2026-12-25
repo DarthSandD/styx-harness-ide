@@ -812,9 +812,26 @@ class LearningStore:
             "target": name,
         })
 
+    def _check_not_revoked(self, name: str, verb: str) -> None:
+        """Refuse writes that would resurrect a revoked skill."""
+        from styx_harness.settings import styx_home_dir
+        from styx_harness.skills import revoked_entry
+
+        home = styx_home_dir(self.user_home, self.styx_home)
+        entry = revoked_entry(home, name)
+        if entry is not None:
+            raise ValueError(
+                "skill %r is revoked%s; refusing to %s it. "
+                "Unrevoke first: styx skills unrevoke %s"
+                % (entry["name"],
+                   " (%s)" % entry["reason"]
+                   if entry["reason"] else "", verb, entry["name"]))
+
     def _approve_skill(self, entry: dict, actor: str) -> dict:
         name = entry["skill_name"]
         action = entry["action"]
+        if action != "archive":
+            self._check_not_revoked(name, "approve changes to")
         path = self.skill_path(name)
         payload = entry.get("payload") or {}
         if action == "support_file":
@@ -1006,6 +1023,7 @@ class LearningStore:
 
     def restore_skill(self, name: str, actor: str = "human") -> dict:
         """Restore an archived skill. Archived means moved, not deleted."""
+        self._check_not_revoked(name, "restore")
         archived = self.archived_skill_path(name)
         content = self._read_text(archived)
         if not content:
@@ -1136,7 +1154,18 @@ class LearningStore:
     def _propose_consolidations(self, actor: str = "curator") -> list[dict]:
         """Opt-in merge proposals for similar skill pairs. Inbox only."""
         proposals = []
-        names = self.user_skill_names()
+        # Revoked skills never enter consolidation: merging one
+        # into a loadable skill would move its instructions under
+        # a name the deny list does not block.
+        from styx_harness.settings import styx_home_dir
+        from styx_harness.skills import load_revoked
+
+        revoked, revoked_error = load_revoked(
+            styx_home_dir(self.user_home, self.styx_home))
+        if revoked_error:
+            return proposals
+        names = [name for name in self.user_skill_names()
+                 if name.casefold() not in revoked]
         bodies = {}
         for name in names:
             text = self._read_text(self.skill_path(name))

@@ -1,0 +1,18 @@
+$ styx skills list
+bad  [user] unsafe helper (state active, invoked 0, success 0, failure 0)
+good  [user] safe helper (state active, invoked 0, success 0, failure 0)
+$ styx skills revoke bad --reason exfiltrates keys
+Revoked skill bad (exfiltrates keys); it will not load from any source until unrevoked.
+$ styx skills list
+Warning: Blocked revoked skill 'bad' from user (exfiltrates keys); unrevoke with: styx skills unrevoke bad
+good  [user] safe helper (state active, invoked 0, success 0, failure 0)
+bad  [revoked] blocked from loading (exfiltrates keys); unrevoke with: styx skills unrevoke bad
+$ styx skills show bad
+Warning: Blocked revoked skill 'bad' from user (exfiltrates keys); unrevoke with: styx skills unrevoke bad
+Styx: skill 'bad' is revoked: exfiltrates keys; unrevoke with: styx skills unrevoke bad
+exit=1
+$ styx skills revoked
+bad  [revoked 2026-12-25T13:41:59Z] exfiltrates keys
+$ corrupt the deny list, then list (fail closed)
+Warning: Blocked all 2 discovered skill(s): revoked-skills list /tmp/styx63/home/revoked-skills.json is unreadable (Expecting property name enclosed in double quotes: line 1 column 2 (char 1)). Fix or remove that file to re-enable skills.
+no skills discovered

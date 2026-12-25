@@ -2600,6 +2600,55 @@ def cmd_skills(args) -> int:
     config = load_config(args)
     store = _learning_store(config)
     action = args.action
+    if action in ("revoke", "unrevoke", "revoked"):
+        from styx_harness.settings import styx_home_dir
+        from styx_harness.skills import (load_revoked, revoke_skill,
+                                         unrevoke_skill)
+
+        home = styx_home_dir(styx_home=config.styx_home or None)
+        try:
+            if action == "revoked":
+                entries, error = load_revoked(home)
+                if error:
+                    print("Styx: %s; all skills are blocked until "
+                          "it is fixed or removed." % error,
+                          file=sys.stderr)
+                    return 1
+                if not entries:
+                    print("no revoked skills")
+                    return 0
+                for key in sorted(entries):
+                    entry = entries[key]
+                    print("%s  [revoked%s]%s"
+                          % (entry["name"],
+                             " " + entry["revoked_at"]
+                             if entry["revoked_at"] else "",
+                             " " + entry["reason"]
+                             if entry["reason"] else ""))
+                return 0
+            if not args.name:
+                print("skills %s needs a skill name" % action,
+                      file=sys.stderr)
+                return 2
+            if action == "revoke":
+                entry = revoke_skill(
+                    home, args.name,
+                    reason=getattr(args, "reason", "") or "")
+                print("Revoked skill %s%s; it will not load from "
+                      "any source until unrevoked."
+                      % (entry["name"],
+                         " (%s)" % entry["reason"]
+                         if entry["reason"] else ""))
+                return 0
+            if unrevoke_skill(home, args.name):
+                print("Unrevoked skill %s; it can load again."
+                      % args.name)
+                return 0
+            print("Skill %s was not revoked." % args.name)
+            return 0
+        except (ValueError, OSError) as exc:
+            print("Styx: %s" % exc, file=sys.stderr)
+            return 1
     if action in ("propose", "inbox", "approve", "reject", "rollback",
                   "pin", "unpin", "restore"):
         from styx_harness.learning import render_inbox, render_proposal
@@ -2697,9 +2746,14 @@ def cmd_skills(args) -> int:
             print("Warning: %s" % warning, file=sys.stderr)
         if action == "list":
             telemetry = store.telemetry()["skills"]
+            if engine.skills.revoked_error:
+                print("all skills blocked: %s"
+                      % engine.skills.revoked_error)
             if not engine.skills.skills \
                     and not engine.mcp.prompt_index() \
-                    and not store.archived_skill_names():
+                    and not store.archived_skill_names() \
+                    and not engine.skills.revoked \
+                    and not engine.skills.revoked_error:
                 print("no skills discovered")
                 return 0
             for name in engine.skills.names():
@@ -2721,8 +2775,20 @@ def cmd_skills(args) -> int:
                       % (server, prompt, server, description[:100],
                          server, prompt))
             for name in store.archived_skill_names():
-                print("%s  [archived] restorable with: "
-                      "styx skills restore %s" % (name, name))
+                if name.casefold() in engine.skills.revoked:
+                    print("%s  [archived+revoked] restore refused "
+                          "until unrevoked: styx skills unrevoke %s"
+                          % (name, name))
+                else:
+                    print("%s  [archived] restorable with: "
+                          "styx skills restore %s" % (name, name))
+            for name in engine.skills.revoked_names():
+                entry = engine.skills.revoked[name.casefold()]
+                print("%s  [revoked] blocked from loading%s; "
+                      "unrevoke with: styx skills unrevoke %s"
+                      % (name,
+                         " (%s)" % entry["reason"]
+                         if entry["reason"] else "", name))
             return 0
         if action == "show":
             try:
@@ -4545,7 +4611,10 @@ def build_parser() -> argparse.ArgumentParser:
     skills_p.add_argument(
         "action",
         choices=["list", "show", "propose", "inbox", "approve",
-                 "reject", "rollback", "pin", "unpin", "restore"])
+                 "reject", "rollback", "pin", "unpin", "restore",
+                 "revoke", "unrevoke", "revoked"])
+    skills_p.add_argument("--reason", default="",
+                          help="revocation reason for skills revoke")
     skills_p.add_argument("name", nargs="?", default="",
                           help="skill name or proposal id")
     skills_p.add_argument("--action", dest="skill_action", default="",

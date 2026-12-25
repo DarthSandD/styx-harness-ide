@@ -950,6 +950,10 @@ class Handler(BaseHTTPRequestHandler):
             })
         return {"skills": skills,
                 "archived": store.archived_skill_names(),
+                "revoked": [
+                    library.revoked[name.casefold()]
+                    for name in library.revoked_names()],
+                "revoked_error": library.revoked_error,
                 "warnings": library.warnings}
 
     # -- routing -----------------------------------------------------

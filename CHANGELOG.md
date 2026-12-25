@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.59.0
+
+- Revoked-skills list (Hermes v1.1.0 delta). A name on the
+  operator's revocation list (`<styx home>/revoked-skills.json`,
+  managed with `styx skills revoke <name> [--reason ...]`,
+  `styx skills unrevoke <name>`, `styx skills revoked`) is
+  blocked at discovery from every source (user, settings,
+  trusted project), case-insensitively, so a reinstall, a
+  project copy, or a curator restore cannot silently bring a
+  revoked skill back; `skills list` and the desktop skills
+  payload show revoked entries with their reason, and invoking
+  one explains the revocation instead of "unknown skill". The
+  list is a deny list, so a corrupt or unreadable file fails
+  closed: all discovered skills are blocked with a loud warning
+  and the file is left in place for repair, and revoke/unrevoke
+  refuse to overwrite it (starting empty would un-revoke
+  everything). Hand-edited shapes (bare list, plain name strings)
+  are accepted, malformed entries fail closed instead of being
+  coerced, and writes are atomic under a sidecar lock so
+  concurrent revoke/unrevoke cannot lose an entry. Enforcement
+  is live, not just at discovery: invoking a skill re-reads the
+  list, so revoking in another terminal stops a running session
+  from loading it. Writes that would resurrect a revoked skill
+  refuse instead of succeeding silently: curator restore,
+  proposal approval, marketplace install, and consolidation
+  proposals never include a revoked skill.
+
 ## 0.58.0
 
 - Stability stage: five reproduced data-loss defects, no new
