@@ -154,6 +154,91 @@ def _current_effort(state) -> str:
     return normalize_effort(state.settings.get("effort", "")) or ""
 
 
+def _goal_payload(state, session_id: str = ""):
+    """Public /goal state for the active (or named) session."""
+    from styx_harness.goal_loop import public_state
+
+    session_id = session_id or state.active_session_id
+    if not session_id:
+        return None
+    # The session record is the durable copy: control commands
+    # and the loop both save every change there, while a stale
+    # runtime session would resurrect a cleared goal here.
+    try:
+        record = SessionManager(_data_dir(state)).load(session_id)
+    except Exception:
+        runtime = state.task_runtime
+        if runtime is not None and \
+                str(runtime.session.get("id") or "") == session_id:
+            return public_state(runtime.session.get("goal_loop"))
+        return None
+    return public_state(record.get("goal_loop"))
+
+
+def _redacted_goal_state(goal):
+    """Public goal state with text redacted, for event payloads.
+
+    Bus events claim redacted: True, so goal/subgoal/reason text
+    in a goal.* payload passes the same redactor as other event
+    fields. Direct HTTP responses and the overview keep the
+    user's own goal text verbatim.
+    """
+    if not goal:
+        return goal
+    redacted = dict(goal)
+    for key in ("goal", "last_reason"):
+        if isinstance(redacted.get(key), str):
+            redacted[key] = redact_text(redacted[key])
+    if isinstance(redacted.get("subgoals"), list):
+        redacted["subgoals"] = [
+            redact_text(str(item))
+            for item in redacted["subgoals"]]
+    return redacted
+
+
+def _goal_settings(state):
+    """(budget cap, judge model) for the /goal loop, desktop.
+
+    Same layering as the REPL: settings scopes (user, then
+    trusted project/local; untrusted workspaces cannot set these
+    keys) as the base, environment over them, then the desktop's
+    own settings on top. Settings trouble never blocks a task.
+    """
+    from styx_harness.config import apply_config_dict
+    from styx_harness.goal_loop import resolve_budget
+
+    config = StyxConfig()
+    try:
+        from styx_harness.settings import load_settings
+
+        loaded = load_settings(
+            state.workspace.root,
+            styx_home=_profile(state).home)
+        values = {key: loaded.values[key] for key in
+                  ("goal_max_turns", "goal_judge_model", "goals")
+                  if key in loaded.values}
+        if values:
+            apply_config_dict(config, values)
+    except Exception:
+        pass
+    env_config = StyxConfig.from_env()
+    if os.environ.get("STYX_GOAL_MAX_TURNS"):
+        config.goal_max_turns = env_config.goal_max_turns
+    if os.environ.get("STYX_GOAL_JUDGE_MODEL"):
+        config.goal_judge_model = env_config.goal_judge_model
+    settings = state.settings or {}
+    if "goal_max_turns" in settings:
+        config.goal_max_turns = settings["goal_max_turns"]
+    if "goal_judge_model" in settings:
+        config.goal_judge_model = str(
+            settings["goal_judge_model"] or "")
+    goals_section = settings.get("goals")
+    if isinstance(goals_section, dict):
+        apply_config_dict(config, {"goals": goals_section})
+    return (resolve_budget(config.goal_max_turns),
+            str(config.goal_judge_model or ""))
+
+
 def _learning_store(state):
     from styx_harness.learning import LearningStore
 
@@ -601,6 +686,8 @@ class Handler(BaseHTTPRequestHandler):
         config.auto_approve_high = False
         config.permission_mode = permission_mode
         config.effort = normalize_effort(effort) or ""
+        (config.goal_max_turns,
+         config.goal_judge_model) = _goal_settings(state)
         config.profile = profile.name
         config.styx_home = profile.home
         # Continuation mirrors CLI `sessions resume`: load the
@@ -828,6 +915,91 @@ class Handler(BaseHTTPRequestHandler):
             result = {"status": "failed",
                       "summary": redact_text(str(exc)),
                       "session_id": session["id"]}
+        # Stage 64 /goal loop, in this same task thread: judge a
+        # live standing goal after the turn and auto-continue
+        # while unmet. A needs_user goal parks until the user's
+        # next composer turn, then judging resumes here. Cancel
+        # pauses the loop instead of judging a stopped turn:
+        # should_stop polls runtime.cancelled before judging,
+        # after judging, and before each continuation, so a
+        # cancel landing during the judge call stops the loop
+        # before another run() can reset the cancelled flag.
+        from styx_harness.goal_loop import (
+            GoalJudgeError, GoalLoop, GoalTurnFailed, judge_goal,
+            public_state)
+
+        def goal_notify(text):
+            state.bus.emit(
+                "goal.updated", session_id=session["id"],
+                payload={"message": redact_text(text),
+                         "goal": _redacted_goal_state(public_state(
+                             runtime.session.get("goal_loop")))})
+
+        loop = GoalLoop(
+            runtime.session,
+            save=lambda: SessionManager(
+                _data_dir(state)).save(runtime.session),
+            emit=lambda kind, payload: state.bus.emit(
+                kind, session_id=session["id"], payload=payload),
+            notify=goal_notify)
+        if result.get("status") == "finished":
+            last_messages = [result.get("messages")]
+
+            def goal_run_turn(continuation):
+                if runtime.cancelled:
+                    raise KeyboardInterrupt
+                turn_result = runtime.run(
+                    task=continuation,
+                    messages=last_messages[0])
+                last_messages[0] = turn_result.get("messages")
+                if turn_result.get("status") in (
+                        "cancelled", "stopped"):
+                    raise KeyboardInterrupt
+                if turn_result.get("status") != "finished":
+                    # A failed continuation surfaces as a failure,
+                    # never masked as an interrupt.
+                    raise GoalTurnFailed(turn_result)
+                return turn_result
+
+            def goal_judge(goal_state, latest):
+                provider, model_name, error = \
+                    runtime.goal_judge_provider()
+                if error:
+                    raise GoalJudgeError(error)
+                return judge_goal(provider, model_name,
+                                  goal_state, latest)
+
+            try:
+                result = loop.run_after_turn(
+                    result, goal_run_turn, goal_judge,
+                    should_stop=lambda: bool(runtime.cancelled))
+            except KeyboardInterrupt:
+                # Cancel during judging/continuation: the loop
+                # already paused itself; the task result is the
+                # cancel, not the last finished turn.
+                result = {"status": "cancelled",
+                          "summary": "cancelled by user",
+                          "session_id": session["id"],
+                          "messages": last_messages[0]}
+            except Exception as exc:
+                state.bus.emit(
+                    "goal.updated", session_id=session["id"],
+                    payload={"message":
+                             "Goal loop stopped: %s"
+                             % redact_text(str(exc))})
+        elif result.get("status") in ("cancelled", "stopped"):
+            if loop.state and loop.state["state"] in (
+                    "active", "needs_user"):
+                loop.pause_for_interrupt()
+        elif loop.state and loop.state["state"] in (
+                "active", "needs_user"):
+            # A failed first turn is never judged either:
+            # run_after_turn's status gate pauses the goal
+            # naming the status, without calling run/judge.
+            loop.run_after_turn(
+                result,
+                lambda _task: result,
+                lambda _state, _latest: {})
         state.current_task = {"status": result.get("status", "finished"), "session_id": session["id"], "task": task,
                               "continued": previous is not None,
                               "report": result.get("report", ""), "summary": result.get("summary", ""),
@@ -879,6 +1051,7 @@ class Handler(BaseHTTPRequestHandler):
             "effort": _current_effort(state),
             "profile": state.profile_name,
             "active_session_id": state.active_session_id,
+            "goal": _goal_payload(state),
             "task": state.current_task,
             "context": context, "cost": cost,
             "inbox_pending": len(store.pending()),
@@ -1455,7 +1628,15 @@ class Handler(BaseHTTPRequestHandler):
                                     "event_cursor":
                                         state.bus.cursor()})
             if path == "/api/task/start":
-                if state.current_task.get("status") == "running":
+                # Thread liveness, not just the status flag: a
+                # cancelled task whose thread is still winding
+                # down (e.g. inside a /goal judge call) must not
+                # let a second task start on the same session and
+                # race its saves.
+                if state.current_task.get("status") == "running" \
+                        or (state.current_task.get("cancelling")
+                            and state.task_thread is not None
+                            and state.task_thread.is_alive()):
                     return _send(self, {"error": "a task is already running"}, 409)
                 task = data.get("task", "").strip()
                 if not task:
@@ -1490,6 +1671,83 @@ class Handler(BaseHTTPRequestHandler):
                     except Exception:
                         return _send(self, {"error": "session not found: "
                                             + continue_id}, 404)
+                # Stage 64 /goal in the composer: same core module
+                # as the REPL. Control commands apply to the
+                # session record and start no task; set/resume
+                # rewrite the task to the kickoff/continuation
+                # turn and fall through, and _task_runner judges
+                # and auto-continues in its task thread. Pause
+                # while a task runs is refused by the running
+                # check above; cancelling the task pauses the
+                # loop instead.
+                goal_message = ""
+                if task == "/goal" or task.startswith("/goal "):
+                    from styx_harness.goal_loop import (
+                        GoalLoop, parse_goal_command, public_state)
+
+                    try:
+                        action, argument = parse_goal_command(
+                            task[len("/goal"):])
+                    except ValueError as exc:
+                        return _send(self, {"error": "goal: %s" % exc},
+                                     400)
+                    manager = SessionManager(_data_dir(state))
+                    record = None
+                    if continue_id:
+                        record = manager.load(continue_id)
+                    elif action == "set":
+                        record = manager.new_session(
+                            "goal: %s" % str(argument)[:80])
+                        continue_id = record["id"]
+                    if record is None:
+                        return _send(self, {
+                            "started": False,
+                            "goal_message":
+                                "No goal set. Set one with "
+                                "/goal <text>.",
+                            "goal": None, "session_id": ""})
+                    loop = GoalLoop(
+                        record,
+                        save=lambda: manager.save(record),
+                        emit=lambda kind, payload: state.bus.emit(
+                            kind, session_id=record["id"],
+                            payload=payload))
+                    try:
+                        goal_message, kickoff = loop.apply(
+                            action, argument,
+                            budget=_goal_settings(state)[0])
+                    except ValueError as exc:
+                        return _send(self, {"error": "goal: %s" % exc},
+                                     400)
+                    runtime = state.task_runtime
+                    if runtime is not None and str(
+                            runtime.session.get("id") or "") == \
+                            record["id"]:
+                        if "goal_loop" in record:
+                            runtime.session["goal_loop"] = \
+                                record["goal_loop"]
+                        else:
+                            runtime.session.pop("goal_loop", None)
+                    # The goal's session is the active one now,
+                    # control commands included, so the overview
+                    # and status bar show this goal, not a stale
+                    # session's.
+                    _set_active_session(state, record["id"])
+                    state.bus.emit(
+                        "goal.updated", session_id=record["id"],
+                        payload={"message":
+                                 redact_text(goal_message),
+                                 "goal": _redacted_goal_state(
+                                     public_state(
+                                         record.get("goal_loop")))})
+                    if kickoff is None:
+                        return _send(self, {
+                            "started": False,
+                            "goal_message": goal_message,
+                            "goal": public_state(
+                                record.get("goal_loop")),
+                            "session_id": record["id"]})
+                    task = kickoff
                 provider = str(data.get("provider")
                                or state.settings.get(
                                    "provider", "mock")).strip().lower()
@@ -1555,6 +1813,9 @@ class Handler(BaseHTTPRequestHandler):
                 state.task_thread = thread
                 thread.start()
                 return _send(self, {"started": True, "task": task,
+                                    "goal_message": goal_message,
+                                    "goal": _goal_payload(
+                                        state, continue_id),
                                     "mcp_prompt": mcp_prompt,
                                     "provider": provider, "model": model,
                                     "effort": effort,
@@ -1563,11 +1824,26 @@ class Handler(BaseHTTPRequestHandler):
                                     "continued": bool(continue_id), "images": len(images),
                                     "session_id": continue_id})
             if path == "/api/task/cancel":
-                if state.task_runtime is not None:
-                    state.task_runtime.cancelled = True
+                runtime = state.task_runtime
+                if runtime is not None:
+                    cancel = getattr(runtime, "cancel", None)
+                    if callable(cancel):
+                        cancel()
+                    else:
+                        runtime.cancelled = True
                 for approval in list(state.pending_approvals.values()):
                     approval["queue"].put("cancel")
-                state.current_task["status"] = "cancelled"
+                # Responsive, but honest: while the task thread
+                # is still alive (a provider or /goal judge call
+                # in flight) the task stays "running" with a
+                # cancelling marker, so no second task can start
+                # on the session until the thread actually exits
+                # and writes the terminal status itself.
+                if state.task_thread is not None \
+                        and state.task_thread.is_alive():
+                    state.current_task["cancelling"] = True
+                else:
+                    state.current_task["status"] = "cancelled"
                 state.bus.emit("task.cancelled", payload={})
                 return _send(self, {"cancelled": True})
             if path.startswith("/api/approvals/"):

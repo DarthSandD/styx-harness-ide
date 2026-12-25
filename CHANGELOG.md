@@ -1,5 +1,46 @@
 # Changelog
 
+## 0.60.0
+
+- Persistent `/goal` loop (Hermes v1.1.x semantics). `/goal
+  <text>` sets a standing goal for the session and kicks off the
+  first turn immediately; after each turn a lightweight judge
+  model checks the goal and subgoal criteria against the latest
+  response and recorded progress, and a `continue` verdict feeds
+  a labelled continuation prompt back into the same session
+  automatically (`↻ Continuing toward goal (n/250): ...`) until
+  the judge says done (`✓ Goal achieved: ...`), needs the user
+  (the loop parks and the next reply turn resumes judging), is
+  blocked, or the turn budget runs out (`⏸ Goal paused — n/250
+  turns used...`). `/goal pause`, `/goal resume [N]` (bare keeps
+  used/remaining and renews an exhausted budget; N starts a fresh
+  round of N turns, capped at the configured `goal_max_turns`
+  maximum), `/goal clear`, `/goal status`/`show`,
+  `/goal add <criterion>`, `/goal subgoals`, and `/goal remove
+  <N|all>` manage it without restarting; `/goal -- <text>` sets a
+  goal starting with a control word. The default budget is 250
+  continuation turns (`goal_max_turns` or `goals.max_turns` in
+  settings, `STYX_GOAL_MAX_TURNS`; `goal_judge_model` /
+  `STYX_GOAL_JUDGE_MODEL` names the judge model on the session
+  route), and both keys are blocked from untrusted workspace
+  settings so a repo cannot raise the budget or pick the judge.
+  The budget counts continuation turns only: the kickoff turn
+  that `/goal <text>` starts immediately is not counted against
+  it. Goal, subgoals, counters, and progress notes persist in the
+  session record, so they survive resume/--continue and two
+  sessions never share a goal. A judge failure or unparseable
+  verdict pauses the loop with a plain message, never loops
+  forever and never marks the goal achieved; interrupting a goal
+  turn pauses it too. The status line shows a compact `goal
+  n/250` indicator while a goal is live or parked. Desktop: the
+  composer accepts the same `/goal` commands, the overview
+  payload carries the goal state, goal lines render in the
+  transcript and status bar, and the continuation loop runs in
+  the existing task thread; pausing from the composer while a
+  task runs is refused (cancel the task instead, which pauses
+  the loop). Not in this stage: `/goal gate`, `/goal wait` /
+  `unwait`, `/goal draft`, and a desktop Continue button.
+
 ## 0.59.0
 
 - Revoked-skills list (Hermes v1.1.0 delta). A name on the

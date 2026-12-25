@@ -502,7 +502,11 @@ async function loadStatus() {
     document.getElementById("status-left").textContent =
       (s.provider || "mock") + "/" + (s.model || "default") +
       (s.task && s.task.status === "running" ? " - running" : " - ready");
-    document.getElementById("status-mode").textContent = "mode " + s.permission_mode;
+    document.getElementById("status-mode").textContent = "mode " + s.permission_mode +
+      (s.goal && s.goal.state !== "achieved"
+        ? " \u00b7 goal " + s.goal.turns_used + "/" + s.goal.budget +
+          (s.goal.state !== "active" ? " " + s.goal.state.replace("_", " ") : "")
+        : "");
     const ctx = s.context || {};
     document.getElementById("status-context").textContent =
       ctx.total_tokens == null ? "context ?" :
@@ -825,6 +829,10 @@ async function startTask(task) {
     pendingImages = []; renderImageChips();
     if (reply && replyTarget === reply) clearReply();
     if (started.session_id) activeSessionId = started.session_id;
+    if (started.goal_message) {
+      document.getElementById("task-progress").textContent = started.goal_message;
+      loadStatus();
+    }
     if (started.model) currentModel = started.model;
     showPresenceWarning(started.presence_warning || "");
   } catch (e) {
@@ -1048,6 +1056,9 @@ async function pollEvents() {
           || res.error
           || (res.exit_code != null ? "exit " + res.exit_code : "")
           || "done");
+      } else if (ev.type.startsWith("goal.")) {
+        summary = pl.message || ev.type.replace(/\./g, " ");
+        loadStatus();
       } else if (ev.type === "provider.retry") {
         summary = "Provider connection dropped; retrying in "
           + Number(pl.delay_seconds || 0).toFixed(1) + "s (attempt "

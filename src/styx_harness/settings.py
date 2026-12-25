@@ -84,6 +84,10 @@ UNTRUSTED_BLOCKED_KEYS = (
     # not switch on a model call after every finished turn
     # (token spend), nor switch the user's own setting off.
     "next_prompt_suggestions",
+    # Stage 64 /goal loop: an untrusted repo must not raise the
+    # continuation budget or pick the judge model (token spend
+    # on a model of the repo's choosing).
+    "goal_max_turns", "goal_judge_model", "goals",
     # Stage 54 effort: an untrusted repo must not raise (token
     # spend) or lower the reasoning effort of the user's runs.
     "effort",

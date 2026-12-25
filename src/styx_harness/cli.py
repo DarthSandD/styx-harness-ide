@@ -409,6 +409,14 @@ def format_status_line(config, runtime, messages=None) -> str:
     effort = normalize_effort(getattr(config, "effort", "")) or ""
     if effort:
         parts.append("effort %s" % effort)
+    # Stage 64: compact standing-goal indicator while a /goal
+    # loop is live or parked (never after it is achieved).
+    from styx_harness.goal_loop import status_indicator
+
+    goal_indicator = status_indicator(
+        (getattr(runtime, "session", None) or {}).get("goal_loop"))
+    if goal_indicator:
+        parts.append(goal_indicator)
     if cost:
         parts.append(cost)
     if tokens.strip():
@@ -690,6 +698,8 @@ _ENV_FIELDS = {
     "STYX_COMPACTION_SUMMARIZER": "compaction_summarizer",
     "STYX_COMPACTION_MODEL": "compaction_model",
     "STYX_NEXT_PROMPT_SUGGESTIONS": "next_prompt_suggestions",
+    "STYX_GOAL_MAX_TURNS": "goal_max_turns",
+    "STYX_GOAL_JUDGE_MODEL": "goal_judge_model",
     "STYX_SANDBOX": "sandbox",
     "STYX_SANDBOX_REQUIRED": "sandbox_required",
     "STYX_SANDBOX_ASK_PATHS": "sandbox_ask_paths",
@@ -3449,6 +3459,16 @@ SLASH_HELP = """Slash commands:
                  (repeatable; /image clear drops attachments)
   /advisor [q]   consult the advisor model for a second opinion
                  (advisory only; capped per session)
+  /goal <text>   standing goal: starts now, a judge checks after
+                 each turn and auto-continues until met or the
+                 turn budget (default 250) runs out
+  /goal pause|resume [N]|clear|status
+                 pause, resume (N = fresh round of N turns),
+                 drop, or show the standing goal
+  /goal add <criterion>|subgoals|remove <N|all>
+                 manage subgoal criteria without restarting;
+                 /goal -- <text> sets a goal starting with a
+                 control word
   /team [name]   agent teams: roster, unread peer messages,
                  shared tasks (join/send via the team tool or
                  styx team)
@@ -3474,6 +3494,7 @@ SLASH_COMMANDS = [
     ("/effort", "show or set reasoning effort"),
     ("/image", "attach image to next message"),
     ("/advisor", "consult advisor model (advisory, capped)"),
+    ("/goal", "standing goal loop: set, pause, resume, status"),
     ("/team", "agent teams: roster, inbox, shared tasks"),
     ("/workflows", "dynamic workflow runs: list or show"),
     ("/plan", "toggle plan mode"), ("/permissions", "mode and rules"),
@@ -3795,6 +3816,86 @@ def cmd_repl(args) -> int:
         else:
             save_history(history_path)
         runtime.close()
+
+
+    def _goal_loop():
+        """Stage 64 /goal loop bound to the live session record."""
+        from styx_harness.goal_loop import GoalLoop
+
+        return GoalLoop(
+            runtime.session,
+            save=lambda: runtime.sessions.save(runtime.session),
+            emit=lambda kind, payload: runtime._append_event(
+                kind.replace(".", "_"), payload),
+            notify=lambda text: print(render_status(theme, text)))
+
+    def _goal_judge(state, latest):
+        from styx_harness.goal_loop import GoalJudgeError, judge_goal
+
+        provider, model_name, error = runtime.goal_judge_provider()
+        if error:
+            raise GoalJudgeError(error)
+        return judge_goal(provider, model_name, state, latest)
+
+    def _run_turn(task_line):
+        """One normal turn with spinner/streamer/status printing.
+
+        Shared by user turns and /goal kickoff/continuation turns.
+        KeyboardInterrupt cleans up and re-raises so the goal
+        loop (or the caller) can pause a standing goal.
+        """
+        nonlocal messages, pending_images
+        if session is not None:
+            # Continuation turns re-arm the busy reader so
+            # steer/interrupt stay live across the goal loop.
+            session.set_busy(True)
+        if spinner is not None:
+            spinner.start()
+        try:
+            result = runtime.run(
+                ask_callback=session.ask if session is not None
+                else _ask_user_cli,
+                task=task_line, messages=messages,
+                images=pending_images)
+            pending_images = []
+        except KeyboardInterrupt:
+            if spinner is not None:
+                spinner.stop()
+            streamer.finish()
+            if session is not None:
+                # Stop the busy reader before collecting steers,
+                # so no late Enter queues into a dead turn.
+                session.set_busy(False)
+            print(render_status(theme, "interrupted"))
+            if pending_images:
+                print(render_status(
+                    theme, "dropped %d image attachment(s); "
+                    "re-attach with /image" % len(pending_images)))
+                pending_images = []
+            _carry_over_steers(runtime.take_pending_steers())
+            raise
+        if session is not None:
+            # Join the busy reader before printing/prefilling.
+            session.set_busy(False)
+        if spinner is not None:
+            spinner.stop()
+        streamer.finish()
+        messages = result.get("messages")
+        if not streamer.any:
+            from styx_harness.tui import render_assistant
+
+            print(render_assistant(theme, result["summary"]))
+        streamer.any = False
+        if result.get("plan_path"):
+            print(render_status(
+                theme, "Plan written to %s" % result["plan_path"]))
+        print(render_status(
+            theme, format_status_line(config, runtime, messages)
+            + " \u00b7 session " + str(result["session_id"])[:12]
+            + ("" if result.get("status") == "finished"
+               else " \u00b7 " + str(result.get("status")))))
+        _carry_over_steers(result.get("pending_steers"))
+        return result
 
     while True:
         if session is not None:
@@ -4437,6 +4538,27 @@ def cmd_repl(args) -> int:
                     else:
                         print("conversation already small; nothing "
                               "compacted")
+            elif command == "/goal":
+                # Stage 64 standing goal. Set/resume fall through
+                # with the kickoff/continuation as the turn text,
+                # so the first turn starts immediately; control
+                # commands print and start no turn.
+                from styx_harness.goal_loop import (
+                    parse_goal_command, resolve_budget)
+
+                try:
+                    action, argument = parse_goal_command(rest)
+                    message, kickoff = _goal_loop().apply(
+                        action, argument,
+                        budget=resolve_budget(getattr(
+                            config, "goal_max_turns", 250)))
+                except ValueError as exc:
+                    print("goal: %s" % exc)
+                else:
+                    print(message)
+                    if kickoff is not None:
+                        task_line = kickoff
+                        handled = False
             elif raw_command.startswith("/mcp__"):
                 engine = runtime.context_engine
                 if engine is None:
@@ -4468,52 +4590,28 @@ def cmd_repl(args) -> int:
                     print("unknown command %s; /help lists commands" % command)
             if handled:
                 continue
-        if spinner is not None:
-            spinner.start()
         try:
-            result = runtime.run(
-                ask_callback=session.ask if session is not None
-                else _ask_user_cli,
-                task=task_line, messages=messages,
-                images=pending_images)
-            pending_images = []
+            result = _run_turn(task_line)
+            # Stage 64: judge a live standing goal after the
+            # turn and auto-continue while unmet. A needs_user
+            # goal parks until this reply turn, then judging
+            # resumes here; paused/blocked goals never continue.
+            # run_after_turn itself gates on a finished turn
+            # (a stopped/failed turn pauses the goal unjudged)
+            # and parks on undelivered steers, which _run_turn
+            # has already carried to the composer.
+            result = _goal_loop().run_after_turn(
+                result, _run_turn, _goal_judge,
+                pending_steers=runtime.pending_steers)
         except KeyboardInterrupt:
-            if spinner is not None:
-                spinner.stop()
-            streamer.finish()
-            if session is not None:
-                # Stop the busy reader before collecting steers,
-                # so no late Enter queues into a dead turn.
-                session.set_busy(False)
-            print(render_status(theme, "interrupted"))
-            if pending_images:
-                print(render_status(
-                    theme, "dropped %d image attachment(s); "
-                    "re-attach with /image" % len(pending_images)))
-                pending_images = []
-            _carry_over_steers(runtime.take_pending_steers())
+            # Interrupt during a goal turn pauses the loop
+            # (run_after_turn already paused continuation turns;
+            # this covers the kickoff/user turn itself).
+            loop = _goal_loop()
+            if loop.state and loop.state["state"] in (
+                    "active", "needs_user"):
+                loop.pause_for_interrupt()
             continue
-        if session is not None:
-            # Join the busy reader before printing/prefilling.
-            session.set_busy(False)
-        if spinner is not None:
-            spinner.stop()
-        streamer.finish()
-        messages = result.get("messages")
-        if not streamer.any:
-            from styx_harness.tui import render_assistant
-
-            print(render_assistant(theme, result["summary"]))
-        streamer.any = False
-        if result.get("plan_path"):
-            print(render_status(
-                theme, "Plan written to %s" % result["plan_path"]))
-        print(render_status(
-            theme, format_status_line(config, runtime, messages)
-            + " \u00b7 session " + str(result["session_id"])[:12]
-            + ("" if result.get("status") == "finished"
-               else " \u00b7 " + str(result.get("status")))))
-        _carry_over_steers(result.get("pending_steers"))
         _offer_next_prompt(line, result)
 
 

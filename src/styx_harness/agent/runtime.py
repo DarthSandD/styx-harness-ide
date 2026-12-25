@@ -268,6 +268,10 @@ class AgentRuntime:
         # guard so a summarizer call can never compact itself.
         self._compaction_provider = None
         self._compaction_provider_model = ""
+        # Stage 64 /goal judge: lazily built provider for a
+        # named judge model (goal_judge_model).
+        self._goal_judge_provider = None
+        self._goal_judge_provider_model = ""
         self._in_compaction = False
         self.stream_callback = stream_callback
         self.cancelled = False
@@ -1507,6 +1511,17 @@ class AgentRuntime:
         return self._named_model_provider(
             "advisor_model", "advisor",
             "_advisor_provider", "_advisor_provider_model")
+
+    def goal_judge_provider(self):
+        """(provider, model_name, error) for the /goal judge.
+
+        Same named-model route as the advisor: goal_judge_model
+        names a second model on the session route, empty judges
+        with the session provider/model.
+        """
+        return self._named_model_provider(
+            "goal_judge_model", "goal judge",
+            "_goal_judge_provider", "_goal_judge_provider_model")
 
     def consult_advisor(self, question: str = "",
                         messages: list[dict] | None = None,

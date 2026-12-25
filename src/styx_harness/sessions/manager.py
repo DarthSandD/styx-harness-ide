@@ -160,7 +160,10 @@ class SessionManager:
 
         History and messages are deep-copied; approved hashes
         are NOT carried over, so the fork re-approves exact
-        actions in its own context.
+        actions in its own context. A standing /goal loop is
+        not carried over either: it belongs to the source
+        session, and the fork must not auto-continue toward a
+        goal its user never set there.
         """
         import copy
         source = self.load(session_id)
@@ -169,6 +172,7 @@ class SessionManager:
         forked["forked_from"] = source.get("id", session_id)
         forked["status"] = "forked"
         forked["approved_hashes"] = []
+        forked.pop("goal_loop", None)
         if task:
             forked["task"] = task
         self.save(forked)

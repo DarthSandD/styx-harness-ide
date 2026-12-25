@@ -168,6 +168,15 @@ class StyxConfig:
     # untrusted workspace settings like the advisor/compaction
     # model choices.
     next_prompt_suggestions: bool = True
+    # Stage 64 /goal loop. goal_max_turns is the default
+    # continuation-turn budget for a standing goal (settings:
+    # goal_max_turns or goals.max_turns; env STYX_GOAL_MAX_TURNS).
+    # goal_judge_model names the judging model on the same
+    # provider route; empty judges with the session model. Both
+    # are operator choices (token spend), blocked from untrusted
+    # workspace settings.
+    goal_max_turns: int = 250
+    goal_judge_model: str = ""
     # Sandbox dial, separate from approvals: off, workspace-write,
     # or read-only. required makes a missing backend fail closed
     # instead of running unsandboxed with a warning label.
@@ -362,6 +371,10 @@ class StyxConfig:
             next_prompt_suggestions=_env_bool(
                 "STYX_NEXT_PROMPT_SUGGESTIONS",
                 defaults.next_prompt_suggestions),
+            goal_max_turns=_env_int(
+                "STYX_GOAL_MAX_TURNS", defaults.goal_max_turns),
+            goal_judge_model=os.environ.get(
+                "STYX_GOAL_JUDGE_MODEL", defaults.goal_judge_model),
             sandbox=os.environ.get("STYX_SANDBOX", defaults.sandbox),
             sandbox_required=_env_bool("STYX_SANDBOX_REQUIRED", defaults.sandbox_required),
             sandbox_ask_paths=[
@@ -646,6 +659,14 @@ def apply_config_dict(config: StyxConfig, data: dict) -> StyxConfig:
                 list(ask) if isinstance(ask, (list, tuple)) else [ask])
     elif isinstance(sandbox_section, str):
         config.sandbox = sandbox_section
+    goals_section = data.get("goals")
+    if isinstance(goals_section, dict):
+        if "max_turns" in goals_section:
+            config.goal_max_turns = _coerce(
+                "goal_max_turns", goals_section["max_turns"])
+        if "judge_model" in goals_section:
+            config.goal_judge_model = str(
+                goals_section["judge_model"] or "")
     provider = data.get("provider")
     if isinstance(provider, dict):
         if "name" in provider:

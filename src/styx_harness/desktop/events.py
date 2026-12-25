@@ -32,6 +32,11 @@ EVENT_TYPES = {
     # Stage 59: transient provider failure, same turn retrying
     # after a backoff delay (attempt/max_attempts/delay_seconds).
     "provider.retry",
+    # Stage 64 /goal loop lifecycle.
+    "goal.set", "goal.continue", "goal.achieved", "goal.paused",
+    "goal.cleared", "goal.resumed", "goal.needs_user",
+    "goal.blocked", "goal.subgoal_added", "goal.subgoal_removed",
+    "goal.updated",
 }
 
 
