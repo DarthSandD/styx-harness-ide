@@ -10,9 +10,30 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import threading
 import uuid
 from datetime import datetime, timezone
+
+
+class SessionNotFoundError(FileNotFoundError):
+    """No session file for this id; creating a new one is safe."""
+
+
+class SessionCorruptError(ValueError):
+    """A session file exists but cannot be read as a record.
+
+    Distinct from not-found so callers never treat corruption as
+    "start fresh" and overwrite the only copy (the reproduced
+    make_runtime defect). Carries the path.
+    """
+
+    def __init__(self, path: str, reason: str = ""):
+        self.path = path
+        message = "session file is corrupt or unreadable: %s" % path
+        if reason:
+            message += " (%s)" % reason
+        super().__init__(message)
 
 
 def repair_messages(messages) -> tuple:
@@ -121,8 +142,18 @@ class SessionManager:
 
     def load(self, session_id: str) -> dict:
         path = self.path_for(session_id)
-        with open(path, "r", encoding="utf-8") as handle:
-            return json.load(handle)
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                data = json.load(handle)
+        except FileNotFoundError:
+            raise SessionNotFoundError(
+                "no session %s at %s" % (session_id, path)) from None
+        except (OSError, ValueError) as exc:
+            raise SessionCorruptError(path, str(exc)) from exc
+        if not isinstance(data, dict):
+            raise SessionCorruptError(
+                path, "top-level JSON is not an object")
+        return data
 
     def fork(self, session_id: str, task: str = "") -> dict:
         """Copy a session under a new id (lineage recorded).
@@ -192,10 +223,33 @@ class SessionManager:
         return (stamped + legacy)[:max(0, limit)]
 
     def list_sessions(self) -> list[dict]:
+        # Skip-and-report like recent(): one corrupt record must
+        # not crash the listing (the old code raised on the first
+        # bad file), but skipping silently would hide data loss,
+        # so each skipped file is named on stderr.
         out = []
-        for name in sorted(os.listdir(self.sessions_dir)):
-            if name.endswith(".json"):
-                with open(os.path.join(self.sessions_dir, name), "r", encoding="utf-8") as handle:
+        try:
+            names = sorted(os.listdir(self.sessions_dir))
+        except OSError:
+            return []
+        for name in names:
+            if not name.endswith(".json"):
+                continue
+            path = os.path.join(self.sessions_dir, name)
+            try:
+                with open(path, "r", encoding="utf-8") as handle:
                     data = json.load(handle)
-                out.append({"id": data.get("id"), "task": data.get("task"), "status": data.get("status")})
+            except (OSError, ValueError) as exc:
+                print("Warning: skipping unreadable session file "
+                      "%s (%s)" % (path, exc),
+                      file=sys.stderr, flush=True)
+                continue
+            if not isinstance(data, dict):
+                print("Warning: skipping session file %s "
+                      "(top-level JSON is not an object)" % path,
+                      file=sys.stderr, flush=True)
+                continue
+            out.append({"id": data.get("id"),
+                        "task": data.get("task"),
+                        "status": data.get("status")})
         return out

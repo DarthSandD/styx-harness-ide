@@ -548,10 +548,29 @@ def make_runtime(config: StyxConfig, task: str, mock_script: list[dict] | None, 
         # (repl --session-id used to lose the conversation before
         # the first turn, and quitting immediately lost it for
         # good). Callers restore messages from the record.
+        # Only a genuinely missing file starts a new session: a
+        # corrupt one used to fall into the same except branch and
+        # be overwritten blank, destroying the only copy. Now it
+        # is quarantine-copied and reported, original untouched.
+        from styx_harness.sessions.manager import (
+            SessionCorruptError, SessionNotFoundError)
+
         try:
             session = sessions.load(config.session_id)
-        except Exception:
+        except SessionNotFoundError:
             session = None
+        except SessionCorruptError as exc:
+            from styx_harness.jsonfile import quarantine_file
+
+            try:
+                dest = quarantine_file(exc.path, copy=True)
+                detail = "a copy was quarantined to %s" % dest
+            except OSError as copy_exc:
+                detail = "quarantine copy failed (%s)" % copy_exc
+            raise SessionCorruptError(
+                exc.path,
+                "%s; refusing to overwrite it with a blank "
+                "session" % detail) from exc
     if session is None:
         session = sessions.new_session(
             task, session_id=config.session_id)

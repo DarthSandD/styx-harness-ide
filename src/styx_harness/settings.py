@@ -12,6 +12,8 @@ import json
 import os
 from dataclasses import dataclass, field
 
+from styx_harness.jsonfile import atomic_write_json, load_json
+
 SCOPES = ("user", "project", "local")
 
 # Top-level keys an untrusted workspace may not contribute. These keys
@@ -178,17 +180,16 @@ def _trust_store_path(trust_store_path, user_home, styx_home=None):
 
 
 def _read_trust_store(path):
-    try:
-        with open(path, "r", encoding="utf-8") as handle:
-            data = json.load(handle)
-    except (OSError, ValueError):
-        return []
-    if not isinstance(data, dict):
-        return []
-    workspaces = data.get("workspaces")
-    if not isinstance(workspaces, list):
-        return []
-    return [str(item) for item in workspaces]
+    # Missing file means nothing trusted yet; a corrupt one is
+    # quarantined with a loud warning instead of loading as empty
+    # and being wiped (every trusted workspace forgotten) by the
+    # next add_trust save (jsonfile). Still fails closed: corrupt
+    # trust grants nothing.
+    data = load_json(
+        path, {},
+        check=lambda data: isinstance(data, dict)
+        and isinstance(data.get("workspaces"), list))
+    return [str(item) for item in data.get("workspaces") or []]
 
 
 def is_trusted(workspace, trust_store_path=None, user_home=None,
@@ -210,12 +211,7 @@ def add_trust(workspace, trust_store_path=None, user_home=None,
                   for item in workspaces]
     if target not in normalized:
         workspaces.append(target)
-    directory = os.path.dirname(path)
-    if directory:
-        os.makedirs(directory, exist_ok=True)
-    with open(path, "w", encoding="utf-8") as handle:
-        json.dump({"workspaces": workspaces}, handle, indent=2)
-        handle.write("\n")
+    atomic_write_json(path, {"workspaces": workspaces})
 
 
 def _read_settings_file(path, scope, warnings):

@@ -117,6 +117,7 @@ import json
 import os
 import random
 import re
+import sys
 import threading
 import time
 import uuid
@@ -302,6 +303,7 @@ class AgentRuntime:
         self._started = False
         self._event_count = 0
         self._event_last_hash = ""
+        self._event_append_warned = False
         # Stage 1 control plane, all optional so Stage 0 callers and
         # tests keep working unchanged.
         self.rules = rules
@@ -531,7 +533,21 @@ class AgentRuntime:
         try:
             event = self.event_store.append(
                 self.session["id"], event_type, redact_value(payload))
-        except Exception:
+        except Exception as exc:
+            # A broken event log must not kill the turn, but it
+            # must not be silent either (the old bare swallow hid
+            # chain forks and disk failures): surface it once per
+            # session, then keep going.
+            if not getattr(self, "_event_append_warned", False):
+                self._event_append_warned = True
+                message = ("event log append failed (%s: %s); "
+                           "continuing without recording this "
+                           "session's events"
+                           % (type(exc).__name__, exc))
+                print("Warning: %s" % message, file=sys.stderr,
+                      flush=True)
+                self._emit({"type": "event_log_error",
+                            "error": message})
             return
         self._event_count += 1
         if isinstance(event, dict) and event.get("event_id"):

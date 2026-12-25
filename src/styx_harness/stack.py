@@ -39,6 +39,7 @@ import urllib.parse
 import urllib.request
 import uuid
 
+from styx_harness.jsonfile import atomic_write_json, load_json
 from styx_harness.logging.audit import redact_text
 from styx_harness.tools.base import Tool, ToolDefinition, ToolResult
 
@@ -50,20 +51,22 @@ def _now() -> str:
 
 
 def _atomic_write_json(path: str, data) -> None:
-    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-    tmp = path + ".tmp-%d" % os.getpid()
-    with open(tmp, "w", encoding="utf-8") as handle:
-        json.dump(data, handle, indent=2, sort_keys=True)
-        handle.write("\n")
-    os.replace(tmp, path)
+    atomic_write_json(path, data)
 
 
-def _read_json(path: str, default):
-    try:
-        with open(path, "r", encoding="utf-8") as handle:
-            return json.load(handle)
-    except (OSError, ValueError):
-        return default
+def _read_json(path: str, default, check=None):
+    if check is None:
+        # Artifact meta / connector manifests: read-only views
+        # where a corrupt file just reads as absent.
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                return json.load(handle)
+        except (OSError, ValueError):
+            return default
+    # Goals/todos: missing is empty, corrupt is quarantined with
+    # a loud warning instead of loading as empty and being wiped
+    # by the next save (jsonfile).
+    return load_json(path, default, check=check)
 
 
 def _slug(text: str) -> str:
@@ -82,7 +85,10 @@ class TodoStore:
         self.path = os.path.join(os.path.abspath(data_dir), name)
 
     def load(self) -> list:
-        data = _read_json(self.path, {"items": []})
+        data = _read_json(
+            self.path, {"items": []},
+            check=lambda data: isinstance(data, dict)
+            and isinstance(data.get("items", []), list))
         return list(data.get("items") or [])
 
     def save(self, items: list) -> list:
@@ -164,7 +170,11 @@ class GoalStore:
         self.path = os.path.join(os.path.abspath(data_dir), "goals.json")
 
     def load(self) -> list:
-        return list(_read_json(self.path, {"goals": []}).get("goals") or [])
+        data = _read_json(
+            self.path, {"goals": []},
+            check=lambda data: isinstance(data, dict)
+            and isinstance(data.get("goals", []), list))
+        return list(data.get("goals") or [])
 
     def save(self, goals: list) -> None:
         with _LOCK:

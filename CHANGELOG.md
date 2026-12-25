@@ -1,5 +1,44 @@
 # Changelog
 
+## 0.58.0
+
+- Stability stage: five reproduced data-loss defects, no new
+  surface. (1) Corrupt JSON stores no longer wipe silently:
+  teams, cron jobs, gateway allowlist/sessions, workspace trust,
+  and goals/todos now share one durable-JSON helper
+  (`jsonfile.py`, modeled on the file tools' atomic write:
+  unique mkstemp temp, fsync, replace, directory fsync) whose
+  loader distinguishes a missing file (empty store) from a
+  corrupt/unreadable one, which is quarantine-renamed to
+  `<name>.corrupt-<UTC timestamp>` with a loud stderr warning
+  naming both paths before starting empty; unparseable cron job
+  dicts are additionally preserved verbatim through saves
+  instead of being dropped by the next write. (2) The event
+  log hash chain no longer forks under concurrent processes:
+  `EventStore.append` runs its prev-hash SELECT and INSERT in
+  one `BEGIN IMMEDIATE` transaction on one connection (separate
+  short-lived connections let two writers read the same
+  prev_hash), and the runtime surfaces an append failure once
+  per session instead of swallowing it, keeping the turn alive.
+  No schema change; repairing already-forked chains is separate
+  design work. (3) A corrupt session file is no longer
+  overwritten with a blank record: `SessionManager.load` raises
+  typed `SessionNotFoundError` / `SessionCorruptError`,
+  `make_runtime` creates new only on not-found and otherwise
+  quarantine-copies the corrupt file and fails with a clean
+  error naming the path, and `list_sessions` skips-and-reports
+  corrupt records like `recent()` instead of crashing.
+  (4) Concurrent vault adds no longer lose entries: add/remove
+  hold an inter-process sidecar lockfile (stale-lock stealing
+  by age) around load-modify-save with a reload under the lock,
+  and the save uses a unique mkstemp temp keeping 0600 + fsync.
+  (5) OTEL export tests stop flaking under suite load: the fake
+  collector config gets the same generous 60s timeout the CLI
+  test already used (exactly-once assertions against an
+  at-least-once retrying exporter and an accidental 10s
+  deadline), with daemon handler threads and a short
+  serve_forever poll interval.
+
 ## 0.57.0
 
 - Prompt-cache-miss view (Hermes v1.1.1-window delta). Cache

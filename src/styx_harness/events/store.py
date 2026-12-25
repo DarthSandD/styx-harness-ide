@@ -197,22 +197,31 @@ class EventStore:
         stamp = created_at or datetime.now(timezone.utc).isoformat()
         eid = event_id or uuid.uuid4().hex
         with self._lock:
-            row = self._conn.execute(
-                "SELECT event_hash FROM events WHERE session_id = ? "
-                "ORDER BY seq DESC LIMIT 1",
-                (session_id,),
-            ).fetchone()
-            prev_hash = row["event_hash"] if row else GENESIS_HASH
-            digest = _event_hash(prev_hash, session_id, event_type, stamp,
-                                 payload_json)
-            cursor = self._conn.execute(
-                "INSERT INTO events (session_id, event_id, type, created_at, "
-                "payload_json, prev_hash, event_hash) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (session_id, eid, event_type, stamp, payload_json,
-                 prev_hash, digest),
-            )
-            self._conn.commit()
-            seq = cursor.lastrowid
+            # SELECT prev_hash + INSERT must be one immediate
+            # transaction on one connection. As separate
+            # short-lived connections (the old code) two processes
+            # appending to one session both read the same prev_hash
+            # and forked the chain: reproduced with 4 processes
+            # producing duplicate prev_hash values. BEGIN IMMEDIATE
+            # takes the write lock before the read, so the read
+            # always sees the last committed event.
+            with self._conn.transaction(immediate=True) as conn:
+                row = conn.execute(
+                    "SELECT event_hash FROM events WHERE session_id = ? "
+                    "ORDER BY seq DESC LIMIT 1",
+                    (session_id,),
+                ).fetchone()
+                prev_hash = row["event_hash"] if row else GENESIS_HASH
+                digest = _event_hash(prev_hash, session_id, event_type,
+                                     stamp, payload_json)
+                cursor = conn.execute(
+                    "INSERT INTO events (session_id, event_id, type, "
+                    "created_at, payload_json, prev_hash, event_hash) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (session_id, eid, event_type, stamp, payload_json,
+                     prev_hash, digest),
+                )
+                seq = cursor.lastrowid
         return {
             "seq": seq,
             "session_id": session_id,

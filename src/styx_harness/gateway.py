@@ -103,6 +103,7 @@ from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from styx_harness.jsonfile import atomic_write_json, load_json
 from styx_harness.logging.audit import redact_text
 
 DEFAULT_TELEGRAM_API_BASE = "https://api.telegram.org"
@@ -191,27 +192,30 @@ class GatewayStore:
                                          "pairing.json")
         self._lock = threading.Lock()
 
-    def _read_json(self, path, default):
-        try:
-            with open(path, "r", encoding="utf-8") as handle:
-                return json.load(handle)
-        except (OSError, ValueError):
-            return default
+    def _read_json(self, path, default, check=None):
+        if check is None:
+            # Pairing code: short-lived, a corrupt file just means
+            # no active code; keep the old quiet-empty behavior.
+            try:
+                with open(path, "r", encoding="utf-8") as handle:
+                    return json.load(handle)
+            except (OSError, ValueError):
+                return default
+        # Allowlist/sessions: missing is empty, corrupt is
+        # quarantined with a loud warning instead of loading as
+        # empty and being wiped by the next save (jsonfile).
+        return load_json(path, default, check=check)
 
     def _write_json(self, path, data) -> None:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        tmp = path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as handle:
-            json.dump(data, handle, indent=2, sort_keys=True)
-            handle.write("\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp, path)
+        atomic_write_json(path, data)
 
     # -- allowlist ------------------------------------------------------
 
     def principals(self) -> list[Principal]:
-        data = self._read_json(self.allowlist_path, {})
+        data = self._read_json(
+            self.allowlist_path, {},
+            check=lambda data: isinstance(data, dict)
+            and isinstance(data.get("principals", []), list))
         entries = data.get("principals", []) if isinstance(
             data, dict) else []
         return [Principal.from_dict(entry) for entry in entries
@@ -287,14 +291,20 @@ class GatewayStore:
     # -- chat session routing --------------------------------------------
 
     def chat_session(self, channel: str, chat_id: str) -> dict:
-        data = self._read_json(self.sessions_path, {})
+        data = self._read_json(
+            self.sessions_path, {},
+            check=lambda data: isinstance(data, dict)
+            and isinstance(data.get("chats", {}), dict))
         chats = data.get("chats", {}) if isinstance(data, dict) else {}
         return dict(chats.get("%s:%s" % (channel, chat_id), {}))
 
     def bind_chat_session(self, channel: str, chat_id: str,
                           session_id: str, profile: str) -> None:
         with self._lock:
-            data = self._read_json(self.sessions_path, {})
+            data = self._read_json(
+                self.sessions_path, {},
+                check=lambda data: isinstance(data, dict)
+                and isinstance(data.get("chats", {}), dict))
             chats = data.get("chats", {}) if isinstance(
                 data, dict) else {}
             chats["%s:%s" % (channel, chat_id)] = {

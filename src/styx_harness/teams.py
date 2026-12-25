@@ -22,13 +22,13 @@ only; no competitor code, prompts, or assets are reproduced.
 """
 from __future__ import annotations
 
-import json
 import os
 import re
 import threading
 import time
 import uuid
 
+from styx_harness.jsonfile import atomic_write_json, load_json
 from styx_harness.logging.audit import redact_text
 from styx_harness.tools.base import Tool, ToolDefinition, ToolResult
 
@@ -72,23 +72,16 @@ class TeamStore:
         self.path = os.path.join(os.path.abspath(data_dir), "teams.json")
 
     def _load(self) -> dict:
-        try:
-            with open(self.path, "r", encoding="utf-8") as handle:
-                data = json.load(handle)
-            if isinstance(data, dict) and isinstance(
-                    data.get("teams"), dict):
-                return data
-        except (OSError, ValueError):
-            pass
-        return {"teams": {}}
+        # Missing file is an empty store; a corrupt one is
+        # quarantined with a loud warning instead of loading as
+        # empty and being wiped by the next save (jsonfile).
+        return load_json(
+            self.path, {"teams": {}},
+            check=lambda data: isinstance(data, dict)
+            and isinstance(data.get("teams"), dict))
 
     def _save(self, data: dict) -> None:
-        os.makedirs(os.path.dirname(self.path), exist_ok=True)
-        tmp = self.path + ".tmp-%d" % os.getpid()
-        with open(tmp, "w", encoding="utf-8") as handle:
-            json.dump(data, handle, indent=2, sort_keys=True)
-            handle.write("\n")
-        os.replace(tmp, self.path)
+        atomic_write_json(self.path, data)
 
     def _team(self, data: dict, team: str, create: bool = False) -> dict:
         teams = data["teams"]

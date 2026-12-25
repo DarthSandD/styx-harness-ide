@@ -82,6 +82,7 @@ import re
 import time
 from datetime import datetime, timedelta, timezone
 
+from styx_harness.jsonfile import atomic_write_json, load_json
 from styx_harness.procutil import pid_alive
 
 JOB_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
@@ -609,30 +610,48 @@ class CronStore:
 
     # -- jobs ---------------------------------------------------------
 
-    def load_jobs(self) -> list[dict]:
-        try:
-            with open(self.jobs_path, "r", encoding="utf-8") as handle:
-                data = json.load(handle)
-        except (OSError, ValueError):
-            return []
+    def _raw_jobs(self) -> list:
+        # Missing file is an empty store; a corrupt one is
+        # quarantined with a loud warning instead of loading as
+        # empty and being wiped by the next save (jsonfile).
+        data = load_json(
+            self.jobs_path, {"jobs": []},
+            check=lambda data: isinstance(data, list)
+            or (isinstance(data, dict)
+                and isinstance(data.get("jobs"), list)))
         jobs = data.get("jobs") if isinstance(data, dict) else data
+        return list(jobs or [])
+
+    def load_jobs(self) -> list[dict]:
         result = []
-        for job in jobs or []:
+        for job in self._raw_jobs():
             try:
                 result.append(validate_job(job))
-            except ValueError:
+            except (TypeError, ValueError):
+                # Unparseable entries are skipped here but kept
+                # verbatim on disk by save_jobs, so one hand-edit
+                # typo cannot delete a job on the next save.
                 continue
         return result
 
     def save_jobs(self, jobs: list[dict]) -> None:
-        os.makedirs(self.cron_dir, exist_ok=True)
-        tmp = self.jobs_path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as handle:
-            json.dump({"jobs": jobs}, handle, indent=2, sort_keys=True)
-            handle.write("\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp, self.jobs_path)
+        # Preserve unparseable job dicts already on disk verbatim:
+        # load_jobs skips them, so writing only the validated list
+        # would silently delete them. Re-read the raw file here
+        # (not just in load) so a fresh store instance that saves
+        # without loading first cannot wipe them either. A dict
+        # that validates is the caller's to replace or remove.
+        preserved = []
+        for raw in self._raw_jobs():
+            if not isinstance(raw, dict) or raw in jobs \
+                    or raw in preserved:
+                continue
+            try:
+                validate_job(raw)
+            except (TypeError, ValueError):
+                preserved.append(raw)
+        atomic_write_json(self.jobs_path,
+                          {"jobs": list(jobs) + preserved})
 
     def get_job(self, job_id: str):
         for job in self.load_jobs():

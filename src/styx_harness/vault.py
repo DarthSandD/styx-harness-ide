@@ -42,8 +42,12 @@ import shutil
 import stat
 import subprocess
 import sys
+import time
 import urllib.parse
+from contextlib import contextmanager
 from datetime import datetime, timezone
+
+from styx_harness.jsonfile import atomic_write_json
 
 VAULT_FILENAME = "vault.json"
 DEFAULT_PASSPHRASE_ENV = "STYX_VAULT_PASSPHRASE"
@@ -304,6 +308,64 @@ class Vault:
                 "use or overwrite it" % self.path)
         return data
 
+    # Lock tuning: one add/remove holds the lock for a scrypt
+    # unlock plus one atomic write (well under a second at the
+    # stored work factors), so a lock older than the stale bound
+    # belongs to a dead holder and is stolen; waiters give up
+    # shortly after that bound instead of hanging forever.
+    _LOCK_STALE_SECONDS = 30.0
+    _LOCK_TIMEOUT_SECONDS = 35.0
+
+    @contextmanager
+    def _locked(self):
+        """Inter-process lock around load-modify-save.
+
+        Reproduced defect: concurrent `vault add` processes each
+        loaded, appended their entry, and saved over each other;
+        1 of 6 entries survived. A sidecar lockfile created with
+        O_EXCL serializes writers across processes (a threading
+        lock cannot), and callers reload under it so each writer
+        builds on the previous writer's committed file. Stale
+        handling is by lockfile age only: pid liveness checks are
+        not portable (os.kill semantics differ on Windows).
+        """
+        os.makedirs(self.home, exist_ok=True)
+        lock_path = self.path + ".lock"
+        deadline = time.monotonic() + self._LOCK_TIMEOUT_SECONDS
+        fd = None
+        while fd is None:
+            try:
+                fd = os.open(lock_path,
+                             os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                             0o600)
+            except FileExistsError:
+                try:
+                    age = time.time() - os.stat(lock_path).st_mtime
+                except OSError:
+                    continue  # holder released it; retry create
+                if age > self._LOCK_STALE_SECONDS:
+                    try:
+                        os.unlink(lock_path)
+                    except OSError:
+                        pass
+                    continue
+                if time.monotonic() >= deadline:
+                    raise VaultError(
+                        "vault_busy",
+                        "vault %s is locked by another process "
+                        "(%s); retry in a moment"
+                        % (self.path, lock_path))
+                time.sleep(0.02)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write("%d\n" % os.getpid())
+            yield
+        finally:
+            try:
+                os.unlink(lock_path)
+            except OSError:
+                pass
+
     def _save(self, data: dict) -> None:
         os.makedirs(self.home, exist_ok=True)
         if os.name != "nt":
@@ -311,24 +373,9 @@ class Vault:
                 os.chmod(self.home, 0o700)
             except OSError:
                 pass
-        tmp = "%s.tmp.%d" % (self.path, os.getpid())
-        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
-        fd = os.open(tmp, flags, 0o600)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                json.dump(data, handle, indent=2, sort_keys=True)
-                handle.write("\n")
-                handle.flush()
-                os.fsync(handle.fileno())
-            if os.name != "nt":
-                os.chmod(tmp, 0o600)
-            os.replace(tmp, self.path)
-        except BaseException:
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
-            raise
+        # Unique mkstemp temp (the old per-pid name let concurrent
+        # writers clobber one temp file), fsync, replace, 0600.
+        atomic_write_json(self.path, data, mode=0o600)
 
     def _keys(self, data: dict) -> tuple[bytes, bytes]:
         passphrase = self._passphrase or resolve_passphrase(
@@ -404,45 +451,50 @@ class Vault:
         if not secret:
             raise VaultError("invalid_secret",
                              "secret must be non-empty")
-        data = self._load()
-        if data is None:
-            data, enc_key, mac_key = self._new_data()
-        else:
-            enc_key, mac_key = self._unlock(data)
-        payload = json.dumps(
-            {"username": str(username or ""), "secret": str(secret)},
-            sort_keys=True).encode("utf-8")
-        record = {
-            "name": name,
-            "origin": origin,
-            "updated_at": datetime.now(timezone.utc).isoformat(),
-            "blob": _encrypt(enc_key, mac_key,
-                             _entry_context(name, origin), payload),
-        }
-        entries = [e for e in data["entries"]
-                   if not (isinstance(e, dict)
-                           and e.get("name") == name)]
-        entries.append(record)
-        data["entries"] = entries
-        self._save(data)
+        # Reload under the inter-process lock: loading before it
+        # is the lost-update race (see _locked).
+        with self._locked():
+            data = self._load()
+            if data is None:
+                data, enc_key, mac_key = self._new_data()
+            else:
+                enc_key, mac_key = self._unlock(data)
+            payload = json.dumps(
+                {"username": str(username or ""),
+                 "secret": str(secret)},
+                sort_keys=True).encode("utf-8")
+            record = {
+                "name": name,
+                "origin": origin,
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+                "blob": _encrypt(enc_key, mac_key,
+                                 _entry_context(name, origin), payload),
+            }
+            entries = [e for e in data["entries"]
+                       if not (isinstance(e, dict)
+                               and e.get("name") == name)]
+            entries.append(record)
+            data["entries"] = entries
+            self._save(data)
         return {"name": name, "origin": origin}
 
     def remove(self, name: str) -> bool:
         name = validate_name(name)
-        data = self._load()
-        if data is None:
-            return False
-        # Unlock first: removing entries is a write to the vault
-        # and must not happen under a wrong passphrase.
-        self._unlock(data)
-        entries = [e for e in data["entries"]
-                   if not (isinstance(e, dict)
-                           and e.get("name") == name)]
-        if len(entries) == len(data["entries"]):
-            return False
-        data["entries"] = entries
-        self._save(data)
-        return True
+        with self._locked():
+            data = self._load()
+            if data is None:
+                return False
+            # Unlock first: removing entries is a write to the
+            # vault and must not happen under a wrong passphrase.
+            self._unlock(data)
+            entries = [e for e in data["entries"]
+                       if not (isinstance(e, dict)
+                               and e.get("name") == name)]
+            if len(entries) == len(data["entries"]):
+                return False
+            data["entries"] = entries
+            self._save(data)
+            return True
 
     def get(self, name: str, origin: str) -> dict:
         """Decrypted {username, secret} for one exact name+origin.

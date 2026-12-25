@@ -59,8 +59,12 @@ class FakeCollector:
                 pass
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        # Daemon handler threads + a short poll interval: shutdown()
+        # must not wait on a handler thread starved under suite load.
+        self.server.daemon_threads = True
         self.thread = threading.Thread(
-            target=self.server.serve_forever, daemon=True)
+            target=lambda: self.server.serve_forever(poll_interval=0.05),
+            daemon=True)
         self.thread.start()
         self.endpoint = "http://127.0.0.1:%d" % self.server.server_address[1]
 
@@ -343,7 +347,15 @@ class OtelExportTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def config(self, **overrides):
+        # Generous timeout, same rationale as the CLI test below:
+        # these tests assert exactly-once delivery, but the exporter
+        # is at-least-once (it retries), so under full-suite load a
+        # localhost collector thread starving past the accidental
+        # 10s default produced duplicate requests and flaky
+        # exactly-once assertions. 60s keeps the deadline out of
+        # the way of what is actually being proven.
         values = {"endpoint": self.collector.endpoint,
+                  "timeout_s": 60,
                   "headers": {"Authorization": "Bearer " + HEADER_SECRET}}
         values.update(overrides)
         return OtelConfig(**values)
