@@ -687,7 +687,11 @@ class AgentRuntime:
             current = self.context_engine.initial_messages(
                 self.state.task or "(no task yet)",
                 plan_mode=self._permission_mode() == "plan")
-        return self.context_engine.render_report(current, self._tool_schemas())
+        return self.context_engine.render_report(
+            current, self._tool_schemas(),
+            usage=dict(self.state.usage),
+            last_usage=dict(
+                getattr(self.state, "last_usage", None) or {}) or None)
 
     def _compaction_summarizer(self):
         """(summarizer callable or None, summary_info) for stage B.
@@ -1027,7 +1031,9 @@ class AgentRuntime:
             data = {
                 key: getattr(usage, key, None)
                 for key in ("input_tokens", "output_tokens", "total_tokens",
-                            "cached_input_tokens", "reasoning_tokens", "cost_usd")
+                            "cached_input_tokens",
+                            "cache_creation_input_tokens",
+                            "reasoning_tokens", "cost_usd")
             }
 
         def as_int(*keys):
@@ -1051,7 +1057,11 @@ class AgentRuntime:
         return {
             "input_tokens": input_tokens,
             "output_tokens": output_tokens,
-            "cached_input_tokens": as_int("cached_input_tokens", "cached_tokens"),
+            "cached_input_tokens": as_int(
+                "cached_input_tokens", "cached_tokens",
+                "cache_read_input_tokens"),
+            "cache_creation_input_tokens": as_int(
+                "cache_creation_input_tokens", "cache_creation_tokens"),
             "reasoning_tokens": as_int("reasoning_tokens"),
             "total_tokens": total,
             "cost_usd": cost,
@@ -1086,8 +1096,15 @@ class AgentRuntime:
 
     def _accumulate_usage(self, usage: dict) -> None:
         for key in ("input_tokens", "output_tokens", "cached_input_tokens",
+                    "cache_creation_input_tokens",
                     "reasoning_tokens", "total_tokens"):
             self.state.usage[key] = self.state.usage.get(key, 0) + usage.get(key, 0)
+        # Stage 62: keep the latest turn's usage for the
+        # prompt-cache view, but only when the turn actually
+        # reported input tokens; a zero-usage turn (mock, legacy)
+        # must not wipe the last real snapshot.
+        if usage.get("input_tokens"):
+            self.state.last_usage = dict(usage)
         cost = usage.get("cost_usd")
         if cost is None:
             input_rate = float(getattr(self.config, "input_cost_per_million_usd", 0) or 0)
@@ -3366,8 +3383,9 @@ class AgentRuntime:
         # Child usage counts against the parent budget and report.
         with self._usage_lock:
             for key in ("input_tokens", "output_tokens",
-                        "cached_input_tokens", "reasoning_tokens",
-                        "total_tokens"):
+                        "cached_input_tokens",
+                        "cache_creation_input_tokens",
+                        "reasoning_tokens", "total_tokens"):
                 self.state.usage[key] = self.state.usage.get(key, 0) \
                     + int(usage.get(key, 0) or 0)
             if cost_known:

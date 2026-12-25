@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.57.0
+
+- Prompt-cache-miss view (Hermes v1.1.1-window delta). Cache
+  writes are now parsed alongside cache reads
+  (`cache_creation_input_tokens`, including the Anthropic
+  per-TTL `cache_creation` block and OpenAI-compatible
+  `cache_creation_tokens`), accumulated per session and per
+  child, and the latest turn's usage is kept as a snapshot.
+  `/context` gains a provider-reported prompt-cache section
+  (session and last turn: prompt, hit, write, miss, hit rate),
+  the desktop context payload carries the same split as
+  structured data, and the status line shows a compact
+  `cache NN%` once a provider has reported cache reads or
+  writes. Provider semantics differ (OpenAI input includes the
+  cached subset; Anthropic input excludes reads and writes),
+  so the split uses a documented heuristic and never invents
+  a hit rate when no prompt tokens were reported.
+
 ## 0.56.0
 
 - Desktop reply-to-message (Hermes v1.1.0 delta). User and

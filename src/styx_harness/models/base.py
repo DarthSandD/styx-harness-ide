@@ -39,6 +39,7 @@ class Usage:
     input_tokens: int = 0
     output_tokens: int = 0
     cached_input_tokens: int = 0
+    cache_creation_input_tokens: int = 0
     reasoning_tokens: int = 0
     total_tokens: int = 0
     cost_usd: Optional[float] = None
@@ -49,6 +50,7 @@ class Usage:
             "input_tokens": self.input_tokens,
             "output_tokens": self.output_tokens,
             "cached_input_tokens": self.cached_input_tokens,
+            "cache_creation_input_tokens": self.cache_creation_input_tokens,
             "reasoning_tokens": self.reasoning_tokens,
             "total_tokens": self.total_tokens,
             "cost_usd": self.cost_usd,
@@ -179,6 +181,24 @@ def usage_from_mapping(
         ("prompt_tokens_details", "input_tokens_details"),
         ("cached_tokens", "cached_input_tokens", "cache_read_input_tokens"),
     )
+    # Cache writes: Anthropic reports cache_creation_input_tokens
+    # (newer responses also break it down under a cache_creation
+    # block by TTL); some OpenAI-compatible providers report
+    # cache_creation_tokens in the prompt-token details.
+    creation = _first_int(
+        data,
+        ("cache_creation_input_tokens", "cache_creation_tokens"),
+    ) or _nested_int(
+        data,
+        ("prompt_tokens_details", "input_tokens_details"),
+        ("cache_creation_input_tokens", "cache_creation_tokens"),
+    )
+    if not creation and isinstance(data.get("cache_creation"), dict):
+        block = data["cache_creation"]
+        creation = (
+            _as_int(block.get("ephemeral_5m_input_tokens"))
+            + _as_int(block.get("ephemeral_1h_input_tokens"))
+        )
     reasoning = _first_int(data, ("reasoning_tokens",)) or _nested_int(
         data,
         ("completion_tokens_details", "output_tokens_details"),
@@ -197,6 +217,7 @@ def usage_from_mapping(
         input_tokens=input_tokens,
         output_tokens=output_tokens,
         cached_input_tokens=cached,
+        cache_creation_input_tokens=creation,
         reasoning_tokens=reasoning,
         total_tokens=total,
         cost_usd=cost,

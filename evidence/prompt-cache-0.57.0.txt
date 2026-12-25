@@ -1,0 +1,15 @@
+parsed usage: {'input_tokens': 1200, 'output_tokens': 300, 'cached_input_tokens': 48000, 'cache_creation_input_tokens': 2000, 'reasoning_tokens': 0, 'total_tokens': 1500, 'cost_usd': None}
+view: {'cached_input_tokens': 48000, 'cache_creation_input_tokens': 2000, 'uncached_input_tokens': 1200, 'prompt_total_tokens': 51200, 'hit_rate': 0.9375}
+openai view: {'cached_input_tokens': 7500, 'cache_creation_input_tokens': 0, 'uncached_input_tokens': 2500, 'prompt_total_tokens': 10000, 'hit_rate': 0.75}
+Context inspector (token counts are estimates, about 4 chars per token; provider usage is truth):
+  tier 1 static system             737
+  conversation user                  8
+  total                            745
+  window 200000 tokens, 0.4% used
+Skills: 0 indexed, loaded: none
+MCP tools: 0 indexed (schemas deferred), loaded: none
+MCP prompts: 0 indexed as skills (mcp__server__prompt; fetched on invocation, approval-gated)
+Repo-map: 0 files scanned, 0 shown
+Prompt cache (provider-reported):
+  session: prompt 101400, hit 96000, write 2000, miss 3400, hit rate 94.7%
+  last turn: prompt 51200, hit 48000, write 2000, miss 1200, hit rate 93.8%

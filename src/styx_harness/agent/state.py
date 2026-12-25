@@ -20,9 +20,13 @@ class AgentState:
         "input_tokens": 0,
         "output_tokens": 0,
         "cached_input_tokens": 0,
+        "cache_creation_input_tokens": 0,
         "reasoning_tokens": 0,
         "total_tokens": 0,
     })
+    # Most recent turn's normalised usage (Stage 62 prompt-cache
+    # view); empty until a turn reports input tokens.
+    last_usage: dict = field(default_factory=dict)
     cost_usd: float = 0.0
     cost_known: bool = False
     messages: list[dict] = field(default_factory=list)

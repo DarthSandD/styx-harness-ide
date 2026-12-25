@@ -892,13 +892,24 @@ class Handler(BaseHTTPRequestHandler):
 
     def _context(self, state) -> dict:
         runtime = state.task_runtime
+        from styx_harness.context_engine import prompt_cache_view
+
         if runtime is not None and runtime.context_engine is not None:
             engine = runtime.context_engine
             messages = runtime.state.messages or \
                 engine.initial_messages("status")
+            usage = dict(getattr(runtime.state, "usage", None) or {})
+            last_usage = dict(
+                getattr(runtime.state, "last_usage", None) or {})
             report = engine.report(messages, runtime._tool_schemas())
+            report["prompt_cache"] = {
+                "session": prompt_cache_view(usage),
+                "last_turn": (prompt_cache_view(last_usage)
+                              if last_usage else None),
+            }
             report["text"] = engine.render_report(
-                messages, runtime._tool_schemas())
+                messages, runtime._tool_schemas(),
+                usage=usage, last_usage=last_usage or None)
             return report
         from styx_harness.context_engine import ContextEngine
 
@@ -908,6 +919,10 @@ class Handler(BaseHTTPRequestHandler):
         try:
             messages = engine.initial_messages("status")
             report = engine.report(messages, [])
+            report["prompt_cache"] = {
+                "session": prompt_cache_view(None),
+                "last_turn": None,
+            }
             report["text"] = engine.render_report(messages, [])
             return report
         finally:

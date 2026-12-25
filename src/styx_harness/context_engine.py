@@ -126,6 +126,75 @@ CONTEXT_TOOLS = {"skill", "tool_search", "mcp_call", "memory_propose",
                  "skill_propose", "session_search"}
 
 
+def _usage_int(usage: dict, keys) -> int:
+    for key in keys:
+        value = usage.get(key)
+        if value is not None:
+            try:
+                return max(0, int(value))
+            except (TypeError, ValueError):
+                return 0
+    return 0
+
+
+def prompt_cache_view(usage) -> dict:
+    """Prompt-cache hit/write/miss split for one usage dict.
+
+    Provider semantics differ, and the usage dict does not say
+    which provider produced it, so this uses a documented
+    heuristic:
+
+    - Anthropic: ``input_tokens`` excludes both cache reads
+      (``cache_read_input_tokens``, normalised to
+      ``cached_input_tokens``) and cache writes
+      (``cache_creation_input_tokens``). The full prompt is
+      input + read + write, and the uncached miss is the plain
+      input count.
+    - OpenAI: ``prompt_tokens``/``input_tokens`` already includes
+      the cached subset, and there is no cache-write count. The
+      full prompt is the input count, and the miss is
+      input - cached.
+
+    A non-zero cache-write count only happens under Anthropic
+    semantics, and cached > input cannot happen under OpenAI
+    semantics, so either signal selects the Anthropic reading;
+    otherwise the OpenAI reading applies. Negative or malformed
+    counts clamp to 0. ``hit_rate`` is cached / prompt_total, or
+    None when no prompt tokens were reported (never a fake 0%).
+    """
+    data = usage if isinstance(usage, dict) else {}
+    input_tokens = _usage_int(data, ("input_tokens", "prompt_tokens"))
+    cached = _usage_int(
+        data, ("cached_input_tokens", "cached_tokens",
+               "cache_read_input_tokens"))
+    creation = _usage_int(
+        data, ("cache_creation_input_tokens", "cache_creation_tokens"))
+    if creation > 0 or cached > input_tokens:
+        prompt_total = input_tokens + cached + creation
+        uncached = input_tokens
+    else:
+        prompt_total = input_tokens
+        uncached = input_tokens - cached
+    return {
+        "cached_input_tokens": cached,
+        "cache_creation_input_tokens": creation,
+        "uncached_input_tokens": uncached,
+        "prompt_total_tokens": prompt_total,
+        "hit_rate": (cached / prompt_total) if prompt_total else None,
+    }
+
+
+def _render_cache_line(label: str, view: dict) -> str:
+    rate = view["hit_rate"]
+    rate_text = "%.1f%%" % (rate * 100) if rate is not None else "n/a"
+    return ("  %s: prompt %d, hit %d, write %d, miss %d, "
+            "hit rate %s"
+            % (label, view["prompt_total_tokens"],
+               view["cached_input_tokens"],
+               view["cache_creation_input_tokens"],
+               view["uncached_input_tokens"], rate_text))
+
+
 class ContextEngine:
     """Builds tier 2 once, serves JIT, compaction state, inspector."""
 
@@ -271,7 +340,8 @@ class ContextEngine:
         }
 
     def render_report(self, messages: list[dict],
-                      tool_schemas: list[dict]) -> str:
+                      tool_schemas: list[dict], usage=None,
+                      last_usage=None) -> str:
         report = self.report(messages, tool_schemas)
         lines = ["Context inspector (token counts are estimates, "
                  "about 4 chars per token; provider usage is truth):"]
@@ -299,6 +369,27 @@ class ContextEngine:
                          % ", ".join(report["instruction_files"]))
         for warning in report["warnings"]:
             lines.append("Warning: %s" % warning)
+        if usage is not None:
+            # Stage 62 prompt-cache view: provider-reported
+            # numbers only. Omitted entirely when the caller has
+            # no usage to show (back-compat); explicit when usage
+            # exists but no provider reported cache numbers yet.
+            session = prompt_cache_view(usage)
+            lines.append("Prompt cache (provider-reported):")
+            if not session["prompt_total_tokens"] and not (
+                    session["cached_input_tokens"]
+                    or session["cache_creation_input_tokens"]):
+                lines.append(
+                    "  no provider cache usage reported yet")
+            else:
+                lines.append(_render_cache_line("session", session))
+                if last_usage:
+                    last = prompt_cache_view(last_usage)
+                    if last["prompt_total_tokens"] or (
+                            last["cached_input_tokens"]
+                            or last["cache_creation_input_tokens"]):
+                        lines.append(
+                            _render_cache_line("last turn", last))
         return "\n".join(lines)
 
     def close(self) -> None:

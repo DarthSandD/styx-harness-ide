@@ -394,6 +394,17 @@ def format_status_line(config, runtime, messages=None) -> str:
         total = int(state.usage.get("total_tokens", 0) or 0)
         if total:
             tokens = " tokens %d" % total
+    # Stage 62: compact prompt-cache hit rate, only once a
+    # provider actually reported cache reads or writes.
+    cache = ""
+    if state is not None and getattr(state, "usage", None):
+        from styx_harness.context_engine import prompt_cache_view
+
+        view = prompt_cache_view(state.usage)
+        if view["prompt_total_tokens"] and (
+                view["cached_input_tokens"]
+                or view["cache_creation_input_tokens"]):
+            cache = "cache %d%%" % round(view["hit_rate"] * 100)
     parts = [model, config.permission_mode, context]
     effort = normalize_effort(getattr(config, "effort", "")) or ""
     if effort:
@@ -402,6 +413,8 @@ def format_status_line(config, runtime, messages=None) -> str:
         parts.append(cost)
     if tokens.strip():
         parts.append(tokens.strip())
+    if cache:
+        parts.append(cache)
     profile = getattr(config, "profile", "default")
     if profile and profile != "default":
         parts.append(profile)
