@@ -222,6 +222,11 @@ class EventStore:
                      prev_hash, digest),
                 )
                 seq = cursor.lastrowid
+                # Close explicitly: a live cursor can keep the
+                # database file handle open past conn.close() on
+                # Windows, which is exactly what the short-lived
+                # connection design exists to avoid.
+                cursor.close()
         return {
             "seq": seq,
             "session_id": session_id,
