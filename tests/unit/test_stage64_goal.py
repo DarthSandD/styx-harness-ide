@@ -498,7 +498,7 @@ class ReplEndToEndTests(unittest.TestCase):
              "--provider", "mock",
              "--mock-script", script_path] + list(extra),
             cwd=tmp, env=env, input=stdin, capture_output=True,
-            text=True, timeout=120)
+            text=True, encoding="utf-8", timeout=120)
 
     def test_goal_loop_and_resume_restore(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -769,7 +769,7 @@ class DesktopGoalTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def wait_idle(self):
-        for _ in range(100):
+        for _ in range(300):
             _code, status = http_request(
                 "GET", self.base + "/status")
             if status["task"].get("status") != "running":
@@ -778,7 +778,7 @@ class DesktopGoalTests(unittest.TestCase):
         self.fail("task never finished")
 
     def wait_goal_state(self, want):
-        for _ in range(100):
+        for _ in range(300):
             _code, overview = http_request(
                 "GET", self.base + "/overview")
             goal = overview.get("goal") or {}

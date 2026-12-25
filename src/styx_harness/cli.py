@@ -5296,7 +5296,21 @@ def _dispatch(args) -> int:
     return args.func(args)
 
 
+def _ensure_utf8_stdio() -> None:
+    """Goal/status glyphs (⊙ ↻ ✓ ⏸) must not crash a legacy
+    Windows console codepage (cp1252) mid-REPL."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            continue
+        try:
+            reconfigure(encoding="utf-8", errors="replace")
+        except (ValueError, OSError):
+            pass
+
+
 def main(argv=None) -> int:
+    _ensure_utf8_stdio()
     args = build_parser().parse_args(argv)
     return _dispatch(args)
 
