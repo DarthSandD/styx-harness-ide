@@ -472,3 +472,37 @@ body { background: color-mix(in srgb, var(--accent) 4%, var(--bg)); }
   .mcp-name { max-width:100%; }
   .mcp-desc { flex-basis:100%; order:3; }
 }
+
+/* Stage 61 reply-to-message: hover/focus Reply on message rows,
+   quote bar above the composer, jump-back quote in sent bubbles.
+   Existing palette only; snippet ellipsizes so the composer and
+   narrow widths never crush. */
+.event .reply-btn { opacity:0; border:none; background:transparent;
+  color:var(--tertiary); font-size:11px; padding:2px 6px;
+  margin-left:8px; vertical-align:baseline; }
+.event:hover .reply-btn, .event:focus-within .reply-btn,
+.event .reply-btn:focus-visible { opacity:1; }
+.event .reply-btn:hover { color:var(--accent); background:var(--active); }
+#reply-bar { display:flex; gap:8px; align-items:center; min-width:0;
+  max-width:720px; margin:0 auto 8px; width:100%;
+  box-sizing:border-box; border:1px solid var(--stroke);
+  border-left:4px solid var(--accent); border-radius:8px;
+  background:var(--bubble); padding:6px 10px; font-size:12px;
+  color:var(--secondary); }
+#reply-bar.hidden { display:none; }
+#reply-bar .reply-label { flex-shrink:0; font-weight:600;
+  color:var(--text); }
+#reply-snippet { flex:1; min-width:0; overflow:hidden;
+  text-overflow:ellipsis; white-space:nowrap; }
+#reply-clear { flex-shrink:0; border:none; background:transparent;
+  color:var(--tertiary); font-size:14px; padding:0 4px; }
+#reply-clear:hover { color:var(--text); background:var(--active); }
+.reply-quote { display:block; width:100%; box-sizing:border-box;
+  text-align:left; border:none; border-left:3px solid var(--accent);
+  background:transparent; color:var(--secondary); font-size:12px;
+  padding:2px 8px; margin:0 0 6px; overflow:hidden;
+  text-overflow:ellipsis; white-space:nowrap; }
+button.reply-quote { cursor:pointer; }
+button.reply-quote:hover { color:var(--text); background:var(--active); }
+.event.reply-highlight { outline:2px solid var(--accent);
+  outline-offset:2px; border-radius:8px; background:var(--active); }

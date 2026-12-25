@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.56.0
+
+- Desktop reply-to-message (Hermes v1.1.0 delta). User and
+  assistant transcript rows, live and replayed, carry a Reply
+  button revealed on hover or keyboard focus; choosing it, or
+  choosing it with text selected inside the row to quote just
+  that excerpt, pins a bounded single-line quote (140 chars)
+  in a bar above the composer, cancellable with its close
+  button or Escape. Sending prefixes the quote to the task
+  text (`> snippet`, blank line, message) so the agent sees
+  exactly what the sent bubble shows, and the bubble's quote
+  jumps back to the original row with a highlight. Client-only:
+  the server already accepts arbitrary task text, so no new
+  endpoint or stored message id. Jump-back is best-effort by
+  design: a live row reference within the session, snippet
+  match against rendered rows after a session replay; a quote
+  whose source cannot be found renders as plain quoted text.
+  Switching sessions or starting a new chat clears any pending
+  reply, a failed send restores both the typed text and the
+  pending reply, and slash commands and the demo task never
+  inherit a pending quote.
+
 ## 0.55.0
 
 - Terminal env secret stripping is always on (Hermes v1.1.0

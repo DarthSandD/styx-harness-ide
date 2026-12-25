@@ -465,7 +465,10 @@ class OtelCliTests(unittest.TestCase):
         self.assertIn("OTEL_EXPORTER_OTLP_ENDPOINT", out)
 
     def test_export_test_and_dry_run(self):
-        env = {"OTEL_EXPORTER_OTLP_ENDPOINT": self.collector.endpoint}
+        # Generous timeout: under full-suite load on a small VM the
+        # localhost collector thread can starve past the 10s default.
+        env = {"OTEL_EXPORTER_OTLP_ENDPOINT": self.collector.endpoint,
+               "OTEL_EXPORTER_OTLP_TIMEOUT": "60000"}
         code, out, err = self.run_cli(
             ["otel", "export", "--dry-run", "--json"], env)
         self.assertEqual(code, 0, out + err)

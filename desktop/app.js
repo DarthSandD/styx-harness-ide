@@ -183,6 +183,123 @@ function recallHistory(direction) {
   input.setSelectionRange(input.value.length, input.value.length);
   return true;
 }
+// Reply-to-message (Stage 61): Reply on a user/assistant row
+// (or on a selected excerpt inside it) quotes a bounded
+// single-line snippet above the composer; sending prefixes the
+// quote to the task text so the agent sees it, exactly as the
+// sent bubble shows it. Client-only: the server already accepts
+// arbitrary task text. The transcript retains no message ids,
+// so jump-back from a sent quote is best-effort: the live source
+// row reference this session, then snippet match against rows
+// rendered in a replayed session.
+let replyTarget = null;
+const replySources = [];
+const REPLY_SNIPPET_MAX = 140;
+function replySnippet(text) {
+  const flat = String(text || "").replace(/\s+/g, " ").trim();
+  if (flat.length <= REPLY_SNIPPET_MAX) return flat;
+  return flat.slice(0, REPLY_SNIPPET_MAX - 1).trimEnd() + "\u2026";
+}
+function formatReplyMessage(snippet, text) {
+  return "> " + snippet + "\n\n" + text;
+}
+function splitReplyQuote(text) {
+  const value = String(text || "");
+  if (!value.startsWith("> ")) return null;
+  const split = value.indexOf("\n\n");
+  if (split < 0) return null;
+  return {snippet: value.slice(2, split), rest: value.slice(split + 2)};
+}
+function renderReplyChip() {
+  const bar = document.getElementById("reply-bar");
+  if (!bar) return;
+  bar.classList.toggle("hidden", !replyTarget);
+  if (replyTarget) {
+    document.getElementById("reply-who").textContent = replyTarget.who;
+    const snippet = document.getElementById("reply-snippet");
+    snippet.textContent = replyTarget.snippet;
+    snippet.title = replyTarget.snippet;
+  }
+}
+function clearReply() {
+  replyTarget = null;
+  renderReplyChip();
+}
+function setReplyTarget(who, text, sourceRow) {
+  const snippet = replySnippet(text);
+  if (!snippet) return;
+  replyTarget = {who, snippet, sourceRow: sourceRow || null};
+  if (sourceRow) {
+    replySources.push({snippet, row: sourceRow});
+    if (replySources.length > 50) replySources.shift();
+  }
+  renderReplyChip();
+  const input = document.getElementById("task-input");
+  if (input) input.focus();
+}
+function findReplySource(snippet) {
+  for (let i = replySources.length - 1; i >= 0; i--) {
+    if (replySources[i].snippet === snippet
+        && replySources[i].row.isConnected) {
+      return replySources[i].row;
+    }
+  }
+  return null;
+}
+function jumpToReplySource(row) {
+  if (!row || !row.isConnected) return;
+  row.scrollIntoView({behavior: "smooth", block: "center"});
+  row.classList.add("reply-highlight");
+  setTimeout(() => row.classList.remove("reply-highlight"), 1600);
+}
+// Append message text to a row; a leading "> snippet" quote (a
+// sent reply) renders as a jump-back control when its source
+// row is known, plain quoted text when it is not.
+function appendMessageText(row, text, sourceRow) {
+  const quote = splitReplyQuote(text);
+  if (!quote) {
+    row.appendChild(document.createTextNode(text));
+    return;
+  }
+  const source = sourceRow || findReplySource(quote.snippet);
+  const quoted = document.createElement(source ? "button" : "span");
+  quoted.className = "reply-quote";
+  quoted.textContent = "> " + quote.snippet;
+  if (source) {
+    quoted.setAttribute("aria-label", "Jump to quoted message");
+    quoted.addEventListener("click", () => jumpToReplySource(source));
+  }
+  row.appendChild(quoted);
+  row.appendChild(document.createTextNode(quote.rest));
+}
+function selectedExcerptIn(row) {
+  const selection = window.getSelection();
+  if (!selection || selection.isCollapsed) return "";
+  if (!row.contains(selection.anchorNode)
+      || !row.contains(selection.focusNode)) return "";
+  return selection.toString();
+}
+function addReplyButton(row, who, getText) {
+  const button = document.createElement("button");
+  button.className = "reply-btn";
+  button.textContent = "Reply";
+  button.setAttribute("aria-label",
+    "Reply to " + (who === "You" ? "your" : who) + " message");
+  // Mousedown would collapse a text selection inside the row
+  // before click fires; capture the excerpt first and keep it.
+  let excerpt = "";
+  button.addEventListener("mousedown", (e) => {
+    excerpt = selectedExcerptIn(row);
+    if (excerpt) e.preventDefault();
+  });
+  button.addEventListener("click", () => {
+    const picked = excerpt || selectedExcerptIn(row);
+    excerpt = "";
+    setReplyTarget(who, picked || getText(), row);
+  });
+  row.appendChild(button);
+  return button;
+}
 function showGhost(text) {
   ghostSuggestion = text;
   document.getElementById("task-ghost").textContent = text;
@@ -361,6 +478,8 @@ document.querySelectorAll(".tabstrip button[data-right]").forEach((b) => b.addEv
 
 on("new-chat", "click", async () => {
   clearGhost();
+  clearReply();
+  replySources.length = 0;
   activeSessionId = "";
   try {
     const fresh = await api("/session/new", {method: "POST"});
@@ -486,6 +605,8 @@ on("refresh-git", "click", async () => {
   document.getElementById("git-status").textContent = data.is_repo ? ("Branch: " + data.branch + "\n" + (data.files.join("\n") || "Clean")) : "Not a git repository in this workspace.";
 });
 function renderSession(detail) {
+  clearReply();
+  replySources.length = 0;
   activeSessionId = detail.id;
   seedPromptHistory(detail.messages);
   if (typeof detail.event_cursor === "number") lastEventId = Math.max(lastEventId, detail.event_cursor);
@@ -498,6 +619,7 @@ function renderSession(detail) {
   strong.textContent = "Session " + detail.id.slice(0, 8) + " - " + detail.status;
   div.appendChild(strong);
   box.appendChild(div);
+  const renderedRows = [];
   (detail.messages || []).forEach((m) => {
     if (!m || (m.role !== "user" && m.role !== "assistant")) return;
     const text = typeof m.content === "string" ? m.content : "";
@@ -507,7 +629,24 @@ function renderSession(detail) {
     const who = document.createElement("strong");
     who.textContent = m.role === "user" ? "You" : "Styx";
     row.appendChild(who);
-    row.appendChild(document.createTextNode(" " + text));
+    row.appendChild(document.createTextNode(" "));
+    // A replayed reply quote jumps to the earliest rendered row
+    // whose flattened text contains the snippet (best-effort:
+    // no message ids survive in the transcript).
+    let source = null;
+    const quote = splitReplyQuote(text);
+    if (quote) {
+      const needle = quote.snippet.replace(/\u2026$/, "");
+      for (let i = renderedRows.length - 1; i >= 0; i--) {
+        if (renderedRows[i].flat.includes(needle)) {
+          source = renderedRows[i].row;
+          break;
+        }
+      }
+    }
+    appendMessageText(row, text, source);
+    addReplyButton(row, who.textContent, () => text);
+    renderedRows.push({flat: text.replace(/\s+/g, " "), row});
     box.appendChild(row);
   });
   // The summary is the final assistant message, already in the
@@ -670,25 +809,48 @@ async function startTask(task) {
   // Composer clears on send (the ghost suggestion needs the empty
   // composer after completion); a failed start restores the text.
   const input = document.getElementById("task-input");
+  // The reply quote rides only on a real composer send: the
+  // demo task and slash commands never inherit it. History and
+  // failure-restore keep the raw typed text, not the quote.
+  const reply = replyTarget && input.value === task
+    && task.trim() && !task.trimStart().startsWith("/")
+    ? replyTarget : null;
+  const sentTask = reply
+    ? formatReplyMessage(reply.snippet, task) : task;
   if (input.value === task) input.value = "";
   document.getElementById("final-report").textContent = "";
   document.getElementById("welcome-intro").style.display = "none";
   try {
-    const started = await api("/task/start", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({task, provider: document.getElementById("provider-select").value, model: currentModel || undefined, permission_mode: document.getElementById("mode-select").value, effort: document.getElementById("effort-select").value, continue: !!activeSessionId, session_id: activeSessionId || undefined, images: pendingImages.length ? pendingImages : undefined})});
+    const started = await api("/task/start", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({task: sentTask, provider: document.getElementById("provider-select").value, model: currentModel || undefined, permission_mode: document.getElementById("mode-select").value, effort: document.getElementById("effort-select").value, continue: !!activeSessionId, session_id: activeSessionId || undefined, images: pendingImages.length ? pendingImages : undefined})});
     pendingImages = []; renderImageChips();
+    if (reply && replyTarget === reply) clearReply();
     if (started.session_id) activeSessionId = started.session_id;
     if (started.model) currentModel = started.model;
     showPresenceWarning(started.presence_warning || "");
   } catch (e) {
     if (!input.value) input.value = task;
+    if (reply && !replyTarget) {
+      replyTarget = reply;
+      renderReplyChip();
+    }
     document.getElementById("task-progress").textContent = "Not started: " + e.message;
     if (/choose a model/.test(e.message)) openModelPicker();
   }
   showPage("page-chat");
 }
 on("start-task", "click", () => startTask(document.getElementById("task-input").value));
+on("reply-clear", "click", () => {
+  clearReply();
+  document.getElementById("task-input").focus();
+});
 on("task-input", "keydown", (e) => {
   const input = document.getElementById("task-input");
+  if (e.key === "Escape" && replyTarget) {
+    e.preventDefault();
+    e.stopPropagation();
+    clearReply();
+    return;
+  }
   if (e.key === "Tab" && ghostSuggestion) {
     // Accept the ghost into the composer; never submit it.
     e.preventDefault();
@@ -820,6 +982,8 @@ async function pollEvents() {
           who.textContent = "Styx";
           row.appendChild(who);
           row.appendChild(document.createElement("span"));
+          addReplyButton(row, "Styx",
+            () => row.querySelector("span").textContent.trim());
           box0.appendChild(row);
         }
         const span = row.querySelector("span");
@@ -899,8 +1063,12 @@ async function pollEvents() {
         if (pl.summary || pl.error) summary += " - " + (pl.summary || pl.error);
       }
       const strong = document.createElement("strong");
-      strong.textContent = summary;
+      if (ev.type === "task.started") appendMessageText(strong, summary);
+      else strong.textContent = summary;
       div.appendChild(strong);
+      if (ev.type === "task.started") {
+        addReplyButton(div, "You", () => summary);
+      }
       if (!div.className.includes("tool")
           && !div.className.includes("user")
           && !div.className.includes("done")) {
