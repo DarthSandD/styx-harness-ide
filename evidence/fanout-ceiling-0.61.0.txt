@@ -1,0 +1,29 @@
+Styx 0.61.0 fan-out aggregate ceiling evidence (scripted providers, no network)
+Generated 2026-12-26 by running the Stage 65 test module verbosely.
+
+test_cost_ceiling_blocks_when_exhausted (tests.unit.test_stage65_fanout.FanoutBudgetUnitTests.test_cost_ceiling_blocks_when_exhausted) ... ok
+test_debit_and_exceeded_and_snapshot (tests.unit.test_stage65_fanout.FanoutBudgetUnitTests.test_debit_and_exceeded_and_snapshot) ... ok
+test_double_settle_cannot_steal_sibling (tests.unit.test_stage65_fanout.FanoutBudgetUnitTests.test_double_settle_cannot_steal_sibling) ... ok
+test_explicit_ask_reserves_and_settle_releases (tests.unit.test_stage65_fanout.FanoutBudgetUnitTests.test_explicit_ask_reserves_and_settle_releases) ... ok
+test_nested_child_draws_parent_headroom (tests.unit.test_stage65_fanout.FanoutBudgetUnitTests.test_nested_child_draws_parent_headroom) ... ok
+test_no_ask_grants_remaining_without_reserving (tests.unit.test_stage65_fanout.FanoutBudgetUnitTests.test_no_ask_grants_remaining_without_reserving) ... ok
+test_parent_limit_clamps_grant (tests.unit.test_stage65_fanout.FanoutBudgetUnitTests.test_parent_limit_clamps_grant) ... ok
+test_spend_draws_reservation_down_no_double_count (tests.unit.test_stage65_fanout.FanoutBudgetUnitTests.test_spend_draws_reservation_down_no_double_count) ... ok
+test_unlimited_never_binds (tests.unit.test_stage65_fanout.FanoutBudgetUnitTests.test_unlimited_never_binds) ... ok
+test_config_env_and_settings_keys (tests.unit.test_stage65_fanout.FanoutRuntimeTests.test_config_env_and_settings_keys) ... ok
+test_cost_ceiling_with_price_table (tests.unit.test_stage65_fanout.FanoutRuntimeTests.test_cost_ceiling_with_price_table) ... ok
+test_explicit_ask_siblings_and_nested_spawn (tests.unit.test_stage65_fanout.FanoutRuntimeTests.test_explicit_ask_siblings_and_nested_spawn) ... ok
+test_negative_ceiling_does_not_disable_parent_bound (tests.unit.test_stage65_fanout.FanoutRuntimeTests.test_negative_ceiling_does_not_disable_parent_bound) ... ok
+test_nested_children_debit_same_ledger (tests.unit.test_stage65_fanout.FanoutRuntimeTests.test_nested_children_debit_same_ledger) ... ok
+test_parallel_children_stop_on_aggregate (tests.unit.test_stage65_fanout.FanoutRuntimeTests.test_parallel_children_stop_on_aggregate) ... ok
+test_parent_budget_bounds_aggregate_by_default (tests.unit.test_stage65_fanout.FanoutRuntimeTests.test_parent_budget_bounds_aggregate_by_default) ... ok
+test_sequential_children_share_ceiling (tests.unit.test_stage65_fanout.FanoutRuntimeTests.test_sequential_children_share_ceiling) ... ok
+test_untrusted_nested_sections_stripped (tests.unit.test_stage65_fanout.FanoutRuntimeTests.test_untrusted_nested_sections_stripped) ... ok
+test_untrusted_workspace_cannot_set_ceilings (tests.unit.test_stage65_fanout.FanoutRuntimeTests.test_untrusted_workspace_cannot_set_ceilings) ... ok
+
+----------------------------------------------------------------------
+Ran 19 tests in 0.552s
+
+OK
+
+Bench styx 0.61.0 local cells: startup pass median 0.475s (under load after full suite), capability_probes pass. Model cells blocked: 9Router 127.0.0.1:20128 unreachable.

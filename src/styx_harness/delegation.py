@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import os
 import re
+import threading
 from dataclasses import dataclass, field
 
 PERMISSION_MODES = ("observe", "ask", "auto", "trusted", "plan")
@@ -356,6 +357,222 @@ def intersect_tools(parent_tools, profile: AgentProfile,
     if allowed_paths:
         tools -= {"bash", "code"}
     return sorted(tools)
+
+
+class FanoutBudget:
+    """Stage 65 aggregate spend ceiling across a whole fan-out.
+
+    Per-child caps alone let N parallel children each spend up to
+    the parent cap, so the aggregate could reach N times the cap.
+    This ledger is shared by every descendant of one root runtime.
+    Each child gets a reservation entry: an explicit envelope ask
+    reserves that headroom before the child starts so parallel
+    siblings see it, while a child with no ask reserves nothing
+    and cannot starve siblings. Every descendant debits its own
+    turns live against the ledger and against every ancestor
+    reservation, drawing reserved headroom down as it is spent,
+    so spent plus reserved never double-counts. A nested child
+    draws its grant from its parent's reserved headroom first.
+    A descendant stops when aggregate spend, or any ancestor
+    reservation's subtree spend, crosses its cap; overshoot is
+    bounded by the turns already in flight when it crosses. A
+    ceiling of 0 means no aggregate limit on that axis. Cost only
+    accumulates when the provider (or the local price table)
+    actually reported it, the same honesty rule as the session
+    cost budget: unknown cost is never invented, so a cost
+    ceiling cannot bind a route that reports no cost, and a
+    mixed known/unknown total is a lower bound.
+    """
+
+    def __init__(self, max_tokens: int = 0, max_cost_usd: float = 0.0):
+        self.max_tokens = max(0, int(max_tokens or 0))
+        self.max_cost_usd = max(0.0, float(max_cost_usd or 0.0))
+        self.spent_tokens = 0
+        self.spent_cost_usd = 0.0
+        self.cost_known = False
+        self._entries: dict = {}
+        self._next_id = 0
+        self._lock = threading.Lock()
+
+    def _reserved(self, axis: str) -> float:
+        return sum(entry[axis] for entry in self._entries.values())
+
+    def reserve(self, want_tokens: int, want_cost_usd: float,
+                limit_tokens: int = 0, limit_cost_usd: float = 0.0,
+                parent_id=None) -> dict:
+        """Grant a child's cap against the aggregate ceiling.
+
+        want_* is the envelope's explicit ask (0 = none, reserves
+        nothing); limit_* is an outside cap such as the parent's
+        remaining budget (0 = none); parent_id is the spawning
+        runtime's reservation, whose reserved headroom the child
+        may draw from. Returns {id, tokens, cost_usd, reason}; a
+        granted cap of 0 on an axis means unlimited on that axis.
+        When the available headroom is exhausted, reason names it
+        and the child must not start.
+        """
+        want_tokens = max(0, int(want_tokens or 0))
+        want_cost_usd = max(0.0, float(want_cost_usd or 0.0))
+        with self._lock:
+            parent = self._entries.get(parent_id) or {}
+            caps = [v for v in (want_tokens, int(limit_tokens or 0))
+                    if v]
+            granted_tokens = min(caps) if caps else 0
+            reserved_tokens = 0
+            if self.max_tokens:
+                available = (self.max_tokens - self.spent_tokens
+                             - self._reserved("reserved_tokens")
+                             + parent.get("reserved_tokens", 0))
+                if available <= 0:
+                    return {"id": None, "tokens": 0, "cost_usd": 0.0,
+                            "reason": (
+                                "fan-out aggregate token ceiling "
+                                "exhausted (%d spent or reserved of "
+                                "%d); child not started"
+                                % (self.spent_tokens
+                                   + self._reserved("reserved_tokens"),
+                                   self.max_tokens))}
+                granted_tokens = (available if not granted_tokens
+                                  else min(granted_tokens, available))
+                reserved_tokens = granted_tokens if want_tokens else 0
+            elif want_tokens:
+                reserved_tokens = granted_tokens
+            cost_caps = [v for v in (want_cost_usd,
+                                     float(limit_cost_usd or 0.0)) if v]
+            granted_cost = min(cost_caps) if cost_caps else 0.0
+            reserved_cost = 0.0
+            if self.max_cost_usd:
+                available_cost = (
+                    self.max_cost_usd - self.spent_cost_usd
+                    - self._reserved("reserved_cost_usd")
+                    + parent.get("reserved_cost_usd", 0.0))
+                if available_cost <= 0:
+                    return {"id": None, "tokens": 0, "cost_usd": 0.0,
+                            "reason": (
+                                "fan-out aggregate cost ceiling "
+                                "exhausted (%.6f spent or reserved "
+                                "of %.6f USD); child not started"
+                                % (self.spent_cost_usd
+                                   + self._reserved(
+                                       "reserved_cost_usd"),
+                                   self.max_cost_usd))}
+                granted_cost = (available_cost if not granted_cost
+                                else min(granted_cost, available_cost))
+                reserved_cost = granted_cost if want_cost_usd else 0.0
+            elif want_cost_usd:
+                reserved_cost = granted_cost
+            # No transfer bookkeeping: the parent's reserved
+            # headroom stays on its entry and every descendant
+            # debit draws it down, so the availability formula
+            # above (ceiling - spent - reserved + parent
+            # reserved) is what lets a nested child draw from
+            # its parent's ask without double-committing.
+            self._next_id += 1
+            entry_id = self._next_id
+            self._entries[entry_id] = {
+                "cap_tokens": granted_tokens,
+                "cap_cost_usd": granted_cost,
+                "reserved_tokens": reserved_tokens,
+                "reserved_cost_usd": reserved_cost,
+                "spent_tokens": 0,
+                "spent_cost_usd": 0.0,
+                "cost_known": False,
+            }
+            return {"id": entry_id, "tokens": granted_tokens,
+                    "cost_usd": granted_cost, "reason": ""}
+
+    def debit(self, chain, tokens: int, cost_usd,
+              cost_known: bool) -> None:
+        """Record one descendant turn's actual spend, live.
+
+        Draws down reserved headroom on every ancestor entry in
+        chain, so spent plus reserved stays the committed total.
+        """
+        tokens = max(0, int(tokens or 0))
+        with self._lock:
+            self.spent_tokens += tokens
+            if cost_known and cost_usd is not None:
+                self.spent_cost_usd += max(0.0, float(cost_usd))
+                self.cost_known = True
+            for entry_id in chain or ():
+                entry = self._entries.get(entry_id)
+                if entry is None:
+                    continue
+                entry["spent_tokens"] += tokens
+                entry["reserved_tokens"] = max(
+                    0, entry["reserved_tokens"] - tokens)
+                if cost_known and cost_usd is not None:
+                    entry["spent_cost_usd"] += max(0.0, float(cost_usd))
+                    entry["cost_known"] = True
+                    entry["reserved_cost_usd"] = max(
+                        0.0, entry["reserved_cost_usd"]
+                        - float(cost_usd))
+
+    def settle(self, entry_id) -> None:
+        """Release a child's reservation when it finishes.
+
+        Actual spend was already debited live per turn, so
+        settling only frees the remaining reserved headroom.
+        Identity-based: settling twice, or after a deferred
+        timeout settle, cannot steal a sibling's reservation.
+        """
+        with self._lock:
+            self._entries.pop(entry_id, None)
+
+    def exceeded(self, chain=()) -> str:
+        """Stop reason when aggregate or subtree spend crossed."""
+        with self._lock:
+            if self.max_tokens and self.spent_tokens > self.max_tokens:
+                return ("stopped: fan-out aggregate token ceiling "
+                        "exceeded (%d > %d)"
+                        % (self.spent_tokens, self.max_tokens))
+            if (self.max_cost_usd and self.cost_known
+                    and self.spent_cost_usd > self.max_cost_usd):
+                return ("stopped: fan-out aggregate cost ceiling "
+                        "exceeded (%.6f > %.6f USD)"
+                        % (self.spent_cost_usd, self.max_cost_usd))
+            for entry_id in chain or ():
+                entry = self._entries.get(entry_id)
+                if entry is None:
+                    continue
+                if (entry["cap_tokens"]
+                        and entry["spent_tokens"]
+                        > entry["cap_tokens"]):
+                    return ("stopped: subagent budget exceeded "
+                            "(%d > %d tokens in this subtree)"
+                            % (entry["spent_tokens"],
+                               entry["cap_tokens"]))
+                if (entry["cap_cost_usd"] and entry["cost_known"]
+                        and entry["spent_cost_usd"]
+                        > entry["cap_cost_usd"]):
+                    return ("stopped: subagent budget exceeded "
+                            "(%.6f > %.6f USD in this subtree)"
+                            % (entry["spent_cost_usd"],
+                               entry["cap_cost_usd"]))
+            return ""
+
+    def snapshot(self) -> dict:
+        with self._lock:
+            reserved_tokens = self._reserved("reserved_tokens")
+            reserved_cost = self._reserved("reserved_cost_usd")
+            return {
+                "max_tokens": self.max_tokens,
+                "max_cost_usd": self.max_cost_usd,
+                "spent_tokens": self.spent_tokens,
+                "spent_cost_usd": (self.spent_cost_usd
+                                   if self.cost_known else None),
+                "cost_known": self.cost_known,
+                "reserved_tokens": reserved_tokens,
+                "reserved_cost_usd": reserved_cost,
+                "remaining_tokens": (
+                    max(0, self.max_tokens - self.spent_tokens
+                        - reserved_tokens)
+                    if self.max_tokens else None),
+                "remaining_cost_usd": (
+                    max(0.0, self.max_cost_usd - self.spent_cost_usd
+                        - reserved_cost)
+                    if self.max_cost_usd else None),
+            }
 
 
 def normalize_envelope(args) -> dict:

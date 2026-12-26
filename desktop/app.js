@@ -514,6 +514,21 @@ async function loadStatus() {
       " (" + (ctx.fraction * 100).toFixed(1) + "%)";
     document.getElementById("status-cost").textContent =
       s.cost && s.cost.known ? "cost USD " + s.cost.usd.toFixed(6) : "cost unknown";
+    if (s.fanout && (s.fanout.max_tokens || s.fanout.max_cost_usd)) {
+      const parts = [];
+      if (s.fanout.max_tokens) {
+        parts.push(s.fanout.spent_tokens + "/" +
+                   s.fanout.max_tokens + " tok");
+      }
+      if (s.fanout.max_cost_usd) {
+        parts.push(s.fanout.spent_cost_usd == null
+          ? "cost unknown/" + s.fanout.max_cost_usd.toFixed(4)
+          : "USD " + s.fanout.spent_cost_usd.toFixed(4) + "/" +
+            s.fanout.max_cost_usd.toFixed(4));
+      }
+      document.getElementById("status-cost").textContent +=
+        " \u00b7 fan-out " + parts.join(" ");
+    }
     document.getElementById("status-inbox").textContent = "inbox " + s.inbox_pending;
     if (s.version) document.getElementById("status-version").textContent = "Styx " + s.version;
     const providerSelect = document.getElementById("provider-select");

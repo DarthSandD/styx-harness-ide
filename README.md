@@ -98,8 +98,9 @@ First run is local-only: the desktop defaults to the offline mock.
   shows estimated tokens by category.
 - Subagents with fresh context, Markdown profiles, permission
   intersection (a child never exceeds its parent), depth and
-  parallel caps, budgets, worktree isolation, and background
-  sessions. MCP tools are inherited by children with schemas
+  parallel caps, per-child budgets under one aggregate fan-out
+  spend ceiling shared by every descendant, worktree isolation,
+  and background sessions. MCP tools are inherited by children with schemas
   deferred again and exact approval routed to the human.
 - Vision input: attach images to a turn with `styx run --image
   PATH`, `/image <path>` in the REPL/TUI, ACP image blocks, or

@@ -1,5 +1,42 @@
 # Changelog
 
+## 0.61.0
+
+- Subagent fan-out aggregate spend ceiling. Per-child caps alone
+  let N parallel children each spend up to the full parent cap;
+  now every descendant of one root session shares one ledger.
+  `fanout_max_total_tokens` / `fanout_max_cost_usd` (settings,
+  `STYX_FANOUT_MAX_TOTAL_TOKENS` / `STYX_FANOUT_MAX_COST_USD`,
+  `--fanout-max-total-tokens` / `--fanout-max-cost-usd`) set the
+  aggregate ceiling; with neither set, the session
+  `max_total_tokens` / `max_cost_usd` budget bounds the aggregate
+  instead, and the tighter of the two wins when both are set. A
+  child's grant is what remains (envelope ask clamped to the
+  parent's remaining budget and the ledger's remaining ceiling),
+  never the full parent cap again. An explicit envelope budget
+  reserves its ask before the child starts so parallel siblings
+  see it; a child with no ask reserves nothing and cannot starve
+  siblings. Every descendant debits its own turns live, a
+  descendant stops when aggregate spend crosses the ceiling
+  (overshoot bounded by turns already in flight), the root keeps
+  running to wrap up, and a new child is refused with a plain
+  reason once the ceiling is exhausted. Nested children and
+  workflow agents debit the same ledger; a hook-denied start
+  releases its reservation in full. Delegate results carry
+  `budget_granted` and the `fanout` ledger snapshot; the desktop
+  overview carries the same snapshot and the status bar shows
+  fan-out spend when a ceiling is set. Cost ceilings bind only
+  when cost is reported or a price table is set, never on
+  invented numbers. The ceiling keys, and the session token/cost
+  ceilings and price table they are measured against (including
+  the nested `limits:` / `budgets:` / `cost:` / `pricing:`
+  sections), are operator configuration blocked from untrusted
+  workspace settings. Not counted against the ceiling: advisor
+  consults, goal judge calls, compaction summaries, and
+  reflection, which keep their own caps as before; the ledger is
+  per root runtime, so a resumed session starts a fresh aggregate
+  like the session budgets do.
+
 ## 0.60.0
 
 - Persistent `/goal` loop (Hermes v1.1.x semantics). `/goal

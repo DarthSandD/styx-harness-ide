@@ -1054,6 +1054,10 @@ class Handler(BaseHTTPRequestHandler):
             "goal": _goal_payload(state),
             "task": state.current_task,
             "context": context, "cost": cost,
+            # Stage 65 aggregate fan-out ceiling, from the live
+            # runtime ledger; null until a runtime exists.
+            "fanout": (runtime.fanout_snapshot()
+                       if runtime is not None else None),
             "inbox_pending": len(store.pending()),
             "cron": {"jobs": len(jobs),
                      "enabled": sum(1 for j in jobs if j.get("enabled"))},

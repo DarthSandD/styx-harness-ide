@@ -176,7 +176,8 @@ class AgentRuntime:
                  profiles=None, depth=0, allowed_tools=None,
                  allowed_paths=None, system_extra="",
                  provider_factory=None, approval_lock=None,
-                 parent_session_id="", plugins=None):
+                 parent_session_id="", plugins=None,
+                 fanout_budget=None, fanout_chain=()):
         self.config = config
         self.provider = provider
         self.workspace = workspace
@@ -346,6 +347,34 @@ class AgentRuntime:
         self._children_lock = threading.Lock()
         self._active_children: set = set()
         self._usage_lock = threading.Lock()
+        # Stage 65 fan-out aggregate ceiling. The ledger is
+        # created at the root runtime and shared by every
+        # descendant, so parallel siblings and nested children
+        # reserve against one ceiling. Its ceiling is the tighter
+        # of the operator's fan-out setting and this session's own
+        # token/cost budget; with neither set it never binds.
+        if fanout_budget is None:
+            from styx_harness.delegation import FanoutBudget
+
+            def _tighter(a, b):
+                # Only positive values are ceilings; a negative
+                # setting must not silently disable the bound.
+                values = [v for v in (a, b) if v and v > 0]
+                return min(values) if values else 0
+
+            fanout_budget = FanoutBudget(
+                max_tokens=_tighter(
+                    int(getattr(config, "fanout_max_total_tokens", 0)
+                        or 0),
+                    int(getattr(config, "max_total_tokens", 0) or 0)),
+                max_cost_usd=_tighter(
+                    float(getattr(config, "fanout_max_cost_usd", 0)
+                          or 0),
+                    float(getattr(config, "max_cost_usd", 0) or 0)))
+        self.fanout_budget = fanout_budget
+        self.fanout_chain = tuple(fanout_chain or ())
+        self._resuming_children: set = set()
+        self._resuming_lock = threading.Lock()
         self.tools_used: dict = {}
         # Stage 4 learning state.
         self._learning_store = None
@@ -1135,7 +1164,19 @@ class AgentRuntime:
         if cost is not None:
             self.state.cost_usd += float(cost)
             self.state.cost_known = True
+        # Stage 65: descendants debit the shared fan-out ledger
+        # live, so siblings see aggregate spend as it happens.
+        # The root's own turns are not fan-out spend.
+        if getattr(self, "depth", 0) > 0:
+            self.fanout_budget.debit(
+                getattr(self, "fanout_chain", ()),
+                usage.get("total_tokens", 0),
+                cost, cost is not None)
         return cost
+
+    def fanout_snapshot(self) -> dict:
+        """Stage 65 aggregate fan-out ceiling state, for surfaces."""
+        return self.fanout_budget.snapshot()
 
     def _budget_exceeded(self) -> str:
         max_tokens = int(getattr(self.config, "max_total_tokens", 0) or 0)
@@ -1146,6 +1187,13 @@ class AgentRuntime:
         if max_cost and self.state.cost_known and self.state.cost_usd > max_cost:
             return "stopped: max_cost_usd budget exceeded (%.6f > %.6f)" % (
                 self.state.cost_usd, max_cost)
+        # Stage 65: a descendant also stops when the whole
+        # fan-out crosses its aggregate ceiling, even if its own
+        # cap still has room. The root keeps running so it can
+        # wrap up; further children are blocked at spawn.
+        if getattr(self, "depth", 0) > 0:
+            return self.fanout_budget.exceeded(
+                getattr(self, "fanout_chain", ()))
         return ""
 
     # -- approvals ----------------------------------------------------
@@ -2882,6 +2930,21 @@ class AgentRuntime:
                     return self._blocked_result("cancelled by user"), "cancel"
                 return self._blocked_result(
                     "approval rejected for %s" % key), "rejected"
+        if resume_session is not None:
+            child_id = str(resume_session.get("id") or "")
+            with self._resuming_lock:
+                if child_id in self._resuming_children:
+                    return self._blocked_result(
+                        "child session %r is already resuming"
+                        % child_id), "blocked"
+                self._resuming_children.add(child_id)
+            try:
+                return self._run_child(
+                    envelope, profile,
+                    resume_session=resume_session)
+            finally:
+                with self._resuming_lock:
+                    self._resuming_children.discard(child_id)
         return self._run_child(envelope, profile,
                                resume_session=resume_session)
 
@@ -2929,6 +2992,65 @@ class AgentRuntime:
         return stored, ""
 
     def _run_child(self, envelope: dict, profile,
+                   resume_session: dict | None = None) -> tuple[dict, str]:
+        """Reserve fan-out headroom, run the child, settle always.
+
+        The reservation settles in a finally, so no exception
+        path inside the child setup or run can leak it and shrink
+        the ceiling for the rest of the session. A timed-out
+        child that ignores cancellation defers its settle until
+        its thread actually ends (see _run_child_once).
+        """
+        budget = envelope["budget"]
+        parent_token_cap = int(
+            getattr(self.config, "max_total_tokens", 0) or 0)
+        limit_tokens = 0
+        if parent_token_cap > 0:
+            remaining_tokens = (parent_token_cap
+                                - int(self.state.usage.get(
+                                    "total_tokens", 0) or 0))
+            if remaining_tokens <= 0:
+                return self._blocked_result(
+                    "parent token budget exhausted (%d of %d used); "
+                    "child not started"
+                    % (self.state.usage.get("total_tokens", 0),
+                       parent_token_cap)), "blocked"
+            limit_tokens = remaining_tokens
+        parent_cost_cap = float(
+            getattr(self.config, "max_cost_usd", 0) or 0)
+        limit_cost = 0.0
+        if parent_cost_cap > 0:
+            if self.state.cost_known:
+                remaining_cost = parent_cost_cap - self.state.cost_usd
+                if remaining_cost <= 0:
+                    return self._blocked_result(
+                        "parent cost budget exhausted (%.6f of %.6f "
+                        "USD used); child not started"
+                        % (self.state.cost_usd,
+                           parent_cost_cap)), "blocked"
+                limit_cost = remaining_cost
+            else:
+                limit_cost = parent_cost_cap
+        grant = self.fanout_budget.reserve(
+            int(budget["tokens"] or 0),
+            float(budget["cost_usd"] or 0),
+            limit_tokens=limit_tokens, limit_cost_usd=limit_cost,
+            parent_id=(self.fanout_chain[-1]
+                       if self.fanout_chain else None))
+        if grant["reason"]:
+            self._record({"type": "fanout_ceiling_blocked",
+                          "profile": profile.name,
+                          "error": redact_text(grant["reason"])})
+            return self._blocked_result(grant["reason"]), "blocked"
+        try:
+            return self._run_child_granted(
+                envelope, profile, grant,
+                resume_session=resume_session)
+        finally:
+            if not grant.get("deferred_settle"):
+                self.fanout_budget.settle(grant["id"])
+
+    def _run_child_granted(self, envelope: dict, profile, grant: dict,
                    resume_session: dict | None = None) -> tuple[dict, str]:
         from dataclasses import replace as _replace
 
@@ -2984,16 +3106,8 @@ class AgentRuntime:
             child_tools = [name for name in child_tools
                            if name != "delegate"]
         budget = envelope["budget"]
-        parent_token_cap = int(
-            getattr(self.config, "max_total_tokens", 0) or 0)
-        child_token_cap = budget["tokens"] or parent_token_cap
-        if parent_token_cap and child_token_cap:
-            child_token_cap = min(child_token_cap, parent_token_cap)
-        parent_cost_cap = float(
-            getattr(self.config, "max_cost_usd", 0) or 0)
-        child_cost_cap = budget["cost_usd"] or parent_cost_cap
-        if parent_cost_cap and child_cost_cap:
-            child_cost_cap = min(child_cost_cap, parent_cost_cap)
+        child_token_cap = grant["tokens"]
+        child_cost_cap = grant["cost_usd"]
         child_time_cap = budget["time_seconds"] or float(
             self.config.max_session_seconds or 600.0)
         child_config = _replace(
@@ -3205,6 +3319,9 @@ class AgentRuntime:
                 # worktree.
                 from styx_harness.worktree import cleanup
                 cleanup(self.config.data_dir, worktree_record)
+            # The child never ran; the wrapper settles its
+            # reservation in full, so a denied start costs no
+            # aggregate budget.
             return self._blocked_result(
                 "SubagentStart hook denied: %s" % reason), "blocked"
         if start_hook is not None:
@@ -3237,7 +3354,9 @@ class AgentRuntime:
             system_extra=system_extra,
             provider_factory=self.provider_factory,
             approval_lock=self._approval_lock,
-            parent_session_id=self.session.get("id", ""))
+            parent_session_id=self.session.get("id", ""),
+            fanout_budget=self.fanout_budget,
+            fanout_chain=self.fanout_chain + (grant["id"],))
         if self.approval_callback is not None:
             parent_callback = self.approval_callback
             identity = "[subagent %s %s depth %d] " % (
@@ -3293,7 +3412,8 @@ class AgentRuntime:
                 if not resume_messages:
                     resume_messages = None
             result, timed_out = self._run_child_once(
-                child, child_task, resume_messages, deadline)
+                child, child_task, resume_messages, deadline,
+                grant=grant)
             # SubagentStop: matcher is the profile name. A deny
             # (decision block/deny or exit 2) sends the reason
             # back to the child as a continuation instead of
@@ -3338,7 +3458,7 @@ class AgentRuntime:
                     child,
                     "A SubagentStop hook blocked stopping: %s\n"
                     "Address this, then finish." % reason,
-                    result.get("messages"), deadline)
+                    result.get("messages"), deadline, grant=grant)
             if stop_contexts and result is not None:
                 result = dict(result)
                 result["summary"] = (
@@ -3363,7 +3483,8 @@ class AgentRuntime:
                         child,
                         repair_prompt(envelope["output_schema"],
                                       schema_errors),
-                        result.get("messages"), deadline)
+                        result.get("messages"), deadline,
+                        grant=grant)
                     if result is None \
                             or result.get("status") != "finished":
                         break
@@ -3411,6 +3532,8 @@ class AgentRuntime:
             summary = summary[:MAX_CHILD_SUMMARY_CHARS] + \
                 "\n[child summary truncated at %d chars]" \
                 % MAX_CHILD_SUMMARY_CHARS
+        # The child's turns already debited the shared fan-out
+        # ledger live; the wrapper settles its reservation.
         # Child usage counts against the parent budget and report.
         with self._usage_lock:
             for key in ("input_tokens", "output_tokens",
@@ -3467,6 +3590,11 @@ class AgentRuntime:
             "output": parsed_output if not schema_errors else None,
             "schema_errors": schema_errors,
             "failures": failures,
+            # Stage 65: the cap this child was granted from the
+            # aggregate ceiling, and the ledger after settling.
+            "budget_granted": {"tokens": child_token_cap,
+                               "cost_usd": child_cost_cap},
+            "fanout": self.fanout_budget.snapshot(),
         }
         if model_note:
             data["model_note"] = model_note
@@ -3486,7 +3614,8 @@ class AgentRuntime:
                 "metadata": {"child_session_id": child_id}}, \
             ("ok" if ok else "error")
 
-    def _run_child_once(self, child, task, messages, deadline):
+    def _run_child_once(self, child, task, messages, deadline,
+                        grant=None):
         """Run one child turn in a daemon thread.
 
         Returns (result or None, timed_out). Parent cancellation
@@ -3519,6 +3648,26 @@ class AgentRuntime:
                     # on in a daemon thread and its late result is
                     # discarded, which the timeout result states.
                     thread.join(timeout=0.5)
+                    if thread.is_alive() and grant is not None:
+                        # The child ignored cancellation and may
+                        # keep spending in its daemon thread. Its
+                        # turns still debit the ledger live, and
+                        # its reservation settles only when the
+                        # thread actually ends, so siblings are
+                        # not granted headroom it is still using.
+                        grant["deferred_settle"] = True
+                        ledger = self.fanout_budget
+                        entry_id = grant["id"]
+
+                        def _settle_when_done(_thread=thread,
+                                              _ledger=ledger,
+                                              _id=entry_id):
+                            _thread.join()
+                            _ledger.settle(_id)
+
+                        threading.Thread(
+                            target=_settle_when_done, daemon=True,
+                            name="styx-child-settle").start()
                     break
                 wait = min(wait, max(0.05, remaining))
             thread.join(timeout=wait)

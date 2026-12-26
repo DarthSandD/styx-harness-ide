@@ -39,6 +39,23 @@ budget flags (`--max-iterations`, `--max-total-tokens`,
 `styx <command> --help` for the exact flags of each command; this
 table is checked against that help.
 
+Subagent spend has an aggregate ceiling, not just per-child caps:
+`--fanout-max-total-tokens` / `--fanout-max-cost-usd` (settings
+`fanout_max_total_tokens` / `fanout_max_cost_usd`, env
+`STYX_FANOUT_MAX_TOTAL_TOKENS` / `STYX_FANOUT_MAX_COST_USD`) bound
+what all descendants of one session run may spend together. Parallel
+siblings and nested children share the one ceiling: an explicit
+delegate budget reserves its ask, every child debits its turns as
+they happen, a child stops when the aggregate crosses, and a new
+child is refused once the ceiling is exhausted. With no fan-out
+ceiling set, the session `--max-total-tokens` / `--max-cost-usd`
+budget bounds the aggregate instead; a child's grant is always
+what remains, never the full parent cap again. Cost ceilings bind
+only when cost is actually reported or a price table is set.
+These ceilings are operator configuration: an untrusted workspace
+cannot set them, nor the session ceilings they are measured
+against.
+
 | Command | Purpose |
 |---|---|
 | `styx run --task "..."` | Run one task. `--interactive` prompts for exact approvals. `--output-format json` prints a JSON envelope. `--output-schema file.json` requires schema-valid output. Exit 0 finished, 1 stopped, 3 schema-invalid. |

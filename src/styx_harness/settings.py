@@ -29,6 +29,17 @@ UNTRUSTED_BLOCKED_KEYS = (
     # widen how deep or wide subagents run, or switch code on.
     "max_delegation_depth", "max_parallel_children",
     "delegation_enabled", "code_tool_enabled",
+    # Stage 65 fan-out aggregate ceiling: an untrusted repo must
+    # not raise (token spend) or lower the operator's ceiling on
+    # total subagent spend. The session ceilings and the price
+    # table they are measured against are the same class of
+    # operator choice, so they are blocked here too, including
+    # inside nested sections (limits/budgets/provider/...), which
+    # the loader strips below.
+    "fanout_max_total_tokens", "fanout_max_cost_usd",
+    "max_total_tokens", "max_cost_usd", "max_tool_calls",
+    "input_cost_per_million_usd", "output_cost_per_million_usd",
+    "input_cost_per_million", "output_cost_per_million",
     # Stage 35 workflows: an untrusted repo must not switch the
     # workflow tool on or widen its agent cap (token spend).
     "workflows_enabled", "workflow_max_agents",
@@ -320,6 +331,24 @@ def _flatten_hooks(raw, scope, warnings):
     return result
 
 
+
+def _strip_blocked(value: dict, path: str, scope: str,
+                   warnings: list) -> dict:
+    """Copy a settings section without untrusted-blocked keys."""
+    kept = {}
+    for key, item in value.items():
+        if key in UNTRUSTED_BLOCKED_KEYS:
+            warnings.append(
+                "Dropped %s.%s from %s settings: workspace is not "
+                "trusted" % (path, key, scope))
+            continue
+        if isinstance(item, dict):
+            item = _strip_blocked(item, "%s.%s" % (path, key),
+                                  scope, warnings)
+        kept[key] = item
+    return kept
+
+
 def load_settings(workspace, user_home=None, trust_store_path=None,
                   trust_workspace=False, styx_home=None):
     workspace = os.path.abspath(os.path.expanduser(str(workspace)))
@@ -348,6 +377,12 @@ def load_settings(workspace, user_home=None, trust_store_path=None,
                     "Dropped %s from %s settings: workspace is not trusted"
                     % (key, scope))
                 continue
+            if untrusted_repo_scope and isinstance(value, dict):
+                # Nested sections (limits, budgets, provider,
+                # learning, ...) are applied field by field, so a
+                # blocked key must not ride in inside one.
+                value = _strip_blocked(value, key, scope,
+                                       loaded.warnings)
             loaded.values[key] = value
             loaded.provenance[key] = scope
             if key in ("mcpServers", "mcp_servers") and \

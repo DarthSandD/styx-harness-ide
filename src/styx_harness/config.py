@@ -121,6 +121,16 @@ class StyxConfig:
     max_tool_calls: int = 0
     max_total_tokens: int = 0
     max_cost_usd: float = 0.0
+    # Stage 65 fan-out aggregate ceiling: total tokens / cost all
+    # subagent descendants of one root session may spend together,
+    # reserved before each child starts so parallel siblings share
+    # one ceiling instead of each getting the full parent cap.
+    # 0 means no separate fan-out ceiling; the parent session
+    # budget above still bounds the aggregate when it is set.
+    # Operator choices (token spend), blocked from untrusted
+    # workspace settings.
+    fanout_max_total_tokens: int = 0
+    fanout_max_cost_usd: float = 0.0
     stuck_repeat_limit: int = 3
     # Optional local price table. Both stay 0 unless the user sets
     # them, in which case cost is reported as unknown, never invented.
@@ -336,6 +346,11 @@ class StyxConfig:
             max_tool_calls=_env_int("STYX_MAX_TOOL_CALLS", defaults.max_tool_calls),
             max_total_tokens=_env_int("STYX_MAX_TOTAL_TOKENS", defaults.max_total_tokens),
             max_cost_usd=_env_float("STYX_MAX_COST_USD", defaults.max_cost_usd),
+            fanout_max_total_tokens=_env_int(
+                "STYX_FANOUT_MAX_TOTAL_TOKENS",
+                defaults.fanout_max_total_tokens),
+            fanout_max_cost_usd=_env_float(
+                "STYX_FANOUT_MAX_COST_USD", defaults.fanout_max_cost_usd),
             stuck_repeat_limit=_env_int(
                 "STYX_STUCK_REPEAT_LIMIT", defaults.stuck_repeat_limit),
             input_cost_per_million_usd=_env_float_any(

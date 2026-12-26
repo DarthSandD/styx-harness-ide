@@ -679,6 +679,8 @@ _ENV_FIELDS = {
     "STYX_MAX_TOOL_CALLS": "max_tool_calls",
     "STYX_MAX_TOTAL_TOKENS": "max_total_tokens",
     "STYX_MAX_COST_USD": "max_cost_usd",
+    "STYX_FANOUT_MAX_TOTAL_TOKENS": "fanout_max_total_tokens",
+    "STYX_FANOUT_MAX_COST_USD": "fanout_max_cost_usd",
     "STYX_STUCK_REPEAT_LIMIT": "stuck_repeat_limit",
     "STYX_INPUT_COST_PER_MILLION_USD": "input_cost_per_million_usd",
     "STYX_INPUT_COST_PER_MILLION": "input_cost_per_million_usd",
@@ -839,7 +841,9 @@ def load_config(args) -> StyxConfig:
     if getattr(args, "session_id", ""):
         config.session_id = args.session_id
     for field_name in ("max_iterations", "max_tokens", "max_tool_calls",
-                       "max_total_tokens", "max_cost_usd", "stuck_repeat_limit"):
+                       "max_total_tokens", "max_cost_usd",
+                       "fanout_max_total_tokens", "fanout_max_cost_usd",
+                       "stuck_repeat_limit"):
         value = getattr(args, field_name, None)
         if value is not None:
             setattr(config, field_name, value)
@@ -1622,6 +1626,15 @@ def _add_global_args(target, suppress: bool) -> None:
                         default=None if not suppress else argparse.SUPPRESS)
     target.add_argument("--max-cost-usd", type=float,
                         default=None if not suppress else argparse.SUPPRESS)
+    target.add_argument("--fanout-max-total-tokens", type=int,
+                        default=None if not suppress else argparse.SUPPRESS,
+                        help="aggregate token ceiling across all "
+                             "subagent descendants (0 = no separate "
+                             "fan-out ceiling)")
+    target.add_argument("--fanout-max-cost-usd", type=float,
+                        default=None if not suppress else argparse.SUPPRESS,
+                        help="aggregate cost ceiling in USD across "
+                             "all subagent descendants")
     target.add_argument("--stuck-repeat-limit", type=int,
                         default=None if not suppress else argparse.SUPPRESS)
     target.add_argument("--auto-approve-medium", action="store_true", default=argparse.SUPPRESS if suppress else False)
