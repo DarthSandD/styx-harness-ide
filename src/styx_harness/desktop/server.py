@@ -27,7 +27,8 @@ Endpoints, all JSON unless noted:
        /api/sessions, /api/sessions/<id>, /api/memory,
        /api/memory/bounded, /api/audit, /api/settings,
        /api/checkpoints, /api/inbox, /api/journey, /api/context,
-       /api/skills, /api/mcp, /api/profiles, /api/projects,
+       /api/skills, /api/mcp, /api/marketplace/updates,
+       /api/profiles, /api/projects,
        /api/cron, /api/gateway,
        /api/models, /api/stack, /api/teams,
        /api/terminal/<id>
@@ -1212,6 +1213,26 @@ class Handler(BaseHTTPRequestHandler):
                 return _send(self, self._skills(state))
             if path == "/api/mcp":
                 return _send(self, _mcp_snapshot(state))
+            if path == "/api/marketplace/updates":
+                # Stage 67 read-only snapshot: policy + per-entry
+                # update state. Applying an update stays on the
+                # CLI exact-approval surface; no desktop install.
+                from styx_harness.marketplace import (
+                    check_updates, resolve_update_policy)
+
+                home = _profile(state).home
+                try:
+                    policy = resolve_update_policy(home)
+                    if policy["mode"] == "off":
+                        # Off means never check: no catalog fetch.
+                        return _send(self, {
+                            "policy": policy, "entries": [],
+                            "updates_available": 0, "alarms": 0})
+                    report = check_updates(home)
+                except Exception as exc:
+                    return _send(self, {"error": str(exc)}, 500)
+                report["policy"] = policy
+                return _send(self, report)
             if path == "/api/profiles":
                 from styx_harness.profiles import ProfileStore
 

@@ -59,6 +59,7 @@ Usage:
   styx mcp list | health | tools   (tools also lists prompt skills)
   styx plugins list | show <name>
   styx marketplace list | search <query> | install <name[@version]> | remove <name> | verify [name]
+  styx marketplace check-updates | update [name] | auto-update [off|check|approve|auto]
   styx context --workspace ./workspace
   styx agents list | show <name>
   styx vault add <name> --origin https://example.com [--username u]
@@ -692,6 +693,9 @@ _ENV_FIELDS = {
     "STYX_ALLOW_NETWORK": "allow_network",
     "STYX_PERMISSION_MODE": "permission_mode",
     "STYX_EFFORT": "effort",
+    "STYX_MARKETPLACE_UPDATE_MODE": "marketplace_update_mode",
+    "STYX_MARKETPLACE_UPDATE_CHECK_HOURS":
+        "marketplace_update_check_hours",
     "STYX_AUTO_CLASSIFIER_MODEL": "auto_classifier_model",
     "STYX_AUTO_MAX_CONSECUTIVE_ESCALATIONS":
         "auto_max_consecutive_escalations",
@@ -3592,6 +3596,13 @@ def fetch_mcp_prompt(engine, rules, namespaced: str,
     return engine.mcp.invoke_prompt(namespaced, arguments=values)
 
 
+def _clean_notice(text) -> str:
+    """Strip terminal escapes from catalog-controlled notice text."""
+    import re as _re
+
+    return _re.sub(r"[\x00-\x1f\x7f]", " ", str(text or ""))
+
+
 def cmd_repl(args) -> int:
     config = load_config(args)
     # --continue / --resume [id] / --session-id <existing> all
@@ -3723,6 +3734,35 @@ def cmd_repl(args) -> int:
     if runtime.terminal.sandbox is not None:
         print(render_status(theme, runtime.terminal.sandbox.describe()))
     print(render_status(theme, format_status_line(config, runtime)))
+    # Stage 67: one-time marketplace update notices from the last
+    # scheduled check, then a throttled background check for the
+    # next session (auto applies only gated updates; updated code
+    # loads in new sessions, never mid-session).
+    _profile_home = str(getattr(config, "styx_home", "") or "")
+    if _profile_home:
+        try:
+            from styx_harness.marketplace import (
+                consume_update_notices, resolve_update_policy,
+                run_scheduled_update_check)
+
+            for _notice in consume_update_notices(_profile_home):
+                print(render_status(theme, _clean_notice(_notice)))
+            # One source of truth: profile settings + env, the
+            # same policy the marketplace CLI and desktop read.
+            # Workspace settings never decide auto-install.
+            _policy = resolve_update_policy(_profile_home)
+            if _policy["warning"]:
+                print(render_status(theme, _policy["warning"]))
+            if _policy["mode"] != "off":
+                import threading as _threading
+
+                _threading.Thread(
+                    target=run_scheduled_update_check,
+                    args=(_profile_home, _policy["mode"],
+                          _policy["check_hours"]),
+                    daemon=True).start()
+        except Exception:
+            pass  # update notices never break a session start
     if session is None:
         print(render_hint(theme))
         setup_readline([name for name, _ in slash_commands], history_path)
@@ -5107,12 +5147,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     marketplace_p = sub.add_parser(
         "marketplace",
-        help="Catalog: list, search, install, remove, verify "
-             "skills, plugins, and MCP manifests")
+        help="Catalog: list, search, install, remove, verify, "
+             "check-updates, update, auto-update for skills, "
+             "plugins, and MCP manifests")
     _add_global_args(marketplace_p, suppress=True)
     marketplace_p.add_argument(
         "action",
-        choices=["list", "search", "install", "remove", "verify"])
+        choices=["list", "search", "install", "remove", "verify",
+                 "check-updates", "update", "auto-update",
+                 "rollback"])
     marketplace_p.add_argument(
         "name", nargs="*", default=[],
         help="entry name[@version], or search words")

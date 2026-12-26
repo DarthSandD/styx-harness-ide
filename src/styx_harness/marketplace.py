@@ -96,6 +96,22 @@ is never silently overwritten: install refuses unless --force,
 which first moves the old destination into
 <profile>/marketplace/backups/. Removing a managed entry likewise
 refuses to clobber user edits (for MCP settings) unless --force.
+
+Update policy (Stage 67): ``marketplace_update_mode`` is one of
+off, check (default: report only), approve (exact approval phrase
+per entry), or auto. An update is only ever a strictly newer
+version of a managed entry; a downgrade is never an update, and
+the same version under a different checksum is a re-pin alarm,
+never installed by the update path. Auto mode is standing consent
+with narrow gates: same source and publisher as the installed
+record, scan risk no higher than the installed record's, high
+risk only from a trusted source, revoked skills suppressed, and
+the replaced tree retained under marketplace/backups/ so a bad
+update can be rolled back by reinstalling. Anything failing a
+gate is demoted to approve, never silently applied or skipped.
+Checks are throttled by ``marketplace_update_check_hours``
+(default 24, 0 disables the scheduled check) and leave a
+one-time notice for the next interactive session.
 """
 from __future__ import annotations
 
@@ -1128,10 +1144,55 @@ def _backup_existing(plan: InstallPlan) -> str:
     return target
 
 
+def _copy_existing_backup(plan: InstallPlan) -> str:
+    """Retain a copy of the managed destination being replaced."""
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
+    backup_root = os.path.join(
+        plan.profile_home, "marketplace", "backups",
+        "%s-%s-%s" % (plan.entry.kind, plan.entry.name, stamp))
+    suffix = 0
+    target = backup_root
+    while os.path.exists(target):
+        suffix += 1
+        target = "%s-%d" % (backup_root, suffix)
+    if not os.path.lexists(plan.destination) \
+            and plan.entry.kind != "mcp":
+        return ""
+    os.makedirs(target, exist_ok=True)
+    if os.path.islink(plan.destination):
+        _write_json_atomic(
+            os.path.join(target, "previous-symlink.json"),
+            {"link": os.path.basename(plan.destination),
+             "target": os.readlink(plan.destination)})
+    elif os.path.isdir(plan.destination):
+        shutil.copytree(
+            plan.destination,
+            os.path.join(target, os.path.basename(plan.destination)),
+            symlinks=True)
+    elif os.path.exists(plan.destination):
+        shutil.copy2(
+            plan.destination,
+            os.path.join(target, os.path.basename(plan.destination)))
+    if plan.entry.kind == "mcp":
+        settings = _read_settings(plan.profile_home)
+        saved = {}
+        for key in ("mcpServers", "mcp_servers"):
+            servers = settings.get(key)
+            if isinstance(servers, dict) \
+                    and plan.entry.name in servers:
+                saved[key] = {plan.entry.name:
+                              servers[plan.entry.name]}
+        if saved:
+            _write_json_atomic(
+                os.path.join(target, "previous-mcp-spec.json"),
+                saved)
+    return target
+
+
 def install_entry(entry: CatalogEntry, profile_home: str,
                   approval: str = "", trusted_sources=(),
                   trusted_publishers=(), force: bool = False,
-                  opener=None) -> dict:
+                  opener=None, via: str = "install") -> dict:
     """Install one entry after exact approval. See module docstring."""
     if entry.kind == "skill":
         from styx_harness.skills import revoked_entry
@@ -1186,8 +1247,15 @@ def install_entry(entry: CatalogEntry, profile_home: str,
     backup = ""
     if plan.existing_unmanaged and force:
         backup = _backup_existing(plan)
+    elif plan.existing_managed and not plan.already_installed:
+        # Stage 67: a managed upgrade retains the replaced tree
+        # (copy, the swap below still moves the live destination)
+        # so a bad update is recoverable by reinstalling from the
+        # backup instead of being deleted with the old version.
+        backup = _copy_existing_backup(plan)
 
     registry = load_registry(plan.profile_home)
+    previous = registry["entries"].get(entry.key) or {}
     file_hashes: dict = {}
     if entry.kind in ("skill", "plugin"):
         staging_root = os.path.join(
@@ -1267,6 +1335,10 @@ def install_entry(entry: CatalogEntry, profile_home: str,
         record["spec"] = copy.deepcopy(plan.spec)
     if backup:
         record["backup"] = backup
+    record["installed_via"] = via
+    if previous and previous.get("version") != entry.version:
+        record["previous_version"] = previous.get("version", "")
+        record["previous_checksum"] = previous.get("checksum", "")
     registry["entries"][entry.key] = record
     _save_registry(plan.profile_home, registry)
     result = plan.to_dict()
@@ -1556,6 +1628,758 @@ def bundled_index() -> dict:
 
 
 # ---------------------------------------------------------------------------
+# Update policy (Stage 67)
+# ---------------------------------------------------------------------------
+
+UPDATE_MODES = ("off", "check", "approve", "auto")
+DEFAULT_UPDATE_MODE = "check"
+DEFAULT_UPDATE_CHECK_HOURS = 24
+
+
+def normalize_update_mode(value) -> tuple:
+    """(mode, warning). An invalid value is off, never auto."""
+    mode = str(value or "").strip().lower()
+    if not mode:
+        return DEFAULT_UPDATE_MODE, ""
+    if mode in UPDATE_MODES:
+        return mode, ""
+    return "off", ("marketplace_update_mode %r is not one of %s; "
+                   "treating it as off"
+                   % (value, ", ".join(UPDATE_MODES)))
+
+
+def _parse_version(version: str):
+    """(core tuple, prerelease tuple) or None when unparseable.
+
+    Core components must be numeric; build metadata after + is
+    ignored for ordering, exactly like semver. A version this
+    cannot parse is never auto-updated: it demotes to approve.
+    """
+    text = str(version or "").strip()
+    if not text:
+        return None
+    core_text, _plus, _build = text.partition("+")
+    core_text, dash, prerelease_text = core_text.partition("-")
+    parts = core_text.split(".")
+    if not parts or any(not part.isdigit() for part in parts):
+        return None
+    core = tuple(int(part) for part in parts)
+    if not dash:
+        return core, None
+    identifiers = prerelease_text.split(".")
+    if not identifiers or any(not ident for ident in identifiers):
+        return None
+    prerelease = tuple(
+        (0, int(ident), "") if ident.isdigit() else (1, 0, ident)
+        for ident in identifiers)
+    return core, prerelease
+
+
+def compare_versions(left: str, right: str):
+    """-1, 0, or 1; None when either version is unparseable."""
+    a = _parse_version(left)
+    b = _parse_version(right)
+    if a is None or b is None:
+        return None
+    width = max(len(a[0]), len(b[0]))
+    core_a = a[0] + (0,) * (width - len(a[0]))
+    core_b = b[0] + (0,) * (width - len(b[0]))
+    if core_a != core_b:
+        return -1 if core_a < core_b else 1
+    if a[1] is None and b[1] is None:
+        return 0
+    if a[1] is None:
+        return 1  # release outranks its prereleases
+    if b[1] is None:
+        return -1
+    if a[1] == b[1]:
+        return 0
+    return -1 if a[1] < b[1] else 1
+
+
+def check_updates(profile_home: str, catalog: Catalog = None,
+                  sources=None, opener=None) -> dict:
+    """Report update state per managed entry; installs nothing.
+
+    Statuses: up_to_date, update_available, repin_alarm (same
+    version, different checksum: investigate, never install),
+    downgrade_only, not_in_catalog, revoked (skill updates
+    suppressed), unparseable_version.
+    """
+    profile_home = os.path.abspath(os.path.expanduser(profile_home))
+    if catalog is None:
+        catalog = load_catalog(sources=sources,
+                               profile_home=profile_home,
+                               opener=opener)
+    items = []
+    for record in installed_entries(profile_home):
+        item = {
+            "kind": record["kind"], "name": record["name"],
+            "installed_version": record["version"],
+            "installed_checksum": record["checksum"],
+            "source": record.get("source", ""),
+            "publisher": record.get("publisher", ""),
+            "status": "not_in_catalog",
+            "latest_version": "", "latest_checksum": "",
+            "latest_source": "", "latest_publisher": "",
+            "detail": "",
+        }
+        if record["kind"] == "skill":
+            from styx_harness.skills import revoked_entry
+
+            try:
+                revoked = revoked_entry(profile_home, record["name"])
+            except ValueError as exc:
+                item["status"] = "revoked"
+                item["detail"] = str(exc)
+                items.append(item)
+                continue
+            if revoked is not None:
+                item["status"] = "revoked"
+                item["detail"] = "revoked; update suppressed"
+                items.append(item)
+                continue
+        candidates = [e for e in catalog.entries
+                      if e.kind == record["kind"]
+                      and e.name == record["name"]]
+        if not candidates:
+            items.append(item)
+            continue
+        repin = [e for e in candidates
+                 if e.source == record.get("source", "")
+                 and compare_versions(e.version,
+                                      record["version"]) == 0
+                 and e.checksum != record["checksum"]]
+        newer = []
+        older = False
+        unparseable = False
+        exact_match = any(
+            e.version == record["version"]
+            and e.checksum == record["checksum"]
+            for e in candidates)
+        for entry in candidates:
+            order = compare_versions(entry.version, record["version"])
+            if order is None:
+                if entry.version != record["version"]:
+                    unparseable = True
+            elif order > 0:
+                newer.append(entry)
+            elif order < 0:
+                older = True
+        if repin:
+            entry = repin[0]
+            item.update({
+                "status": "repin_alarm",
+                "latest_version": entry.version,
+                "latest_checksum": entry.checksum,
+                "latest_source": entry.source,
+                "latest_publisher": entry.publisher,
+                "detail": ("same version %s under a different "
+                           "checksum (installed %s, catalog %s); "
+                           "refusing to treat this as an update"
+                           % (entry.version,
+                              record["checksum"][:12],
+                              entry.checksum[:12])),
+            })
+        elif newer:
+            # Prefer the installed source's newest; a foreign
+            # source's higher version must not shadow it (auto
+            # would demote forever, approve would only ever see
+            # the foreign entry).
+            same_source = [e for e in newer
+                           if e.source == record.get("source", "")]
+            pool = same_source or newer
+            latest = pool[0]
+            for entry in pool[1:]:
+                order = compare_versions(entry.version,
+                                         latest.version)
+                if order is not None and order > 0:
+                    latest = entry
+            item.update({
+                "status": "update_available",
+                "latest_version": latest.version,
+                "latest_checksum": latest.checksum,
+                "latest_source": latest.source,
+                "latest_publisher": latest.publisher,
+            })
+        elif unparseable:
+            item["status"] = "unparseable_version"
+            item["detail"] = ("a catalog version cannot be "
+                              "compared; approve manually by exact "
+                              "name@version if intended")
+        elif exact_match:
+            item["status"] = "up_to_date"
+        elif older:
+            item["status"] = "downgrade_only"
+            item["detail"] = ("catalog offers only older versions; "
+                              "a downgrade is never an update")
+        else:
+            item["status"] = "up_to_date"
+        items.append(item)
+    return {
+        "profile_home": profile_home,
+        "checked_at": _now_iso(),
+        "entries": items,
+        "updates_available": sum(
+            1 for item in items
+            if item["status"] == "update_available"),
+        "alarms": sum(1 for item in items
+                      if item["status"] == "repin_alarm"),
+    }
+
+
+def _update_state_path(profile_home: str) -> str:
+    return os.path.join(profile_home, "marketplace",
+                        "update-state.json")
+
+
+def _load_update_state(profile_home: str) -> dict:
+    try:
+        with open(_update_state_path(profile_home), "r",
+                  encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    if not isinstance(data.get("pending"), list):
+        data["pending"] = []
+    data["pending"] = [str(p) for p in data["pending"]]
+    if not isinstance(data.get("noticed"), list):
+        data["noticed"] = []
+    data["noticed"] = [str(n) for n in data["noticed"]]
+    return data
+
+
+def update_check_due(profile_home: str, check_hours,
+                     now=None) -> bool:
+    """Scheduled-check throttle; 0 or negative disables it."""
+    try:
+        hours = float(check_hours)
+    except (TypeError, ValueError):
+        hours = float(DEFAULT_UPDATE_CHECK_HOURS)
+    if hours <= 0:
+        return False
+    last = _load_update_state(profile_home).get("last_check_at", "")
+    if not last:
+        return True
+    try:
+        last_at = datetime.fromisoformat(
+            str(last).replace("Z", "+00:00"))
+    except ValueError:
+        return True
+    current = now or datetime.now(timezone.utc)
+    if last_at.tzinfo is None:
+        last_at = last_at.replace(tzinfo=timezone.utc)
+    return (current - last_at).total_seconds() >= hours * 3600
+
+
+def record_update_check(profile_home: str, report: dict,
+                        touch_throttle: bool = True) -> list:
+    """Persist last-check time and one-time notices; return them.
+
+    A notice is queued once per (kind, name, latest version or
+    alarm checksum): re-checking the same pending update does not
+    nag again, a newer target does.
+    """
+    state = _load_update_state(profile_home)
+    seen = set(state.get("noticed") or [])
+    pending = list(state.get("pending") or [])
+    fresh = []
+    for item in report.get("entries", []):
+        if item["status"] == "update_available":
+            key = "%s:%s@%s!%s!%s" % (
+                item["kind"], item["name"], item["latest_version"],
+                item["latest_checksum"][:12],
+                item["latest_publisher"])
+            text = ("%s %s %s -> %s available; run: styx "
+                    "marketplace update %s"
+                    % (item["kind"], item["name"],
+                       item["installed_version"],
+                       item["latest_version"], item["name"]))
+        elif item["status"] == "repin_alarm":
+            key = "%s:%s@%s!%s" % (
+                item["kind"], item["name"], item["latest_version"],
+                item["latest_checksum"][:12])
+            text = ("%s %s: same version %s under a different "
+                    "checksum in the catalog; not installed, "
+                    "investigate the source"
+                    % (item["kind"], item["name"],
+                       item["latest_version"]))
+        else:
+            continue
+        if key in seen:
+            continue
+        seen.add(key)
+        pending.append(text)
+        fresh.append(text)
+    state.update({
+        "noticed": sorted(seen),
+        "pending": pending,
+    })
+    if touch_throttle:
+        state["last_check_at"] = (report.get("checked_at")
+                                  or _now_iso())
+    _write_json_atomic(_update_state_path(profile_home), state)
+    return fresh
+
+
+def consume_update_notices(profile_home: str) -> list:
+    """One-time notices for the next interactive session."""
+    state = _load_update_state(profile_home)
+    pending = list(state.get("pending") or [])
+    if not pending:
+        return []
+    state["pending"] = []
+    try:
+        _write_json_atomic(_update_state_path(profile_home), state)
+    except OSError:
+        pass
+    return pending
+
+
+def _capability_change(record: dict, plan: InstallPlan) -> str:
+    """Demote when the capability surface widens within a risk
+    bucket: MCP command/args/url/env access, plugin hooks, tools,
+    capabilities, or entrypoint, or new files in a skill/plugin.
+    Same-publisher content edits auto-apply; new authority does
+    not ride on standing consent."""
+    entry = plan.entry
+    if entry.kind == "mcp":
+        old = record.get("spec") or {}
+        new = plan.spec or {}
+        for field_name in ("command", "args", "url", "env_from",
+                           "headers_env"):
+            if old.get(field_name) != new.get(field_name):
+                return ("MCP %s changed" % field_name)
+        return ""
+    old_files = {os.path.basename(p) for p in (record.get("files")
+                                               or {})}
+    # record files are profile-relative paths; compare the set of
+    # paths inside the destination instead.
+    destination = record.get("destination", "")
+    old_rel = set()
+    for path in record.get("files") or {}:
+        old_rel.add(os.path.basename(path))
+    new_rel = {os.path.basename(p) for p in plan.files}
+    if entry.kind == "plugin":
+        try:
+            new_manifest = json.loads(plan.files.get(
+                "plugin.json", "{}"))
+        except ValueError:
+            return "plugin manifest unreadable"
+        old_manifest = {}
+        manifest_path = os.path.join(destination, "plugin.json")
+        try:
+            with open(manifest_path, "r", encoding="utf-8") as fh:
+                old_manifest = json.load(fh)
+        except (OSError, ValueError):
+            return "installed plugin manifest unreadable"
+        for field_name in ("capabilities", "entrypoint", "hooks",
+                           "tools"):
+            if old_manifest.get(field_name) != \
+                    new_manifest.get(field_name):
+                return "plugin %s changed" % field_name
+    if old_rel and not new_rel.issubset(old_rel):
+        return "new files added: %s" % ", ".join(
+            sorted(new_rel - old_rel))
+    return ""
+
+
+def auto_update_gate(record: dict, plan: InstallPlan) -> str:
+    """Empty when auto may apply this plan, else the demote reason."""
+    entry = plan.entry
+    if entry.source != record.get("source", ""):
+        return ("source changed (%s -> %s)"
+                % (record.get("source", ""), entry.source))
+    if entry.publisher != record.get("publisher", ""):
+        return ("publisher changed (%s -> %s)"
+                % (record.get("publisher", ""), entry.publisher))
+    installed_risk = str(record.get("risk") or "low")
+    if _SEVERITY_ORDER.get(plan.scan["risk"], 4) > \
+            _SEVERITY_ORDER.get(installed_risk, 1):
+        return ("scan risk rose (%s -> %s)"
+                % (installed_risk, plan.scan["risk"]))
+    if plan.scan["risk"] == "blocked":
+        return "security scan blocked the artifact"
+    if plan.scan["risk"] == "high" and not plan.trusted \
+            and not record.get("trusted_source"):
+        return "high risk from an untrusted source"
+    return _capability_change(record, plan)
+
+
+def update_entry(entry: CatalogEntry, profile_home: str,
+                 mode: str, approval: str = "",
+                 trusted_sources=(), trusted_publishers=(),
+                 opener=None) -> dict:
+    """Apply one strictly-newer update under the policy mode."""
+    mode, _warning = normalize_update_mode(mode)
+    if mode in ("off", "check"):
+        raise MarketplaceError(
+            "marketplace_update_mode is %s; updates are reported, "
+            "not installed. Set approve or auto to apply them."
+            % mode)
+    profile_home = os.path.abspath(os.path.expanduser(profile_home))
+    registry = load_registry(profile_home)
+    record = registry["entries"].get(entry.key)
+    if record is None:
+        raise MarketplaceError(
+            "%s %s is not marketplace-managed; use install, not "
+            "update" % (entry.kind, entry.name))
+    order = compare_versions(entry.version, record["version"])
+    if order is None:
+        raise MarketplaceError(
+            "cannot compare %s with installed %s; refusing to "
+            "guess an update ordering"
+            % (entry.version, record["version"]))
+    if order < 0:
+        raise MarketplaceError(
+            "%s is older than installed %s; a downgrade is never "
+            "an update" % (entry.ref, record["version"]))
+    if order == 0:
+        if entry.checksum != record["checksum"]:
+            raise MarketplaceError(
+                "same version %s under a different checksum "
+                "(installed %s, catalog %s); re-pin refused, "
+                "investigate the source"
+                % (entry.version, record["checksum"][:12],
+                   entry.checksum[:12]))
+        raise MarketplaceError(
+            "%s %s is already installed at this exact checksum"
+            % (entry.kind, entry.ref))
+    plan = plan_install(entry, profile_home,
+                        trusted_sources=trusted_sources,
+                        trusted_publishers=trusted_publishers,
+                        opener=opener)
+    phrase = approval_phrase("update", entry.kind, entry.name,
+                             entry.version, entry.checksum)
+    if mode == "auto":
+        reason = auto_update_gate(record, plan)
+        if reason:
+            raise MarketplaceError(
+                "auto-update demoted to approve for %s %s: %s. "
+                "Apply it manually with exactly: %s"
+                % (entry.kind, entry.ref, reason, phrase))
+        via = "update-auto"
+    else:
+        if str(approval or "").strip() != phrase:
+            raise MarketplaceError(
+                "exact approval required: type exactly %r to "
+                "update %s %s -> %s; nothing was installed"
+                % (phrase, entry.kind, record["version"],
+                   entry.version))
+        via = "update-approve"
+    result = install_entry(
+        entry, profile_home, approval=plan.phrase,
+        trusted_sources=trusted_sources,
+        trusted_publishers=trusted_publishers,
+        opener=opener, via=via)
+    result.update({
+        "action": "update", "mode": mode,
+        "previous_version": record["version"],
+        "approval_phrase": phrase,
+    })
+    return result
+
+
+def _queue_notice(profile_home: str, text: str) -> None:
+    state = _load_update_state(profile_home)
+    pending = state.setdefault("pending", [])
+    if text not in pending:
+        pending.append(text)
+    state["pending"] = pending[-50:]
+    _write_json_atomic(_update_state_path(profile_home), state)
+
+
+def _acquire_update_lock(profile_home: str):
+    """O_EXCL lock so two sessions never check/apply at once.
+
+    A lock older than 10 minutes is stale (crashed holder) and
+    is taken over. Returns the lock path or None.
+    """
+    directory = os.path.join(profile_home, "marketplace")
+    os.makedirs(directory, exist_ok=True)
+    path = os.path.join(directory, "update.lock")
+    for _attempt in range(2):
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            try:
+                age = (datetime.now(timezone.utc).timestamp()
+                       - os.path.getmtime(path))
+            except OSError:
+                return None
+            if age < 600:
+                return None
+            try:
+                os.remove(path)
+            except OSError:
+                return None
+            continue
+        except OSError:
+            return None
+        os.write(fd, str(os.getpid()).encode())
+        os.close(fd)
+        return path
+    return None
+
+
+def _release_update_lock(path) -> None:
+    if path:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
+def run_scheduled_update_check(profile_home: str, mode: str,
+                               check_hours, sources=None,
+                               opener=None) -> dict:
+    """Throttled background check; auto applies only gated updates.
+
+    Returns a summary dict; never raises for catalog problems, the
+    caller is a session-start thread that must not break the
+    session. Demoted or failed auto updates become notices.
+    """
+    mode, _warning = normalize_update_mode(mode)
+    summary = {"mode": mode, "ran": False, "applied": [],
+               "demoted": [], "error": ""}
+    if mode == "off":
+        return summary
+    if not update_check_due(profile_home, check_hours):
+        return summary
+    lock = _acquire_update_lock(profile_home)
+    if lock is None:
+        summary["error"] = "another update check is running"
+        return summary
+    try:
+        catalog = load_catalog(sources=sources,
+                               profile_home=profile_home,
+                               opener=opener)
+        report = check_updates(profile_home, catalog=catalog)
+        record_update_check(profile_home, report)
+        summary["ran"] = True
+        summary["report"] = report
+        if mode == "auto":
+            for item in report["entries"]:
+                if item["status"] != "update_available":
+                    continue
+                entry = catalog.find(
+                    "%s@%s" % (item["name"], item["latest_version"]),
+                    kind=item["kind"])
+                try:
+                    result = update_entry(
+                        entry, profile_home, mode="auto",
+                        opener=opener)
+                except MarketplaceError as exc:
+                    summary["demoted"].append(str(exc))
+                    _queue_notice(profile_home, str(exc))
+                    continue
+                summary["applied"].append(
+                    "%s %s %s -> %s" % (
+                        item["kind"], item["name"],
+                        result["previous_version"], entry.version))
+                _queue_notice(
+                    profile_home,
+                    "%s %s updated automatically %s -> %s. Turn "
+                    "this off with: styx marketplace auto-update off"
+                    % (item["kind"], item["name"],
+                       result["previous_version"], entry.version))
+    except Exception as exc:  # background: report, never break
+        summary["error"] = str(exc)
+        try:
+            # Record the attempt so a broken catalog does not
+            # retry (and re-fetch) at every session start.
+            state = _load_update_state(profile_home)
+            state["last_check_at"] = _now_iso()
+            _write_json_atomic(_update_state_path(profile_home),
+                               state)
+        except Exception:
+            pass
+    finally:
+        _release_update_lock(lock)
+    return summary
+
+
+
+
+def rollback_entry(profile_home: str, ref: str, kind: str = "",
+                   approval: str = "") -> dict:
+    """Restore the retained backup of the previous version.
+
+    Exact approval bound to the version being restored. The
+    version being replaced is itself backed up first, so rollback
+    is reversible by rolling back again.
+    """
+    profile_home = os.path.abspath(os.path.expanduser(profile_home))
+    record = _find_installed(profile_home, ref, kind=kind)
+    backup = record.get("backup", "")
+    previous_version = record.get("previous_version", "")
+    previous_checksum = record.get("previous_checksum", "")
+    if not backup or not previous_version:
+        raise MarketplaceError(
+            "%s %s has no retained previous version to roll back to"
+            % (record["kind"], record["name"]))
+    if not os.path.isdir(backup):
+        raise MarketplaceError(
+            "backup %s is missing; cannot roll back" % backup)
+    phrase = approval_phrase("rollback", record["kind"],
+                             record["name"], previous_version,
+                             previous_checksum)
+    if str(approval or "").strip() != phrase:
+        raise MarketplaceError(
+            "exact approval required: type exactly %r to roll "
+            "back %s %s %s -> %s; nothing was changed"
+            % (phrase, record["kind"], record["name"],
+               record["version"], previous_version))
+    destination = record.get("destination") or _destination(
+        profile_home, record["kind"], record["name"])
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
+    current_backup = os.path.join(
+        profile_home, "marketplace", "backups",
+        "%s-%s-rollback-%s" % (record["kind"], record["name"],
+                               stamp))
+    suffix = 0
+    while os.path.exists(current_backup):
+        suffix += 1
+        current_backup = "%s-%d" % (current_backup, suffix)
+    os.makedirs(current_backup, exist_ok=True)
+    file_hashes = {}
+    if record["kind"] in ("skill", "plugin"):
+        saved = os.path.join(backup, record["name"])
+        if not os.path.isdir(saved):
+            raise MarketplaceError(
+                "backup %s does not contain %s; cannot roll back"
+                % (backup, record["name"]))
+        if os.path.lexists(destination):
+            shutil.move(destination, os.path.join(
+                current_backup, record["name"]))
+        shutil.copytree(saved, destination, symlinks=True)
+        for root, _dirs, files in os.walk(destination):
+            for filename in files:
+                full = os.path.join(root, filename)
+                if os.path.islink(full):
+                    continue
+                with open(full, "rb") as handle:
+                    file_hashes[os.path.relpath(
+                        full, profile_home)] = sha256_bytes(
+                            handle.read())
+    else:  # mcp
+        spec_path = os.path.join(backup, "previous-mcp-spec.json")
+        try:
+            with open(spec_path, "r", encoding="utf-8") as handle:
+                saved_specs = json.load(handle)
+        except (OSError, ValueError) as exc:
+            raise MarketplaceError(
+                "backup MCP spec unreadable: %s" % exc)
+        settings = _read_settings(profile_home)
+        # Retain the current spec for a reverse rollback.
+        current_saved = {}
+        for key in ("mcpServers", "mcp_servers"):
+            servers = settings.get(key)
+            if isinstance(servers, dict) \
+                    and record["name"] in servers:
+                current_saved[key] = {
+                    record["name"]: servers[record["name"]]}
+        if current_saved:
+            _write_json_atomic(
+                os.path.join(current_backup,
+                             "previous-mcp-spec.json"),
+                current_saved)
+        restored_spec = None
+        if record["name"] in saved_specs and not any(
+                key in saved_specs
+                for key in ("mcpServers", "mcp_servers")):
+            saved_specs = {"mcpServers": saved_specs}
+        for key, mapping in saved_specs.items():
+            if key not in ("mcpServers", "mcp_servers"):
+                continue
+            servers = settings.setdefault(key, {})
+            if record["name"] in mapping:
+                servers[record["name"]] = copy.deepcopy(
+                    mapping[record["name"]])
+                restored_spec = mapping[record["name"]]
+        _write_json_atomic(
+            os.path.join(profile_home, "settings.json"), settings)
+        if restored_spec is not None:
+            record["spec"] = copy.deepcopy(restored_spec)
+    registry = load_registry(profile_home)
+    key = record["kind"] + ":" + record["name"]
+    updated = dict(registry["entries"][key])
+    updated.update({
+        "version": previous_version,
+        "checksum": previous_checksum,
+        "previous_version": record["version"],
+        "previous_checksum": record["checksum"],
+        "backup": current_backup,
+        "installed_via": "rollback",
+        "installed_at": _now_iso(),
+    })
+    if file_hashes:
+        updated["files"] = file_hashes
+    if record["kind"] == "mcp" and "spec" in record:
+        updated["spec"] = record["spec"]
+    registry["entries"][key] = updated
+    _save_registry(profile_home, registry)
+    return {
+        "action": "rollback", "kind": record["kind"],
+        "name": record["name"], "version": previous_version,
+        "rolled_back_from": record["version"],
+        "backup": current_backup, "approval_phrase": phrase,
+        "record": updated,
+    }
+
+def resolve_update_policy(profile_home: str) -> dict:
+    """Mode + check interval from profile settings, env on top.
+
+    Profile settings are the operator's own scope; workspace
+    settings never reach this (the keys are untrusted-blocked and
+    this reader only opens the profile file).
+    """
+    settings = {}
+    try:
+        settings = _read_settings(profile_home)
+    except MarketplaceError:
+        settings = {}
+    raw_mode = os.environ.get(
+        "STYX_MARKETPLACE_UPDATE_MODE", "").strip()
+    if not raw_mode:
+        raw_mode = settings.get("marketplace_update_mode", "")
+    mode, warning = normalize_update_mode(raw_mode)
+    raw_hours = os.environ.get(
+        "STYX_MARKETPLACE_UPDATE_CHECK_HOURS", "")
+    if raw_hours == "":
+        raw_hours = settings.get(
+            "marketplace_update_check_hours",
+            DEFAULT_UPDATE_CHECK_HOURS)
+    try:
+        hours = float(raw_hours)
+        if hours != hours or hours in (float("inf"),
+                                       float("-inf")):
+            raise ValueError("not finite")
+        if hours == int(hours):
+            hours = int(hours)
+    except (TypeError, ValueError):
+        hours = DEFAULT_UPDATE_CHECK_HOURS
+        warning = (warning + " " if warning else "") + (
+            "marketplace_update_check_hours %r is not a number; "
+            "using %s" % (raw_hours, DEFAULT_UPDATE_CHECK_HOURS))
+    return {"mode": mode, "check_hours": hours, "warning": warning}
+
+
+def set_update_mode(profile_home: str, mode: str) -> dict:
+    """Persist the policy mode in profile settings (operator scope)."""
+    mode = str(mode or "").strip().lower()
+    if mode not in UPDATE_MODES:
+        raise MarketplaceError(
+            "update mode must be one of: %s" % ", ".join(UPDATE_MODES))
+    settings = _read_settings(profile_home)
+    settings["marketplace_update_mode"] = mode
+    _write_json_atomic(
+        os.path.join(profile_home, "settings.json"), settings)
+    return resolve_update_policy(profile_home)
+
+# ---------------------------------------------------------------------------
 # CLI surface (wired minimally from cli.py)
 # ---------------------------------------------------------------------------
 
@@ -1620,6 +2444,31 @@ def cli_marketplace(args, profile_home: str, input_fn=None) -> int:
                         record["source"]))
             return 0
 
+        if action == "auto-update":
+            if len(words) > 1:
+                print("Styx: expected at most one mode",
+                      file=sys.stderr)
+                return 2
+            if words:
+                policy = set_update_mode(profile_home, words[0])
+            else:
+                policy = resolve_update_policy(profile_home)
+            if as_json:
+                print(json.dumps(policy, indent=2, sort_keys=True))
+            else:
+                print("marketplace update mode: %s "
+                      "(check every %s hours; 0 disables the "
+                      "scheduled check)"
+                      % (policy["mode"], policy["check_hours"]))
+                print("modes: off (never check), check (report "
+                      "only), approve (exact phrase per update), "
+                      "auto (gated: same source/publisher, risk "
+                      "not higher, backup retained)")
+                if policy["warning"]:
+                    print("warning: %s" % policy["warning"],
+                          file=sys.stderr)
+            return 0
+
         catalog = load_catalog(
             sources=default_sources(
                 profile_home,
@@ -1640,6 +2489,238 @@ def cli_marketplace(args, profile_home: str, input_fn=None) -> int:
                 for entry in entries:
                     _print_entry(entry, installed)
             return 0
+
+        if action == "check-updates":
+            report = check_updates(profile_home, catalog=catalog)
+            record_update_check(profile_home, report,
+                                touch_throttle=False)
+            policy = resolve_update_policy(profile_home)
+            report["mode"] = policy["mode"]
+            if as_json:
+                print(json.dumps(report, indent=2, sort_keys=True))
+            elif not report["entries"]:
+                print("no marketplace entries installed")
+            else:
+                for item in report["entries"]:
+                    line = "%s %s@%s: %s" % (
+                        item["kind"], item["name"],
+                        item["installed_version"], item["status"])
+                    if item["status"] == "update_available":
+                        line += " -> %s" % item["latest_version"]
+                    print(line)
+                    if item["detail"]:
+                        print("    %s" % _clean(item["detail"]))
+                print("mode: %s; %d update(s) available, %d "
+                      "alarm(s)" % (policy["mode"],
+                                    report["updates_available"],
+                                    report["alarms"]))
+            return 1 if report["alarms"] else 0
+
+        if action == "rollback":
+            if len(words) != 1:
+                print("Styx: rollback needs one entry name",
+                      file=sys.stderr)
+                return 2
+            record = _find_installed(profile_home, words[0],
+                                     kind=kind)
+            phrase = approval_phrase(
+                "rollback", record["kind"], record["name"],
+                record.get("previous_version", ""),
+                record.get("previous_checksum", ""))
+            if not as_json:
+                print("rollback %s %s %s -> %s (backup: %s)"
+                      % (record["kind"], record["name"],
+                         record["version"],
+                         record.get("previous_version", "?"),
+                         _clean(record.get("backup", ""))))
+            if getattr(args, "dry_run", False):
+                if as_json:
+                    print(json.dumps(
+                        {"dry_run": True,
+                         "approval_phrase": phrase},
+                        indent=2, sort_keys=True))
+                else:
+                    print("dry run: nothing changed; approve "
+                          "with exactly: %s" % phrase)
+                return 0
+            approval = _confirm_exact(
+                phrase, getattr(args, "approve", ""), input_fn,
+                stream=sys.stderr if as_json else None)
+            result = rollback_entry(profile_home, words[0],
+                                    kind=kind, approval=approval)
+            if as_json:
+                print(json.dumps(result, indent=2, sort_keys=True,
+                                 default=str))
+            else:
+                print("rolled back %s %s %s -> %s"
+                      % (result["kind"], result["name"],
+                         result["rolled_back_from"],
+                         result["version"]))
+            return 0
+
+        if action == "update":
+            if len(words) > 1:
+                print("Styx: expected a single entry name",
+                      file=sys.stderr)
+                return 2
+            policy = resolve_update_policy(profile_home)
+            mode = policy["mode"]
+            report = check_updates(profile_home, catalog=catalog)
+            wanted_name = words[0].partition("@")[0] if words else ""
+            wanted_version = (words[0].partition("@")[2]
+                              if words else "")
+            pending = [item for item in report["entries"]
+                       if item["status"] == "update_available"
+                       and (not wanted_name
+                            or item["name"] == wanted_name)
+                       and (not wanted_version
+                            or item["latest_version"]
+                            == wanted_version)
+                       and (not kind or item["kind"] == kind)]
+            alarms = [item for item in report["entries"]
+                      if item["status"] == "repin_alarm"
+                      and (not wanted_name
+                           or item["name"] == wanted_name)
+                      and (not kind or item["kind"] == kind)]
+            for item in alarms:
+                print("Styx: %s %s: %s" % (
+                    item["kind"], item["name"],
+                    _clean(item["detail"])), file=sys.stderr)
+            if words and not pending and not alarms:
+                if as_json:
+                    print(json.dumps(
+                        {"mode": mode, "updated": [],
+                         "error": "no update available for %r"
+                                  % words[0]},
+                        indent=2, sort_keys=True))
+                print("no update available for %r" % words[0],
+                      file=sys.stderr)
+                return 1
+            if not pending:
+                if as_json:
+                    print(json.dumps(
+                        {"mode": mode, "updated": [],
+                         "report": report},
+                        indent=2, sort_keys=True))
+                else:
+                    print("everything installed is up to date "
+                          "(mode: %s)" % mode)
+                return 1 if alarms else 0
+            if mode in ("off", "check"):
+                if as_json:
+                    print(json.dumps(
+                        {"mode": mode, "updated": [],
+                         "pending": pending},
+                        indent=2, sort_keys=True))
+                for item in pending:
+                    print("%s %s %s -> %s available"
+                          % (item["kind"], item["name"],
+                             item["installed_version"],
+                             item["latest_version"]),
+                          file=sys.stderr if as_json else None)
+                print("Styx: marketplace_update_mode is %s; "
+                      "nothing installed. Enable with: styx "
+                      "marketplace auto-update approve" % mode,
+                      file=sys.stderr)
+                return 1
+            updated = []
+            failures = []
+            for item in pending:
+                entry = catalog.find(
+                    "%s@%s" % (item["name"], item["latest_version"]),
+                    kind=item["kind"])
+                phrase = approval_phrase(
+                    "update", entry.kind, entry.name, entry.version,
+                    entry.checksum)
+                if getattr(args, "dry_run", False):
+                    if as_json:
+                        updated.append({
+                            "dry_run": True, "kind": entry.kind,
+                            "name": entry.name,
+                            "from": item["installed_version"],
+                            "to": entry.version,
+                            "approval_phrase": phrase})
+                    else:
+                        print("dry run: %s %s %s -> %s; approve "
+                              "with exactly: %s"
+                              % (entry.kind, entry.name,
+                                 item["installed_version"],
+                                 entry.version, phrase))
+                    continue
+                approval = ""
+                if mode == "approve":
+                    # Informed approval: same facts install
+                    # shows, plus continuity warnings auto would
+                    # demote on.
+                    plan = plan_install(
+                        entry, profile_home,
+                        trusted_sources=getattr(
+                            args, "trust_source", []),
+                        trusted_publishers=getattr(
+                            args, "trust_publisher", []))
+                    stream = sys.stderr if as_json else None
+                    print("update %s %s %s -> %s from %s (%s%s)"
+                          % (entry.kind, entry.name,
+                             item["installed_version"],
+                             entry.version, _clean(entry.source),
+                             entry.source_kind,
+                             ", trusted" if plan.trusted else ""),
+                          file=stream)
+                    print("    publisher: %s  sha256:%s"
+                          % (_clean(entry.publisher) or "-",
+                             entry.checksum), file=stream)
+                    print("    destination: %s" % plan.destination,
+                          file=stream)
+                    print("    risk: %s" % plan.scan["risk"],
+                          file=stream)
+                    for finding in plan.scan["findings"]:
+                        print("    [%s] %s (%s): %s"
+                              % (finding["severity"],
+                                 finding["code"],
+                                 _clean(finding["path"]),
+                                 _clean(finding["message"])),
+                              file=stream)
+                    if entry.source != item["source"]:
+                        print("    warning: source changed "
+                              "(%s -> %s)"
+                              % (_clean(item["source"]),
+                                 _clean(entry.source)),
+                              file=stream)
+                    if entry.publisher != item["publisher"]:
+                        print("    warning: publisher changed "
+                              "(%s -> %s)"
+                              % (_clean(item["publisher"]),
+                                 _clean(entry.publisher)),
+                              file=stream)
+                    approval = _confirm_exact(
+                        phrase, getattr(args, "approve", ""),
+                        input_fn,
+                        stream=sys.stderr if as_json else None)
+                try:
+                    result = update_entry(
+                        entry, profile_home, mode=mode,
+                        approval=approval,
+                        trusted_sources=getattr(
+                            args, "trust_source", []),
+                        trusted_publishers=getattr(
+                            args, "trust_publisher", []))
+                except MarketplaceError as exc:
+                    failures.append(str(exc))
+                    print("Styx: %s" % exc, file=sys.stderr)
+                    continue
+                updated.append(result)
+                if not as_json:
+                    print("updated %s %s %s -> %s (backup: %s)"
+                          % (entry.kind, entry.name,
+                             result["previous_version"],
+                             entry.version,
+                             result.get("backup") or "none"))
+            if as_json:
+                print(json.dumps(
+                    {"mode": mode, "updated": updated,
+                     "failures": failures},
+                    indent=2, sort_keys=True, default=str))
+            return 1 if failures or alarms else 0
 
         if len(words) > 1:
             print("Styx: expected a single entry name, got %r"

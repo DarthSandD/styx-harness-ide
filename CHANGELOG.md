@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.63.0
+
+- Marketplace update policy: installed skills, plugins, and MCP
+  manifests can now be checked and updated under an operator
+  policy, `marketplace_update_mode`: off, check (the default,
+  report only), approve (exact approval phrase per update), or
+  auto. `styx marketplace check-updates` reports per-entry state,
+  `styx marketplace update [name]` applies pending updates under
+  the mode, and `styx marketplace auto-update [mode]` shows or
+  sets the policy in profile settings. An update is only ever a
+  strictly newer version (real version ordering, prereleases
+  below their release): a downgrade is never an update, and the
+  same version under a different checksum is a re-pin alarm that
+  the update path refuses and surfaces, never installs. Auto mode
+  is standing consent with narrow gates: same source and
+  publisher as the installed record, scan risk no higher than
+  the installed record's, high risk only from a trusted source,
+  revoked skills suppressed; anything failing a gate demotes to
+  approve with the reason named. Managed upgrades now retain the
+  replaced tree under marketplace/backups/ and record
+  previous_version and installed_via, so a bad update can be
+  rolled back. A throttled scheduled check
+  (`marketplace_update_check_hours`, default 24, 0 disables) runs
+  in the background at interactive session start and leaves a
+  one-time notice for the next session; updated code loads in new
+  sessions, never mid-session. The policy keys are blocked from
+  untrusted workspace settings, and the desktop gains a read-only
+  GET /api/marketplace/updates snapshot (applying stays on the
+  CLI exact-approval surface). Honest limits: no desktop
+  auto-update switch or plugins page yet, no per-entry opt-out,
+  and no gateway-housekeeping check (session start is the
+  trigger).
+
 ## 0.62.0
 
 - Proactive cron tool: the agent can propose scheduled jobs. The

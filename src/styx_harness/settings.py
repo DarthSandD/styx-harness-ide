@@ -117,6 +117,10 @@ UNTRUSTED_BLOCKED_KEYS = (
     # variables from always-on secret-env stripping (that would
     # hand its commands the operator's keys and tokens).
     "env_passthrough", "envPassthrough",
+    # Stage 67 marketplace update policy: an untrusted repo must
+    # not switch on auto-install of catalog code, retune the
+    # check interval, or switch the operator's policy off.
+    "marketplace_update_mode", "marketplace_update_check_hours",
     "allow_network", "trust_workspace",
 )
 

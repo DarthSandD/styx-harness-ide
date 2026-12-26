@@ -264,6 +264,15 @@ class StyxConfig:
     docker_image: str = ""
     ssh_target: str = ""
     plugins_enabled: bool = True
+    # Stage 67 marketplace update policy: off, check (default,
+    # report only), approve (exact phrase per update), or auto
+    # (gated same-source/publisher, risk not higher, backup
+    # retained). Operator choice only, blocked from untrusted
+    # workspace settings: a repo must not switch on code
+    # auto-install. Check interval hours; 0 disables the
+    # scheduled session-start check.
+    marketplace_update_mode: str = "check"
+    marketplace_update_check_hours: float = 24
     # Stage 7 computer use. browser_executable and browser_cdp_url
     # are operator configuration (which binary runs, which running
     # browser to attach to), blocked from untrusted workspaces.
@@ -453,6 +462,12 @@ class StyxConfig:
                 "STYX_SSH_TARGET", defaults.ssh_target),
             plugins_enabled=_env_bool(
                 "STYX_PLUGINS_ENABLED", defaults.plugins_enabled),
+            marketplace_update_mode=os.environ.get(
+                "STYX_MARKETPLACE_UPDATE_MODE",
+                defaults.marketplace_update_mode),
+            marketplace_update_check_hours=_env_float(
+                "STYX_MARKETPLACE_UPDATE_CHECK_HOURS",
+                defaults.marketplace_update_check_hours),
             browser_enabled=_env_bool(
                 "STYX_BROWSER_ENABLED", defaults.browser_enabled),
             browser_executable=os.environ.get(
