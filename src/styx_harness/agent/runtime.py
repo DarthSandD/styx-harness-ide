@@ -140,7 +140,7 @@ WEB_TOOLS = {"web_fetch", "web_search"}
 DELEGATION_TOOLS = {"delegate", "code", "workflow"}
 COMPUTER_TOOLS = {"browser", "process", "computer"}
 STACK_TOOLS = {"todo", "goal", "artifact", "notify", "connector",
-               "team"}
+               "team", "cron"}
 VOICE_TOOLS = {"speak", "transcribe"}
 KNOWN_TOOLS = FILE_TOOLS | {"bash"} | WEB_TOOLS | DELEGATION_TOOLS \
     | COMPUTER_TOOLS | STACK_TOOLS | VOICE_TOOLS
@@ -240,6 +240,13 @@ class AgentRuntime:
                 "data_dir": config.data_dir,
                 "styx_home": str(getattr(config, "styx_home", "") or ""),
                 "session_id": str(session.get("id") or ""),
+                "cron_dir": os.path.join(
+                    str(getattr(config, "styx_home", "") or "")
+                    or os.environ.get("STYX_HOME", "")
+                    or os.path.expanduser("~/.styx"), "cron"),
+                "profile": str(
+                    getattr(config, "profile", "default")
+                    or "default"),
             },
             voice_options=self.voice_options,
             computer_options=computer_options)
@@ -1277,6 +1284,40 @@ class AgentRuntime:
                               or args.get("selector") or args.get("text")
                               or args.get("key") or "")
                     detail["diff"] = "browser %s %s" % (action, target)
+            elif name == "cron":
+                # The card is the consent: full authority and the
+                # verbatim prompt (stack.cron_card_text), rendered
+                # as plain text, never through the unified-diff
+                # renderer that would drop or mangle prompt lines.
+                from styx_harness.stack import (
+                    cron_card_text, cron_job_from_args)
+
+                action = str(args.get("action", ""))
+                tool = None
+                try:
+                    tool = self.registry.get("cron")
+                except Exception:
+                    tool = None
+                detail["kind"] = "text"
+                if action == "create":
+                    job = cron_job_from_args(
+                        args,
+                        getattr(tool, "profile", "default"),
+                        getattr(tool, "workspace", ""))
+                    detail["diff"] = redact_text(
+                        cron_card_text(action, job))[:cap]
+                else:
+                    existing = None
+                    store = getattr(tool, "store", None)
+                    if store is not None:
+                        existing = store.get_job(
+                            str(args.get("id") or "").strip())
+                    if existing is None:
+                        detail["diff"] = "cron %s %s (no such job)" \
+                            % (action, args.get("id") or "")
+                    else:
+                        detail["diff"] = redact_text(
+                            cron_card_text(action, existing))[:cap]
             elif name in STACK_TOOLS:
                 action = str(args.get("action", ""))
                 label = (args.get("title") or args.get("slug")
@@ -2396,7 +2437,78 @@ class AgentRuntime:
         key = ""
         risk = "low"
         reasons = []
-        if name == "artifact" and action == "create":
+        cron_expected_digest = ""
+        if name == "cron" and not is_read:
+            # Stage 66: persistent unattended work is never waved
+            # through. Forced exact approval at high risk, so
+            # auto-approve settings, allow rules, the auto
+            # reviewer, and hook allows all stay out; only the
+            # human, looking at the canonical job on the card,
+            # can create, enable, disable, or remove a job. The
+            # key binds the canonical job (create) or the stored
+            # job being changed, so approving one schedule never
+            # approves another.
+            from styx_harness.stack import cron_job_from_args
+
+            risk = "high"
+            if action == "create":
+                try:
+                    canonical = cron_job_from_args(
+                        args, getattr(tool, "profile", "default"),
+                        getattr(tool, "workspace", ""))
+                except ValueError as exc:
+                    return self._blocked_result(
+                        "invalid cron job: %s" % exc), "error"
+                # created_at is stamped at validation time and
+                # differs between this gate and execute; it is
+                # bookkeeping, not authority, so it stays out of
+                # the bound hash.
+                store = getattr(tool, "store", None)
+                if store is not None and store.get_job(
+                        canonical["id"]) is not None:
+                    return self._blocked_result(
+                        "cron job %r already exists"
+                        % canonical["id"]), "error"
+                bound = {k: v for k, v in canonical.items()
+                         if k != "created_at"}
+                digest = _hashlib.sha256(json.dumps(
+                    bound, sort_keys=True,
+                    default=str).encode()).hexdigest()[:12]
+                key = "cron create %s %s" % (canonical["id"],
+                                             digest)
+                reasons = ["cron create: %s (%s) runs unattended; "
+                           "exact approvals deny"
+                           % (canonical["id"],
+                              canonical["schedule"])]
+            else:
+                job_id = str(args.get("id") or "").strip()
+                store = getattr(tool, "store", None)
+                existing = store.get_job(job_id) \
+                    if store is not None else None
+                # Precheck before the prompt: approving a no-op or
+                # a nonexistent job wastes the human and, worse,
+                # binds consent to a job that could appear during
+                # the approval window.
+                if existing is None:
+                    return self._blocked_result(
+                        "unknown cron job %r" % job_id), "error"
+                if action == "enable" and existing["enabled"]:
+                    return self._blocked_result(
+                        "cron job %r is already enabled"
+                        % job_id), "error"
+                if action == "disable" \
+                        and not existing["enabled"]:
+                    return self._blocked_result(
+                        "cron job %r is already disabled"
+                        % job_id), "error"
+                digest = _hashlib.sha256(json.dumps(
+                    existing, sort_keys=True,
+                    default=str).encode()).hexdigest()[:12]
+                cron_expected_digest = digest
+                key = "cron %s %s %s" % (action, job_id, digest)
+                reasons = ["cron %s: %s (%s)" % (
+                    action, job_id, existing["schedule"])]
+        elif name == "artifact" and action == "create":
             digest = _hashlib.sha256(
                 str(args.get("content") or "").encode()).hexdigest()[:12]
             key = "artifact create %s %s" % (subject, digest)
@@ -2438,6 +2550,32 @@ class AgentRuntime:
                 return self._blocked_result(
                     "approval required for %s; no approval callback"
                     % key), "blocked"
+        if cron_expected_digest:
+            # TOCTOU recheck: the approval window can be minutes
+            # long (gateway/desktop). If the stored job changed
+            # since the card was shown, the consent no longer
+            # covers what execute would touch; block and let the
+            # model re-propose against the current job.
+            store = getattr(tool, "store", None)
+            current = store.get_job(
+                str(args.get("id") or "").strip()) \
+                if store is not None else None
+            current_digest = _hashlib.sha256(json.dumps(
+                current, sort_keys=True,
+                default=str).encode()).hexdigest()[:12] \
+                if current is not None else ""
+            if current_digest != cron_expected_digest:
+                self._record({"type": "policy_blocked",
+                              "command": key,
+                              "risk_level": "high",
+                              "reasons": ["cron job changed since "
+                                          "approval"],
+                              "error": "cron job changed since "
+                                       "approval; re-propose"})
+                return self._blocked_result(
+                    "cron job changed since approval; "
+                    "nothing was changed, re-propose against "
+                    "the current job"), "blocked"
         result = self._run_tool(tool, args)
         return result, "ok" if result["ok"] else "error"
 

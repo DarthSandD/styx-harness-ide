@@ -21,6 +21,9 @@ gets it with the same approvals:
   the Styx home, searched by name, called with exact approval,
   secrets from the environment only. This is the open equivalent
   of a connector catalog: no bundled accounts, no hidden OAuth.
+- cron: proactive scheduling proposals (Stage 66). The model
+  proposes recurring jobs, the human approves the exact canonical
+  schedule and prompt, and only then is anything stored.
 
 STACK.md maps every Muse wrapper capability to its Styx status,
 including the ones that are honestly not replicated (hosted
@@ -451,6 +454,350 @@ def read_notifications(data_dir: str, limit: int = 50) -> list:
     return out
 
 
+# -- cron (proactive scheduling proposals) ----------------------------------
+#
+# Stage 66: the model can finally see and propose scheduled work.
+# The cron engine (cronjobs.py) and the operator CLI existed since
+# Stage 5, but the model had no surface: a gateway user asking for a
+# recurring check could only be told to run `styx cron add` by hand.
+# This tool is propose-and-approve, never silent scheduling: list,
+# show, and history are reads; create, enable, disable, and remove
+# are forced exact approvals at high risk (runtime._execute_stack),
+# so auto-approve settings, allow rules, the auto reviewer, and
+# PreToolUse hook allows can never wave persistent unattended work
+# through. The approval card shows the canonical schedule, the next
+# fire, and the verbatim prompt, because the stored prompt is a
+# future unattended instruction and the human is approving exactly
+# that. A schedule grants no authority, and neither does a
+# suggestion.
+#
+# Model-settable fields are minimal (id, schedule, prompt, optional
+# jitter). Everything authority-bearing is pinned here, never model
+# input: profile and workspace are the current session's, the
+# unattended tool policy pre-authorizes nothing (permission_mode
+# ask, no allow rules, no allowed-tools list), delivery is file
+# only (no gateway target, so no exfiltration channel), prompt jobs
+# only (no recipe or skill), and a per-fire budget cap is always
+# present so a model-created job never inherits the operator CLI's
+# uncapped default. The operator can still change any of this with
+# `styx cron` by hand; the model cannot.
+
+CRON_TOOL_MAX_PROMPT_CHARS = 3000
+
+CRON_TOOL_BUDGET = {
+    "max_iterations": 20,
+    "max_total_tokens": 200000,
+    "max_cost_usd": 0,
+    "max_session_seconds": 600,
+}
+
+_CRON_ACTIONS = ("list", "show", "history", "create", "enable",
+                 "disable", "remove")
+_CRON_ARG_KEYS = {
+    "list": {"action"},
+    "show": {"action", "id"},
+    "history": {"action", "id", "limit"},
+    "create": {"action", "id", "schedule", "prompt",
+               "jitter_seconds"},
+    "enable": {"action", "id"},
+    "disable": {"action", "id"},
+    "remove": {"action", "id"},
+}
+
+
+def cron_job_from_args(args: dict, profile: str,
+                       workspace: str) -> dict:
+    """Canonical job dict for a model-proposed create.
+
+    Shared by the tool and the runtime approval gate so the job the
+    human approves (hash-bound key, card detail) is byte-for-byte
+    the job that gets stored. Raises ValueError on anything
+    invalid; validate_job canonicalizes the schedule and keeps the
+    natural-language words in schedule_text.
+    """
+    from styx_harness.cronjobs import validate_job
+
+    jitter = args.get("jitter_seconds", 0)
+    if isinstance(jitter, bool) or not isinstance(jitter, int):
+        raise ValueError("jitter_seconds must be an integer")
+    for field in ("id", "schedule", "prompt"):
+        if not isinstance(args.get(field), str) \
+                or not args[field].strip():
+            raise ValueError("cron create needs a %s string"
+                             % field)
+    # The approval card must show the whole prompt verbatim; a
+    # prompt too long for the card is a prompt the human cannot
+    # consent to. Operator CLI jobs keep no cap.
+    if len(args["prompt"]) > CRON_TOOL_MAX_PROMPT_CHARS:
+        raise ValueError(
+            "cron prompt is %d chars; model-proposed jobs cap at "
+            "%d so the approval card shows it whole"
+            % (len(args["prompt"]), CRON_TOOL_MAX_PROMPT_CHARS))
+    return validate_job({
+        "id": args["id"],
+        "schedule": args["schedule"],
+        "prompt": args["prompt"],
+        "profile": str(profile or "default"),
+        "workspace": str(workspace or ""),
+        "tool_policy": {
+            "allow_rules": [],
+            "deny_rules": [],
+            "allowed_tools": [],
+            "permission_mode": "ask",
+        },
+        "budget": dict(CRON_TOOL_BUDGET),
+        "delivery": "file",
+        "delivery_target": "",
+        "overlap": "skip",
+        "missed": "skip",
+        "jitter_seconds": jitter,
+        "enabled": True,
+        "params": {},
+    })
+
+
+def _cron_job_view(job: dict) -> dict:
+    """Model-facing summary of one job.
+
+    Reads are free (plan/observe, any gateway principal, a cron
+    run itself), so the view carries what the model needs to
+    reason about scheduling and nothing authority-bearing: no
+    tool_policy allow rules, no delivery target (chat ids, email
+    addresses), no params, no budget. The human approval card is
+    built from the full stored job in the runtime, not from this.
+    """
+    from datetime import datetime
+
+    from styx_harness.cronjobs import CronSchedule
+
+    view = {
+        "id": job.get("id", ""),
+        "schedule": job.get("schedule", ""),
+        "enabled": bool(job.get("enabled", True)),
+        "profile": job.get("profile", "default"),
+        "workspace": job.get("workspace", ""),
+        "jitter_seconds": job.get("jitter_seconds", 0),
+    }
+    if job.get("schedule_text"):
+        view["schedule_text"] = job["schedule_text"]
+    for kind in ("prompt", "recipe", "skill"):
+        if job.get(kind):
+            view[kind] = job[kind]
+    try:
+        view["next_fire"] = CronSchedule(
+            job["schedule"]).next_fire(
+                datetime.now().astimezone()).isoformat()
+    except Exception:
+        view["next_fire"] = ""
+    return view
+
+
+def cron_card_text(action: str, job: dict) -> str:
+    """Full human approval card for one cron mutation.
+
+    The card is the consent, on every surface (CLI, TUI, desktop,
+    gateway, ACP, voice): canonical schedule with its source
+    words, next fire, fire frequency, jitter, profile, workspace,
+    delivery and target, the whole unattended tool policy, budget,
+    and the verbatim prompt/recipe/skill. Enable resurrects
+    whatever authority an operator stored on the job, so its card
+    must show that authority, not a thinner summary than create.
+    Control characters are stripped so a stored prompt cannot
+    repaint the terminal card; a prompt too long for the card is
+    truncated with an explicit marker and hash, never silently.
+    """
+    import hashlib
+    from datetime import datetime, timedelta
+
+    from styx_harness.cronjobs import CronSchedule
+
+    schedule = CronSchedule(job["schedule"])
+    now = datetime.now().astimezone()
+    next_fire = schedule.next_fire(now).isoformat()
+    fires_week = len(schedule.fires_between(
+        now, now + timedelta(days=7)))
+    policy = job.get("tool_policy") or {}
+    budget = job.get("budget") or {}
+    lines = [
+        "cron %s %s" % (action, job["id"]),
+        "schedule: %s%s" % (
+            job["schedule"],
+            " (from \"%s\")" % job["schedule_text"]
+            if job.get("schedule_text") else ""),
+        "next fire: %s (local time)%s" % (
+            next_fire,
+            ", plus deterministic jitter 0-%ds"
+            % job["jitter_seconds"]
+            if job.get("jitter_seconds") else ""),
+        "fires about %d times in the next 7 days" % fires_week,
+        "profile: %s  workspace: %s" % (
+            job.get("profile", "default"),
+            job.get("workspace") or "(default)"),
+        "currently: %s" % ("enabled" if job.get("enabled", True)
+                            else "disabled"),
+        "delivery: %s%s" % (
+            job.get("delivery", "file"),
+            " -> %s" % job["delivery_target"]
+            if job.get("delivery_target") else ""),
+        "runs unattended; exact approvals deny and are recorded",
+        "unattended policy: permission_mode %s, allow_rules %s, "
+        "deny_rules %s, allowed_tools %s" % (
+            policy.get("permission_mode", "ask"),
+            policy.get("allow_rules") or "[]",
+            policy.get("deny_rules") or "[]",
+            policy.get("allowed_tools") or "[] (all)"),
+        "budget per fire: %s iterations, %s tokens, %s cost, "
+        "%ss (0 = uncapped)" % (
+            budget.get("max_iterations", 0),
+            budget.get("max_total_tokens", 0),
+            budget.get("max_cost_usd", 0),
+            budget.get("max_session_seconds", 0)),
+    ]
+    if job.get("params"):
+        lines.append("params: %s" % json.dumps(
+            job["params"], sort_keys=True, default=str)[:500])
+    for kind in ("prompt", "recipe", "skill"):
+        if job.get(kind):
+            body = str(job[kind])
+            lines.append("%s:" % kind)
+            if len(body) > CRON_TOOL_MAX_PROMPT_CHARS:
+                digest = hashlib.sha256(
+                    body.encode()).hexdigest()[:12]
+                lines.append(body[:CRON_TOOL_MAX_PROMPT_CHARS])
+                lines.append(
+                    "[truncated for display: %d chars total, "
+                    "sha256 %s; approval binds the full stored "
+                    "text]" % (len(body), digest))
+            else:
+                lines.append(body)
+    text = "\n".join(lines)
+    return "".join(
+        ch for ch in text
+        if ch in "\n\t" or ord(ch) >= 32 and ord(ch) != 127)
+
+
+def _cron_history_view(entry: dict) -> dict:
+    """Run history without summaries, session ids, or delivery."""
+    return {
+        "job_id": entry.get("job_id", ""),
+        "status": entry.get("status", ""),
+        "trigger": entry.get("trigger", ""),
+        "scheduled_for": entry.get("scheduled_for", ""),
+        "started_at": entry.get("started_at", ""),
+        "finished_at": entry.get("finished_at", ""),
+        "error": str(entry.get("error", "") or "")[:300],
+    }
+
+
+class CronTool(Tool):
+    name = "cron"
+    description = (
+        "Scheduled recurring jobs for this profile. When work "
+        "recurs, or the user asks to be reminded or checked on "
+        "regularly, propose a job with action create: the user "
+        "approves the exact schedule and prompt before anything "
+        "is stored, and approved jobs run unattended with exact "
+        "approvals denied. list, show, and history read existing "
+        "jobs; enable, disable, and remove also need the user's "
+        "approval. Schedule is five-field cron or plain words "
+        "like 'every weekday at 9am' (local time).")
+
+    def __init__(self, cron_dir: str, profile: str = "default",
+                 workspace: str = ""):
+        from styx_harness.cronjobs import CronStore
+
+        self.store = CronStore(cron_dir)
+        self.profile = str(profile or "default")
+        self.workspace = str(workspace or "")
+        self.definition = ToolDefinition(
+            name=self.name, description=self.description,
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string",
+                               "enum": list(_CRON_ACTIONS)},
+                    "id": {"type": "string"},
+                    "schedule": {"type": "string"},
+                    "prompt": {"type": "string"},
+                    "jitter_seconds": {"type": "integer"},
+                    "limit": {"type": "integer"},
+                },
+                "required": ["action"],
+                "additionalProperties": False},
+            tool_class="local", risk_level="high",
+            parallel_safe=False, plan_mode_safe=False,
+            # Only the root session proposes persistent work; a
+            # subagent (or a cron run itself, which has no
+            # approval callback) can never create jobs.
+            subagent_inheritable=False)
+
+    def validate(self, args):
+        action = args.get("action")
+        if action not in _CRON_ACTIONS:
+            raise ValueError(
+                "action must be one of: %s"
+                % ", ".join(_CRON_ACTIONS))
+        extra = set(args) - _CRON_ARG_KEYS[action]
+        if extra:
+            raise ValueError(
+                "cron %s does not accept: %s"
+                % (action, ", ".join(sorted(extra))))
+        if action == "create":
+            # Full canonical validation now, so an invalid job
+            # fails before the approval card, never after it.
+            cron_job_from_args(args, self.profile, self.workspace)
+        elif action in ("show", "enable", "disable", "remove"):
+            if not isinstance(args.get("id"), str) \
+                    or not args["id"].strip():
+                raise ValueError("cron %s needs id" % action)
+
+    def execute(self, args):
+        try:
+            self.validate(args)
+            action = args["action"]
+            if action == "list":
+                return ToolResult(True, {"jobs": [
+                    _cron_job_view(job)
+                    for job in self.store.load_jobs()]})
+            if action == "show":
+                job = self.store.get_job(args["id"].strip())
+                if job is None:
+                    return ToolResult(
+                        False, {},
+                        "unknown cron job %r" % args["id"])
+                return ToolResult(
+                    True, {"job": _cron_job_view(job)})
+            if action == "history":
+                limit = args.get("limit", 20)
+                if isinstance(limit, bool) \
+                        or not isinstance(limit, int) \
+                        or not 1 <= limit <= 100:
+                    return ToolResult(
+                        False, {},
+                        "limit must be an integer 1-100")
+                return ToolResult(True, {"history": [
+                    _cron_history_view(entry)
+                    for entry in self.store.history(
+                        str(args.get("id") or "").strip(), limit)]})
+            if action == "create":
+                job = self.store.add_job(cron_job_from_args(
+                    args, self.profile, self.workspace))
+                return ToolResult(
+                    True, {"job": _cron_job_view(job)})
+            if action in ("enable", "disable"):
+                job = self.store.set_enabled(
+                    args["id"].strip(), action == "enable")
+                return ToolResult(
+                    True, {"job": _cron_job_view(job)})
+            if not self.store.remove_job(args["id"].strip()):
+                return ToolResult(
+                    False, {},
+                    "unknown cron job %r" % args["id"])
+            return ToolResult(True, {"removed": args["id"].strip()})
+        except ValueError as exc:
+            return ToolResult(False, {}, str(exc))
+
+
 # -- connectors ----------------------------------------------------------------
 
 class ConnectorRegistry:
@@ -598,9 +945,15 @@ class ConnectorTool(Tool):
 
 
 def build_stack_tools(workspace: str, data_dir: str, styx_home: str,
-                      session_id: str = "") -> list:
+                      session_id: str = "", cron_dir: str = "",
+                      profile: str = "default") -> list:
     from styx_harness.teams import TeamTool
 
+    if not cron_dir:
+        cron_dir = os.path.join(
+            os.path.abspath(styx_home) if styx_home
+            else os.environ.get("STYX_HOME", "")
+            or os.path.expanduser("~/.styx"), "cron")
     return [
         TodoTool(data_dir, session_id),
         GoalTool(data_dir),
@@ -608,11 +961,12 @@ def build_stack_tools(workspace: str, data_dir: str, styx_home: str,
         NotifyTool(data_dir),
         ConnectorTool(styx_home),
         TeamTool(data_dir, session_id),
+        CronTool(cron_dir, profile, str(workspace or "")),
     ]
 
 
 STACK_TOOLS = {"todo", "goal", "artifact", "notify", "connector",
-               "team"}
+               "team", "cron"}
 # Actions that only read local stack state. team inbox marks the
 # caller's own messages read, local bookkeeping like todo.
 STACK_READ_ACTIONS = {
@@ -620,4 +974,5 @@ STACK_READ_ACTIONS = {
     ("artifact", "list"), ("artifact", "show"),
     ("connector", "search"),
     ("team", "list"), ("team", "inbox"), ("team", "task_list"),
+    ("cron", "list"), ("cron", "show"), ("cron", "history"),
 }

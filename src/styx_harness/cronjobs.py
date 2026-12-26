@@ -80,6 +80,7 @@ import json
 import os
 import re
 import time
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
 from styx_harness.jsonfile import atomic_write_json, load_json
@@ -659,39 +660,94 @@ class CronStore:
                 return job
         return None
 
+    @contextmanager
+    def _locked(self):
+        """Inter-process lock around load-modify-save.
+
+        Stage 66: the model-facing cron tool multiplies writers
+        (gateway, desktop, REPL, daemon tick, operator CLI).
+        Without this, two concurrent creates each load, append,
+        and save over each other: both report ok, one job silently
+        vanishes, and a same-id race lets one human's approval
+        effectively create the other job. Same O_EXCL sidecar
+        pattern as the vault; callers reload under the lock so
+        each writer builds on the previous committed file. Stale
+        handling is by lockfile age only (pid liveness is not
+        portable to Windows).
+        """
+        os.makedirs(self.cron_dir, exist_ok=True)
+        lock_path = self.jobs_path + ".lock"
+        deadline = time.monotonic() + 12.0
+        fd = None
+        while fd is None:
+            try:
+                fd = os.open(lock_path,
+                             os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                             0o600)
+            except FileExistsError:
+                try:
+                    age = time.time() - os.stat(lock_path).st_mtime
+                except OSError:
+                    continue
+                if age > 10.0:
+                    try:
+                        os.unlink(lock_path)
+                    except OSError:
+                        pass
+                    continue
+                if time.monotonic() >= deadline:
+                    raise ValueError(
+                        "cron store %s is locked by another "
+                        "process; retry in a moment" % lock_path)
+                time.sleep(0.02)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write("%d\n" % os.getpid())
+            yield
+        finally:
+            try:
+                os.unlink(lock_path)
+            except OSError:
+                pass
+
     def add_job(self, job: dict) -> dict:
         job = validate_job(job)
-        jobs = self.load_jobs()
-        if any(existing["id"] == job["id"] for existing in jobs):
-            raise ValueError("cron job %r already exists" % job["id"])
-        jobs.append(job)
-        self.save_jobs(jobs)
-        return job
+        with self._locked():
+            jobs = self.load_jobs()
+            if any(existing["id"] == job["id"] for existing in jobs):
+                raise ValueError(
+                    "cron job %r already exists" % job["id"])
+            jobs.append(job)
+            self.save_jobs(jobs)
+            return job
 
     def remove_job(self, job_id: str) -> bool:
-        jobs = self.load_jobs()
-        kept = [job for job in jobs if job["id"] != job_id]
-        if len(kept) == len(jobs):
-            return False
-        self.save_jobs(kept)
-        return True
+        with self._locked():
+            jobs = self.load_jobs()
+            kept = [job for job in jobs if job["id"] != job_id]
+            if len(kept) == len(jobs):
+                return False
+            self.save_jobs(kept)
+            return True
 
     def set_enabled(self, job_id: str, enabled: bool) -> dict:
-        jobs = self.load_jobs()
-        for job in jobs:
-            if job["id"] == job_id:
-                job["enabled"] = bool(enabled)
-                self.save_jobs(jobs)
-                return job
-        raise ValueError("unknown cron job %r" % job_id)
+        with self._locked():
+            jobs = self.load_jobs()
+            for job in jobs:
+                if job["id"] == job_id:
+                    job["enabled"] = bool(enabled)
+                    self.save_jobs(jobs)
+                    return job
+            raise ValueError("unknown cron job %r" % job_id)
 
     def _update_job(self, job_id: str, **fields) -> None:
-        jobs = self.load_jobs()
-        for job in jobs:
-            if job["id"] == job_id:
-                job.update(fields)
-                self.save_jobs(jobs)
-                return
+        with self._locked():
+            jobs = self.load_jobs()
+            for job in jobs:
+                if job["id"] == job_id:
+                    job.update(fields)
+                    self.save_jobs(jobs)
+                    return
 
     # -- history --------------------------------------------------------
 

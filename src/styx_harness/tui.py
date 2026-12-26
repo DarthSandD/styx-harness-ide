@@ -420,8 +420,20 @@ def render_approval(theme, command_or_key, cwd, risk, reasons,
         out.append(vt + " Why: %s" % "; ".join(reasons))
     if detail.get("diff"):
         out.append(vt)
-        for line in render_diff(theme, detail["diff"]).splitlines():
-            out.append(vt + " " + line)
+        if detail.get("kind") == "text":
+            # Plain-text card (cron): the diff renderer would
+            # drop --- lines and strip +/- prefixes from the
+            # very prompt being approved.
+            lines = str(detail["diff"]).splitlines()
+            for line in lines[:80]:
+                out.append(vt + " " + line[:w - 4])
+            if len(lines) > 80:
+                out.append(vt + " [card truncated for display; "
+                           "approval binds the full text]")
+        else:
+            for line in render_diff(
+                    theme, detail["diff"]).splitlines():
+                out.append(vt + " " + line)
     out.append(theme.paint(
         vt + " Approving covers this exact command or key only.", DIM))
     out.append(vt + " " + theme.paint("[1] yes", GREEN, BOLD)

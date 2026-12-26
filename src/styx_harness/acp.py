@@ -285,6 +285,11 @@ class AcpServer:
                         "reasons": [_truncate(reason)
                                     for reason in
                                     list(reasons or [])[:20]],
+                        # Exact detail (cron card, diff): the
+                        # client must show what is being approved,
+                        # not just a key and reasons.
+                        "detail": _truncate(
+                            detail.get("diff"), 6000),
                     },
                 },
                 "options": [

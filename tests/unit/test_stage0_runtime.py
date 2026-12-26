@@ -123,7 +123,7 @@ class TestStage0Runtime(unittest.TestCase):
                               "bash", "lsp", "web_fetch", "web_search",
                               "browser", "process",
                               "todo", "goal", "artifact", "notify",
-                              "connector", "team", "ask_user", "advisor",
+                              "connector", "team", "cron", "ask_user", "advisor",
                               "delegate", "code", "workflow",
                               "speak", "transcribe"})
 

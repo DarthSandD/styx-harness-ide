@@ -667,6 +667,26 @@ that month. Intervals use cron step alignment: `every 15 minutes`
 fires at :00/:15/:30/:45 and `every 6 hours` at 00/06/12/18,
 regardless of when the job was created.
 
+The agent can also propose jobs itself through its `cron` tool
+(actions `list`, `show`, `history`, `create`, `enable`, `disable`,
+`remove`), so asking in chat or over the gateway for a recurring
+check works without dropping to the CLI. This is
+propose-and-approve, never silent scheduling: reads are free, and
+every mutation is a forced exact approval at high risk, so
+auto-approve settings, allow rules, the auto reviewer, and hook
+allows cannot wave persistent unattended work through. The
+approval card shows the canonical schedule, the next fire, and the
+verbatim prompt, because the stored prompt is a future unattended
+instruction. Model-proposed jobs are prompt-only, pinned to the
+current profile and workspace, deliver to file, pre-authorize
+nothing (permission mode `ask`, no allow rules), and carry a
+per-fire budget cap (20 iterations, 200000 tokens, 600 seconds);
+the operator can change any of that afterwards with `styx cron`
+by hand, the model cannot. Subagents do not get the tool, and a
+cron run itself has no approval callback, so a job can never
+create jobs. Plan and observe modes allow the reads and block the
+mutations.
+
 ## Gateway
 
 The Telegram gateway uses `STYX_TELEGRAM_TOKEN` from the

@@ -846,6 +846,11 @@ class LiveVoiceSession:
                        % (command_or_key, cwd))
         for reason in reasons or []:
             self.output_fn("  - %s" % reason)
+        if isinstance(detail, dict) and detail.get("diff"):
+            # Exact detail on screen before any yes: voice
+            # approval of a cron card the user never saw would
+            # be a rubber stamp.
+            self.output_fn(str(detail["diff"]))
         if self.options.approval_voice_confirm \
                 and self.options.mic_command.strip() \
                 and self.options.stt_backend != "none":

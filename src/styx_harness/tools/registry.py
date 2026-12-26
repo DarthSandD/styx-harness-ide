@@ -207,6 +207,8 @@ def build_native_registry(workspace, terminal, state=None,
         for tool in build_stack_tools(
                 getattr(workspace, "root", workspace), stack_options["data_dir"],
                 stack_options.get("styx_home", ""),
-                stack_options.get("session_id", "")):
+                stack_options.get("session_id", ""),
+                cron_dir=stack_options.get("cron_dir", ""),
+                profile=stack_options.get("profile", "default")):
             registry.register(tool)
     return registry

@@ -1,5 +1,46 @@
 # Changelog
 
+## 0.62.0
+
+- Proactive cron tool: the agent can propose scheduled jobs. The
+  cron engine and operator CLI existed since Stage 5, but the
+  model had no surface, so a recurring check asked for in chat or
+  over the gateway could only be answered with "run `styx cron
+  add` yourself". The new `cron` stack tool (list, show, history,
+  create, enable, disable, remove) is propose-and-approve, never
+  silent scheduling: reads run without a prompt (including plan
+  mode), and every mutation is a forced exact approval at high
+  risk, so auto-approve settings, allow rules, the auto reviewer,
+  and PreToolUse hook allows can never wave persistent unattended
+  work through. The approval key binds the canonical job and the
+  card shows the canonical schedule (with the natural-language
+  words it came from), the next fire, the verbatim prompt, and
+  the pinned policy and budget, because the stored prompt is a
+  future unattended instruction. Model-settable fields are only
+  id, schedule, prompt, and jitter; profile and workspace are the
+  current session's, delivery is file only, the unattended tool
+  policy pre-authorizes nothing (permission mode ask, no allow
+  rules, no allowed-tools list), jobs are prompt-only, and a
+  per-fire budget cap (20 iterations, 200000 tokens, 600 seconds)
+  is always present instead of the operator CLI's uncapped
+  default. Extra arguments are rejected, not ignored. Subagents
+  do not inherit the tool, and a cron run has no approval
+  callback, so a job can never create jobs. Created jobs are
+  ordinary jobs: they appear in `styx cron list`, the REPL
+  `/cron`, and the desktop cron panel, and fire under the
+  existing daemon/tick. The card (full authority, frequency,
+  jitter, verbatim prompt) reaches every approval surface: CLI,
+  TUI, desktop, gateway, ACP, and voice; a job changed during
+  the approval window blocks instead of executing under stale
+  consent, reads return a redacted summary (no allow rules or
+  delivery targets), model prompts cap at 3000 chars so the card
+  shows them whole, and CronStore writes are serialized across
+  processes now that the tool multiplies writers. Honest limits:
+  no desktop cron editing, no staged-for-later suggestions
+  (approval happens in the moment), and no model control over
+  delivery, policy, or budget; the operator keeps those through
+  the CLI.
+
 ## 0.61.0
 
 - Subagent fan-out aggregate spend ceiling. Per-child caps alone

@@ -52,7 +52,7 @@ READ_ONLY_TOOLS = ["read", "glob", "grep", "lsp"]
 # deferred again, exact approval routed to the parent human);
 # the runtime drops them when the parent has no MCP servers.
 NEVER_INHERITED = {"ask_user", "goal", "notify", "advisor",
-                   "workflow"}
+                   "workflow", "cron"}
 # Mutating tools removed when the effective child mode is read-only.
 READ_ONLY_MODE_REMOVED = {"edit", "write", "memory_propose",
                           "skill_propose", "code", "mcp_call"}

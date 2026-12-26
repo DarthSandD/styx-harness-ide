@@ -163,7 +163,12 @@ First run is local-only: the desktop defaults to the offline mock.
   natural language such as `every weekday at 9am`, canonicalized
   deterministically with no model call; `styx cron parse`
   previews the expression; optional per-job `--jitter-seconds`
-  spreads fires sharing a minute by a deterministic delay),
+  spreads fires sharing a minute by a deterministic delay; the
+  agent itself can propose jobs through its `cron` tool when work
+  recurs, and every create/enable/disable/remove is a forced exact
+  approval showing the canonical schedule, next fire, and verbatim
+  prompt, with policy, delivery, and budget pinned so a proposed
+  job can never pre-authorize its own future actions),
   a desktop custom accent colour with live preview that tints
   the desktop backgrounds (persisted only on Save; closing
   Settings without saving reverts),

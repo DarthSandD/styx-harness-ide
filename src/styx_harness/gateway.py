@@ -328,7 +328,7 @@ class GatewayStore:
 
 class PendingApproval:
     def __init__(self, channel, chat_id, key, cwd, risk, reasons,
-                 profile):
+                 profile, detail=None):
         self.channel = channel
         self.chat_id = str(chat_id)
         self.key = key
@@ -336,6 +336,10 @@ class PendingApproval:
         self.risk = risk
         self.reasons = list(reasons or [])
         self.profile = profile
+        # Exact detail (e.g. the cron card: schedule, prompt,
+        # policy). Without it a gateway approval is a rubber
+        # stamp on a hash; senders chunk long text honestly.
+        self.detail = detail if isinstance(detail, dict) else {}
         self.hash = approval_hash(key, cwd)
         self.event = threading.Event()
         self.verdict = None  # True, False, or "cancel"
@@ -350,6 +354,9 @@ class PendingApproval:
         ]
         if self.reasons:
             lines.append("Why: %s" % "; ".join(self.reasons))
+        if self.detail.get("diff"):
+            lines.append("Exact detail:")
+            lines.append(str(self.detail["diff"]))
         lines.append(
             "Reply exactly: approve %s   or   deny %s"
             % (self.hash, self.hash))
@@ -652,9 +659,11 @@ class GatewayCore:
                 lines.append("%d. %s" % (index, entry.text))
             text = "\n".join(lines)
 
-        def approval_callback(key, cwd, risk, reasons):
+        def approval_callback(key, cwd, risk, reasons,
+                              detail=None):
             return self._request_approval(
-                principal, message, key, cwd, risk, reasons)
+                principal, message, key, cwd, risk, reasons,
+                detail)
 
         # Session continuity: pass the chat's bound session id
         # and the wake depth to runners that accept them (the
@@ -783,10 +792,10 @@ class GatewayCore:
                 "approval_hash": parts[1]}
 
     def _request_approval(self, principal, message, key, cwd, risk,
-                          reasons):
+                          reasons, detail=None):
         pending = PendingApproval(
             message.channel, message.chat_id, key, cwd, risk,
-            reasons, principal.profile)
+            reasons, principal.profile, detail)
         registry_key = (message.channel, str(message.chat_id),
                         pending.hash)
         with self._lock:

@@ -1,0 +1,26 @@
+Stage 66 proactive cron tool, styx 0.62.0
+Model proposes, human approves exact canonical job, job fires under existing tick.
+
+APPROVAL KEY: cron create standup 26d7db82ffa2
+RISK: high
+CARD:
+cron create standup
+schedule: 0 9 * * 1-5 (from "every weekday at 9am")
+next fire: 2026-12-28T09:00:00+07:00 (local time)
+fires about 5 times in the next 7 days
+profile: default  workspace: /tmp/tmpqw_ntx4n/ws
+currently: enabled
+delivery: file
+runs unattended; exact approvals deny and are recorded
+unattended policy: permission_mode ask, allow_rules [], deny_rules [], allowed_tools [] (all)
+budget per fire: 20 iterations, 200000 tokens, 0.0 cost, 600.0s (0 = uncapped)
+prompt:
+Summarize yesterday's commits
+
+run status: finished
+stored jobs: [('standup', '0 9 * * 1-5', True)]
+tick at 2026-12-28T09:00:00+07:00 -> fired: ['standup'] records: 1
+history: [('standup', 'running'), ('standup', 'finished')]
+
+No-approval context (cron runner / unattended): create blocks, nothing stored.
+stored jobs: []
